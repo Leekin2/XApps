@@ -22,31 +22,35 @@ final class SystemUiPlugin {
     private SystemUiPlugin() {
     }
 
-    static synchronized void onLoaded(XposedInterface xposed, ClassLoader systemUi, Consumer<ClassLoader> listener) throws Exception {
-        LISTENERS.add(listener);
-        synchronized (SEEN) {
-            for (ClassLoader seen : SEEN) listener.accept(seen);
-        }
-        if (installed) return;
-        Class<?> factory = Class.forName("com.android.systemui.shared.plugins.PluginInstance$PluginFactory", false, systemUi);
-        Method createLoader = factory.getDeclaredMethod("createClassLoader");
-        xposed.hook(createLoader).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-            Object result = chain.proceed();
-            if (result instanceof ClassLoader) {
-                ClassLoader loader = (ClassLoader) result;
-                synchronized (SEEN) {
-                    if (!SEEN.add(loader)) return result;
-                }
-                List<Consumer<ClassLoader>> listeners;
-                synchronized (SystemUiPlugin.class) {
-                    listeners = new ArrayList<>(LISTENERS);
-                }
-                for (Consumer<ClassLoader> each : listeners) {
-                    try { each.accept(loader); } catch (Throwable ignored) { }
-                }
+    static void onLoaded(XposedInterface xposed, ClassLoader systemUi, Consumer<ClassLoader> listener) throws Exception {
+        if (listener == null) return;
+        List<ClassLoader> seenSnapshot;
+        synchronized (SystemUiPlugin.class) {
+            if (!installed) {
+                Class<?> factory = Class.forName("com.android.systemui.shared.plugins.PluginInstance$PluginFactory", false, systemUi);
+                Method createLoader = factory.getDeclaredMethod("createClassLoader");
+                xposed.hook(createLoader).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                    Object result = chain.proceed();
+                    if (result instanceof ClassLoader loader) {
+                        List<Consumer<ClassLoader>> listeners;
+                        synchronized (SystemUiPlugin.class) {
+                            if (!SEEN.add(loader)) return result;
+                            listeners = new ArrayList<>(LISTENERS);
+                        }
+                        for (Consumer<ClassLoader> each : listeners) {
+                            try { each.accept(loader); } catch (Throwable ignored) { }
+                        }
+                    }
+                    return result;
+                });
+                installed = true;
             }
-            return result;
-        });
-        installed = true;
+            if (!LISTENERS.contains(listener)) LISTENERS.add(listener);
+            seenSnapshot = new ArrayList<>(SEEN);
+        }
+        // Notify outside locks to avoid lock-ordering deadlocks during plugin class loading.
+        for (ClassLoader seen : seenSnapshot) {
+            try { listener.accept(seen); } catch (Throwable ignored) { }
+        }
     }
 }

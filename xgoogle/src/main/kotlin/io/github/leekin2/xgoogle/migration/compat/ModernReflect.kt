@@ -11,7 +11,7 @@ import java.util.concurrent.ConcurrentHashMap
 internal object ModernReflect {
     private data class FieldKey(val targetClass: Class<*>, val fieldName: String)
 
-    private val methodTableCache = ConcurrentHashMap<Class<*>, List<Method>>()
+    private val methodTableCache = ConcurrentHashMap<Class<*>, Map<String, List<Method>>>()
     private val fieldCache = ConcurrentHashMap<FieldKey, Field>()
 
     fun findClassIfExists(name: String, classLoader: ClassLoader?): Class<*>? =
@@ -96,41 +96,53 @@ internal object ModernReflect {
         args: Array<out Any?>,
         requireStatic: Boolean,
     ): Method {
-        val method = allMethods(targetClass)
-            .asSequence()
-            .filter { it.name == methodName }
-            .filter { !requireStatic || Modifier.isStatic(it.modifiers) }
-            .mapNotNull { candidate ->
-                compatibilityScore(candidate.parameterTypes, args)?.let { candidate to it }
-            }
-            .minByOrNull { it.second }
-            ?.first
+        val candidates = allMethods(targetClass)[methodName]
             ?: throw NoSuchMethodException(
                 "${targetClass.name}#$methodName(${argumentTypes(args)})"
             )
-        method.isAccessible = true
-        return method
+        var best: Method? = null
+        var bestScore = Int.MAX_VALUE
+        for (candidate in candidates) {
+            if (requireStatic && !Modifier.isStatic(candidate.modifiers)) continue
+            val score = compatibilityScore(candidate.parameterTypes, args) ?: continue
+            if (score < bestScore) {
+                best = candidate
+                bestScore = score
+                if (score == 0) break
+            }
+        }
+        return best ?: throw NoSuchMethodException(
+            "${targetClass.name}#$methodName(${argumentTypes(args)})"
+        )
     }
 
-    private fun allMethods(targetClass: Class<*>): List<Method> {
+    private fun allMethods(targetClass: Class<*>): Map<String, List<Method>> {
         methodTableCache[targetClass]?.let { return it }
         val methods = LinkedHashMap<String, Method>()
+        val interfaces = LinkedHashSet<Class<*>>()
         var current: Class<*>? = targetClass
         while (current != null) {
             current.declaredMethods.forEach { method ->
                 val key = method.name + method.parameterTypes.joinToString(prefix = "(") { it.name }
-                methods.putIfAbsent(key, method)
+                if (!methods.containsKey(key)) {
+                    runCatching { method.isAccessible = true }
+                    methods[key] = method
+                }
             }
+            interfaces.addAll(current.interfaces)
             current = current.superclass
         }
-        targetClass.interfaces.forEach { intf ->
+        interfaces.forEach { intf ->
             intf.methods.forEach { method ->
                 val key = method.name + method.parameterTypes.joinToString(prefix = "(") { it.name }
-                methods.putIfAbsent(key, method)
+                if (!methods.containsKey(key)) {
+                    runCatching { method.isAccessible = true }
+                    methods[key] = method
+                }
             }
         }
-        val resolved = methods.values.toList()
-        return methodTableCache.putIfAbsent(targetClass, resolved) ?: resolved
+        val grouped = methods.values.groupBy { it.name }
+        return methodTableCache.putIfAbsent(targetClass, grouped) ?: grouped
     }
 
     internal fun findField(targetClass: Class<*>, fieldName: String): Field {
@@ -149,13 +161,9 @@ internal object ModernReflect {
         throw NoSuchFieldException("${targetClass.name}#$fieldName")
     }
 
-    private fun Field.read(receiver: Any?): Any? {
-        isAccessible = true
-        return get(receiver)
-    }
+    private fun Field.read(receiver: Any?): Any? = get(receiver)
 
     private fun Field.write(receiver: Any?, value: Any?) {
-        isAccessible = true
         set(receiver, value)
     }
 

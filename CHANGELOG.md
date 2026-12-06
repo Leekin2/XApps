@@ -1,7 +1,11 @@
 # Changelog
 
-## Unreleased
+## 1.0.8
 
+- XGoogle: real screen-off hardware DSP "Hey Google" (`trusted_hotword_dsp`) on Qualcomm HyperOS CN ROMs across all languages, with automatic ADSP TFLM op detection (`SignalFramer` vs native `Framer`), SukiSU/KernelSU unmount-proof hotword enrollment and shared library staging, and HyperOS PAL `resourcemanager*.xml` patching.
+- XGoogle: graceful process restart for Google App, Phone, Updater, and PowerKeeper so Assistant, power button, and Hey Google stay connected; full Google privileged permission allowlist and clean uninstall restoration (lock screen device controls, Android Auto role, and wallet shortcut).
+- XSecurity: live Qualcomm GPP hardware Super Resolution & G-FRC+ Frame Interpolation game whitelist sync (with strict sender UID validation, game-only filtering, atomic foreground exit guard, and OTA stock list refresh) verified on both phones and HyperOS tablets.
+- XApps: backup/restore now preserves device-local state (`companion_ready`) and syncs HyperOS root key settings; improved Flagship mode scope and Android 17 compatibility, deferred Security Center heads-up & daily data limit startup, and safer lock screen kit launching.
 - XGoogle: a separate switch controls whether XApps mounts its Google app copy as a system app. It takes effect after reboot and keeps the saved APK and splits available for re-enabling.
 
 - XGoogle: with the Google Wallet switch on, a double press of the power key also opens Google Wallet when HyperOS would open Smart Cards (com.miui.tsmclient), as on HyperOS 3 (issue #2).
@@ -11,9 +15,9 @@
 - XNotify: new "Music island follows the song" switch (off by default). The music island bars move with the song playing, in the album art colours.
 - XNotify: settings texts translated into Russian, Spanish and Chinese.
 - XSecurity: "Keep maximum refresh rate" now also stops PowerKeeper lowering the rate when you switch apps, not only for games.
-- XSecurity: new switches, all off by default: no refresh rate drop when the phone is hot (a 60 Hz cap stored earlier is ignored too), no Joyose frame rate cap in games, no CPU cap in Battery Saver, key task boost (devices with SchedAssi), and the PowerKeeper *#*#76937#*#* menu on stable builds. From kashi's FPS Limitations patcher.
+- XSecurity: new switches, all off by default: no refresh rate drop when the phone is hot (a 60 Hz cap stored earlier is ignored too), no Joyose frame rate cap in games, no CPU cap in Battery Saver, key task boost (devices with SchedAssi), and the PowerKeeper *#*#76937#*#* menu on stable builds.
 - XSecurity: closes a PowerKeeper test hook that let any app point PowerKeeper's cloud settings at another server. Always on while PowerKeeper is in the scope.
-- XSecurity: new switches from kashi's Security Center mod, all off by default:
+- XSecurity: new Security Center switches, all off by default:
   - Keep the security score at 100.
   - Charge limit: battery protection and smart charging stop at a level you choose (60-100%) instead of 80%.
   - No heads-up notifications over a full-screen video while the video toolbox is on.
@@ -24,28 +28,28 @@
   - Battery protection page: live current, voltage, power and time to full, and a daily health history.
   - Security settings: crash logs (user apps, system apps, system and boot), readable and copyable.
   - Sidebar: clipboard history (last 50 texts, pin and delete; sensitive copies are never kept) and a two-column sidebar with screenshot, screen recording, clipboard and Circle to Search on top. Each tool closes the sidebar first, so it is never in the screenshot, recording or Circle to Search; the clipboard list opens above it with one short line per entry; the panel is always wide enough for two columns, also after the Security app restarts.
-  - Every hidden feature kashi's mod turns on, in six groups: Game Turbo tools, video toolbox, call toolbox, battery and performance modes, system features, and suggestions and ads off.
-  - Game & video toolbox frosted glass blur (`KashiPanelGlass`) and per-app daily mobile data limit (MB quota with notify / restrict until midnight) plus enhanced daily data calculation.
+  - Hidden Security Center features organized in six groups: Game Turbo tools, video toolbox, call toolbox, battery and performance modes, system features, and suggestions and ads off.
+  - Game & video toolbox frosted glass blur and per-app daily mobile data limit (MB quota with notify / restrict until midnight) plus enhanced daily data calculation.
 - XSecurity: new "Enhanced keyboard toolbar" switch (off by default) in Permissions & system. Unlocks Xiaomi's bottom keyboard bar (clipboard, phrases, keyboard switcher) for Gboard and other third-party keyboards with the Android 15+ bottom-inset fix, and natively unlocks HyperOS's own full-screen keyboard & theme options inside HyperOS Settings → Languages & input.
 - XSecurity: the FPS switches are together in the Games section.
 - XSecurity: two new optional Core Patch switches (off by default, System Framework scope + reboot): "Remove APK protection (ApkProtectionRemove)" (skips full `verifySignaturesInternal` and scheme/compat restrictions) and "Disable APK signature verification (HyperOS)" (adds HyperOS `PackageManagerServiceImpl.verifyIsolationViolation` / `canBeUpdate` bypass and install-flow signature verification bypass).
-- XAod: new separate Always-on display panel on the XApps home screen (com.miui.aod / System UI plugin), from kashi's HyperOS AOD mod, all off by default: grayscale AOD, lunar date in every language, all lock screen editor templates, full screen AOD, flagship effects, auto off timer, battery cutoff, off in darkness or a pocket, burn-in shift interval, notification edge glow with a colour, charging info with its position, now playing, screen state while the AOD shows, smart AOD with the light and proximity sensors, and the AOD features kashi's mod turns on (step counter, AOD wallpaper, video depth wallpapers and more).
-- XAod: lock screen kits, as in kashi's HyperOS AOD mod: glass gauges under the lock screen clock (date, temperature, alarm, battery, sunrise and sunset, UV, air quality, steps, and wide device battery and earbuds kits). Long-press the lock screen and open Customize: the kits show in the editor preview; (−) removes a kit, a tap opens the "Add kit" sheet, a long press then a drag up or down places them and a drag sideways reorders them. They can also be edited from Settings → Lock screen → Lock screen kits. Notifications move below the kits, the kits hide on the PIN screen and when the phone is unlocked, and they can also show on the AOD. They replace the old text row at the bottom of the AOD and lock screen.
+- XAod: new separate Always-on display panel on the XApps home screen (com.miui.aod / System UI plugin), all off by default: grayscale AOD, lunar date in every language, all lock screen editor templates, full screen AOD, flagship effects, auto off timer, battery cutoff, off in darkness or a pocket, burn-in shift interval, notification edge glow with a colour, charging info with its position, now playing, screen state while the AOD shows, smart AOD with the light and proximity sensors, and extra AOD features (step counter, AOD wallpaper, video depth wallpapers and more).
+- XAod: lock screen kits: glass gauges under the lock screen clock (date, temperature, alarm, battery, sunrise and sunset, UV, air quality, steps, and wide device battery and earbuds kits). Long-press the lock screen and open Customize: the kits show in the editor preview; (−) removes a kit, a tap opens the "Add kit" sheet, a long press then a drag up or down places them and a drag sideways reorders them. They can also be edited from Settings → Lock screen → Lock screen kits. Notifications move below the kits, the kits hide on the PIN screen and when the phone is unlocked, and they can also show on the AOD. They replace the old text row at the bottom of the AOD and lock screen.
 
 ## 1.0.6
 
 - XSecurity: optional Video toolbox music recognition shortcut for compatible Mi Music builds.
-- XSecurity: optional display refresh rate lock based on HyperCeiler LockMaxFps.
+- XSecurity: optional display refresh rate lock.
 - XSecurity: optional Game Center promotion and booster offer removal.
 - XSecurity: theatre mode, Dolby, MEMC, super resolution, contour enhancement and video temperature control have separate switches. Existing video settings still apply until individually changed.
 - XSecurity: screen-off video sound is controlled by its own switch. Game Turbo extras no longer override its device flag.
 - XNotify: the notification receive screen finds the device manager on MiLink 18.2.4 as well as older builds.
 - XGoogle: the scope status explains why Google Play services and Google Services Framework are optional Timeline scopes.
 - XSecurity: optional one-time approval for Xiaomi app-to-app launch prompts, off by default. File-sharing and other permission prompts are excluded.
-- New XSecurity section: Privacy, four switches, all off by default: stop carrier data collection, stop China Telecom device registration, stop MiSight uploads, and give the ad service no app usage data. Each needs its app approved in the LSPosed scope. Idea from Hyper Privacy Guard.
-- XGoogle: the Talk and Create entries in Google Lens are back on newer Google app versions (17.70 to 17.73). Fix from Coogle 1.3.6-1.3.9 by zopulus.
+- New XSecurity section: Privacy, four switches, all off by default: stop carrier data collection, stop China Telecom device registration, stop MiSight uploads, and give the ad service no app usage data. Each needs its app approved in the LSPosed scope.
+- XGoogle: the Talk and Create entries in Google Lens are back on newer Google app versions (17.70 to 17.73).
 - New XSecurity switch (experimental, off by default): Call noise reduction. Shows the Noise reduction button in the call toolbox; it only has an effect on devices whose audio hardware supports it.
-- New XSecurity fix, on by default: floating windows work while Google's motion cues are on. Their bar (move, close, menu) ignored every touch because HyperOS counted the motion cues overlay as a full-screen touch-blocking area. Analysis and fix design by xrh0905.
+- New XSecurity fix, on by default: floating windows work while Google's motion cues are on. Their bar (move, close, menu) ignored every touch because HyperOS counted the motion cues overlay as a full-screen touch-blocking area.
 
 ## 1.0.5
 
@@ -60,7 +64,7 @@
 ## 1.0.4
 
 - New XSecurity switch: seconds on the status bar clock (HH:MM:SS). Off by default.
-- New XSecurity switch: Extend Unlock (Smart Lock). Brings back Google's feature that keeps the phone unlocked with a device or place you trust. Off by default. Based on HyperTrust by StevenWin818.
+- New XSecurity switch: Extend Unlock (Smart Lock). Brings back Google's feature that keeps the phone unlocked with a device or place you trust. Off by default.
 - Moving from the old XGoogle, XSecurity or XNotify apps: an old app is no longer uninstalled when its settings could not be copied, so they are not lost. XApps tells you to remove it by hand.
 - Removing the XApps module now puts the double press of the power key back if it opened Google Wallet.
 - Google Wallet is no longer added to the LSPosed scope automatically. You are asked when you turn its switch on. If it is already ticked and you don't use it, untick it in LSPosed.

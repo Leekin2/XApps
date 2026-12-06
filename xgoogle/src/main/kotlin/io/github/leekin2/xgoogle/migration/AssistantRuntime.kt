@@ -7,8 +7,10 @@ import android.content.ComponentName
 import android.content.Context
 import android.os.Process
 import android.provider.Settings
-import java.util.concurrent.ConcurrentHashMap
 import java.lang.reflect.Field
+import java.lang.reflect.Method
+import java.lang.reflect.Modifier
+import java.util.concurrent.ConcurrentHashMap
 
 @SuppressLint("StaticFieldLeak")
 internal object AssistantRuntime {
@@ -37,6 +39,17 @@ internal object AssistantRuntime {
     const val INVOCATION_TYPE_CIRCLE_TO_SEARCH = 8
     const val INVOCATION_TYPE_CIRCLE_TO_SEARCH_ALTERNATE = 1000
     private val contextFieldCache = ConcurrentHashMap<Class<*>, Field>()
+    private val getCurrentUserMethod: Method? by lazy {
+        runCatching {
+            ActivityManager::class.java.getDeclaredMethod("getCurrentUser").apply { isAccessible = true }
+        }.getOrNull()
+    }
+    private val currentActivityThreadMethod: Method? by lazy {
+        runCatching { Class.forName("android.app.ActivityThread").getMethod("currentActivityThread") }.getOrNull()
+    }
+    private val getSystemContextMethod: Method? by lazy {
+        runCatching { Class.forName("android.app.ActivityThread").getMethod("getSystemContext") }.getOrNull()
+    }
     fun findContext(source: Any?): Context? {
         val direct = source as? Context
         if (direct != null) return direct
@@ -53,6 +66,7 @@ internal object AssistantRuntime {
         var current: Class<*>? = cls
         while (current != null) {
             for (field in current.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
                 val value = runCatching {
                     field.isAccessible = true
                     field.get(source)
@@ -72,13 +86,8 @@ internal object AssistantRuntime {
     fun findSystemContext(): Context? {
         systemContext?.let { return it }
         return runCatching {
-            val activityThreadClass = Class.forName("android.app.ActivityThread")
-            val thread = activityThreadClass
-                .getMethod("currentActivityThread")
-                .invoke(null) ?: return@runCatching null
-            activityThreadClass
-                .getMethod("getSystemContext")
-                .invoke(thread) as? Context
+            val thread = currentActivityThreadMethod?.invoke(null) ?: return@runCatching null
+            getSystemContextMethod?.invoke(thread) as? Context
         }.onSuccess { context ->
             if (context != null) systemContext = context
         }.getOrNull()
@@ -88,13 +97,10 @@ internal object AssistantRuntime {
         val assistComponent = Settings.Secure.getString(resolver, SECURE_ASSISTANT)
             ?.takeIf(String::isNotBlank)
             ?.let(ComponentName::unflattenFromString)
-        val voiceInteractionComponent = Settings.Secure.getString(
-            resolver,
-            SECURE_VOICE_INTERACTION_SERVICE,
-        )
+        if (assistComponent != null) return assistComponent
+        return Settings.Secure.getString(resolver, SECURE_VOICE_INTERACTION_SERVICE)
             ?.takeIf(String::isNotBlank)
             ?.let(ComponentName::unflattenFromString)
-        return assistComponent ?: voiceInteractionComponent
     }
     fun isGestureCircleToSearchEnabled(context: Context?): Boolean {
         context ?: return false
@@ -106,10 +112,8 @@ internal object AssistantRuntime {
     }
     fun resolveCurrentUserId(): Int {
         return runCatching {
-            ActivityManager::class.java.getDeclaredMethod("getCurrentUser").apply {
-                isAccessible = true
-            }.invoke(null) as Int
-        }.getOrDefault(Process.myUid() / 100_000)
+            getCurrentUserMethod?.invoke(null) as? Int
+        }.getOrNull() ?: (Process.myUid() / 100_000)
     }
     fun extractUserId(value: Any?): Int? {
         if (value == null) return null

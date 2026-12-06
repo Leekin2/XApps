@@ -1,6 +1,5 @@
 package io.github.leekin2.xsecurity;
 
-import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface;
 import java.lang.reflect.Method;
@@ -20,9 +19,16 @@ public final class XAodModule extends XposedModule {
     private static final String MARKER = "com.miui.aod.Utils";
     /** HyperOS's lock screen editor runs in its own process of the AOD app. */
     private static final String EDITOR = "com.miui.aod:keyguardeditor";
+    private static final String[] SWITCHES = {
+            Features.AOD_GRAYSCALE, Features.AOD_LUNAR, Features.AOD_EDITOR_UNLOCK, Features.AOD_FULLSCREEN,
+            Features.AOD_FLAGSHIP, Features.AOD_TIMEOUT, Features.AOD_BATTERY_CUTOFF, Features.AOD_BURNIN,
+            Features.AOD_GLOW, Features.AOD_CHARGING, Features.AOD_NOW_PLAYING, Features.AOD_DARK_OFF,
+            Features.AOD_KITS, Features.AOD_ALL, Features.AOD_SCREEN_STATE, Features.AOD_SMART_SENSOR,
+            Features.AOD_STANDARD_SENSORS
+    };
     private final Hooks hooks = new Hooks(this);
     private final Set<ClassLoader> done = Collections.newSetFromMap(new WeakHashMap<>());
-    private String process;
+    private volatile String process;
 
     @Override
     public void onModuleLoaded(XposedModuleInterface.ModuleLoadedParam param) {
@@ -39,19 +45,17 @@ public final class XAodModule extends XposedModule {
         if (AOD.equals(name) && AOD.equals(process)) {
             install(param.getClassLoader());
         } else if (AOD.equals(name) && EDITOR.equals(process)) {
-            new AodHooks(hooks, param.getClassLoader()).installEditor();
+            installEditor(param.getClassLoader());
         } else if (SYSTEM_UI.equals(name) && SYSTEM_UI.equals(process)) {
             // Nothing to do in System UI while every XAod switch is off.
             if (!anyOn()) { hooks.info("XAod: every switch is off"); return; }
             watchPlugins(param.getClassLoader());
+            installKeyguardExtras(param.getClassLoader());
         }
     }
 
     private static boolean anyOn() {
-        for (String key : new String[] {Features.AOD_GRAYSCALE, Features.AOD_LUNAR, Features.AOD_EDITOR_UNLOCK, Features.AOD_FULLSCREEN,
-                Features.AOD_FLAGSHIP, Features.AOD_TIMEOUT, Features.AOD_BATTERY_CUTOFF, Features.AOD_BURNIN, Features.AOD_GLOW,
-                Features.AOD_CHARGING, Features.AOD_NOW_PLAYING, Features.AOD_DARK_OFF, Features.AOD_KITS, Features.AOD_ALL,
-                Features.AOD_SCREEN_STATE, Features.AOD_SMART_SENSOR, Features.AOD_STANDARD_SENSORS}) {
+        for (String key : SWITCHES) {
             if (Features.enabled(key)) return true;
         }
         return false;
@@ -62,38 +66,53 @@ public final class XAodModule extends XposedModule {
         try {
             Class<?> factory = Class.forName("com.android.systemui.shared.plugins.PluginInstance$PluginFactory", false, systemUi);
             Method create = factory.getDeclaredMethod("createClassLoader");
-            hook(create).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+            hooks.install(create, chain -> {
                 Object result = chain.proceed();
-                if (result instanceof ClassLoader) {
+                if (result instanceof ClassLoader && result != systemUi) {
                     ClassLoader loader = (ClassLoader) result;
                     try {
                         Class<?> marker = Class.forName(MARKER, false, loader);
                         // Only the AOD plugin's own copy, not one System UI shares with every plugin.
                         if (marker.getClassLoader() == loader) install(loader);
-                    } catch (ClassNotFoundException notAod) {
-                        // another plugin
+                    } catch (Throwable notAod) {
+                        // Another plugin or incompatible loader; never break plugin loading.
                     }
                 }
                 return result;
             });
             hooks.info("AOD plugin watch ready");
-            if (Features.enabled(Features.AOD_GLOW) || Features.enabled(Features.AOD_CHARGING) || Features.enabled(Features.AOD_NOW_PLAYING) || Features.enabled(Features.AOD_KITS)) {
-                try {
-                    AodOverlay.installKeyguard(hooks, systemUi);
-                    hooks.info("full screen AOD extras ready");
-                } catch (Throwable failure) {
-                    hooks.error("full screen AOD extras unavailable", failure);
-                }
-            }
         } catch (Throwable failure) {
             hooks.error("AOD plugin watch unavailable", failure);
         }
     }
 
+    /** Installed independently of plugin watching so lock screen kits/extras survive PluginFactory changes. */
+    private void installKeyguardExtras(ClassLoader systemUi) {
+        if (!Features.enabled(Features.AOD_GLOW) && !Features.enabled(Features.AOD_CHARGING)
+                && !Features.enabled(Features.AOD_NOW_PLAYING) && !Features.enabled(Features.AOD_KITS)) {
+            return;
+        }
+        try {
+            AodOverlay.installKeyguard(hooks, systemUi);
+            hooks.info("full screen AOD extras ready");
+        } catch (Throwable failure) {
+            hooks.error("full screen AOD extras unavailable", failure);
+        }
+    }
+
     private void install(ClassLoader loader) {
+        if (loader == null) return;
         synchronized (done) {
             if (!done.add(loader)) return;
         }
         new AodHooks(hooks, loader).install();
+    }
+
+    private void installEditor(ClassLoader loader) {
+        if (loader == null) return;
+        synchronized (done) {
+            if (!done.add(loader)) return;
+        }
+        new AodHooks(hooks, loader).installEditor();
     }
 }

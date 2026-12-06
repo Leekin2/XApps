@@ -44,6 +44,7 @@ internal fun extensionLines(language: AppLanguage): Map<String, Line> = when (la
         F.DAILY_DATA_LIMIT to Line("Uygulama başına günlük mobil veri kotası", "Uygulama bilgisi ekranına günlük mobil veri sınırı (MB, bildir veya gece yarısına kadar engelle) ve gelişmiş günlük veri hesabı ekler"),
         F.SCREENSHOT_MAX_QUALITY to Line("Ekran görüntüsü maksimum kalite (%100)", "Ham ve düzenlenmiş ekran görüntülerini bulanık JPEG sıkıştırması olmadan %100 kalitede kaydeder. LSPosed'da Ekran Görüntüsü (com.miui.screenshot) kapsamını işaretleyin"),
         F.SCREENSHOT_NO_CROP_LIMIT to Line("Ekran görüntüsü kırpma sınırını kaldır", "Ekran görüntüsü kırpma kutusundaki minimum boyut sınırını kaldırır. LSPosed'da Ekran Görüntüsü (com.miui.screenshot) kapsamını işaretleyin"),
+        F.GALLERY_EDITOR_UNLOCK to Line("Xiaomi amiral gemisi modu (Kamera hariç)", "Cihazın tamamını taklit etmeden Galeri, Galeri Düzenleyici, HyperAI (AICR), Notlar, Ses Kaydedici, Arama/Kişiler, Temalar ve diğer Xiaomi uygulamalarını amiral gemisi (Xiaomi 18 Pro Max) gibi gösterir; Kamera, Güvenlik/GPU profilleri, OTA ve Sistem Çerçevesi dokunulmaz. İlgili uygulamaları LSPosed'da işaretleyin"),
     )
     AppLanguage.EN -> mapOf(
         OPEN_KITS to Line("Edit kits", "Add, remove and order the kits; choose how they show on the AOD and with notifications"),
@@ -70,6 +71,7 @@ internal fun extensionLines(language: AppLanguage): Map<String, Line> = when (la
         F.DAILY_DATA_LIMIT to Line("Per-app daily mobile data limit", "Adds a daily mobile data limit (MB, notify or restrict until midnight) to App info plus enhanced daily data calculation"),
         F.SCREENSHOT_MAX_QUALITY to Line("Maximum screenshot quality (100%)", "Saves raw and edited screenshots at 100% quality without muddy JPEG compression. Tick Screenshot (com.miui.screenshot) in LSPosed"),
         F.SCREENSHOT_NO_CROP_LIMIT to Line("Remove screenshot crop limit", "Removes the minimum size limit when cropping screenshots. Tick Screenshot (com.miui.screenshot) in LSPosed"),
+        F.GALLERY_EDITOR_UNLOCK to Line("Xiaomi flagship mode (excluding Camera)", "Presents Gallery, Gallery Editor, HyperAI (AICR), Notes, Recorder, Phone/Contacts, Themes and other Xiaomi apps as a flagship (Xiaomi 18 Pro Max) without spoofing your whole device; Camera, Security/GPU profiles, Updater and System Framework stay untouched. Tick target apps in LSPosed"),
     )
     AppLanguage.RU -> mapOf(
         OPEN_KITS to Line("Изменить виджеты", "Добавляйте, удаляйте и упорядочивайте виджеты; настройте показ на AOD и при уведомлениях"),
@@ -96,6 +98,7 @@ internal fun extensionLines(language: AppLanguage): Map<String, Line> = when (la
         F.DAILY_DATA_LIMIT to Line("Дневной лимит мобильных данных на приложение", "Добавляет дневной лимит (МБ, уведомление или блокировка до полуночи) в сведения о приложении и улучшенный подсчёт трафика"),
         F.SCREENSHOT_MAX_QUALITY to Line("Максимальное качество скриншотов (100%)", "Сохраняет обычные и отредактированные скриншоты в качестве 100% без размытия JPEG. Отметьте Скриншот (com.miui.screenshot) в LSPosed"),
         F.SCREENSHOT_NO_CROP_LIMIT to Line("Снять лимит обрезки скриншотов", "Убирает минимальный размер области при обрезке скриншотов. Отметьте Скриншот (com.miui.screenshot) в LSPosed"),
+        F.GALLERY_EDITOR_UNLOCK to Line("Режим флагмана Xiaomi (кроме Камеры)", "Определяет Галерею, Редактор, HyperAI (AICR), Заметки, Диктофон, Вызовы/Контакты, Темы и другие приложения Xiaomi как флагман (Xiaomi 18 Pro Max) без подмены всей системы; Камера, профили Безопасности/GPU, Обновление и System Framework не затрагиваются. Отметьте нужные приложения в LSPosed"),
     )
     AppLanguage.ES -> mapOf(
         OPEN_KITS to Line("Editar kits", "Añade, quita y ordena los kits; elige cómo se ven en AOD y con notificaciones"),
@@ -122,6 +125,7 @@ internal fun extensionLines(language: AppLanguage): Map<String, Line> = when (la
         F.DAILY_DATA_LIMIT to Line("Límite diario de datos móviles por app", "Añade límite diario (MB, notificar o bloquear hasta medianoche) en Info de la app y cálculo mejorado de datos"),
         F.SCREENSHOT_MAX_QUALITY to Line("Calidad máxima de capturas (100%)", "Guarda capturas originales y editadas al 100% sin compresión JPEG borrosa. Marca Captura de pantalla (com.miui.screenshot) en LSPosed"),
         F.SCREENSHOT_NO_CROP_LIMIT to Line("Quitar límite de recorte en capturas", "Elimina el tamaño mínimo al recortar capturas de pantalla. Marca Captura de pantalla (com.miui.screenshot) en LSPosed"),
+        F.GALLERY_EDITOR_UNLOCK to Line("Modo insignia Xiaomi (sin Cámara)", "Presenta Galería, Editor, HyperAI (AICR), Notas, Grabadora, Llamadas/Contactos, Temas y otras apps de Xiaomi como un insignia (Xiaomi 18 Pro Max) sin suplantar todo el dispositivo; Cámara, perfiles de Seguridad/GPU, Actualizador y System Framework no se tocan. Marca las apps en LSPosed"),
     )
     AppLanguage.ZH -> mapOf(
         OPEN_KITS to Line("编辑小组件", "添加、移除和排序小组件；选择息屏和有通知时的显示方式"),
@@ -148,6 +152,7 @@ internal fun extensionLines(language: AppLanguage): Map<String, Line> = when (la
         F.DAILY_DATA_LIMIT to Line("应用每日移动流量限额", "在应用信息中添加每日移动流量上限（MB，提醒或限制至午夜）及增强日流量统计"),
         F.SCREENSHOT_MAX_QUALITY to Line("截屏最高画质（100%）", "以 100% 画质保存原始与编辑后的截屏，避免模糊 JPEG 压缩。请在 LSPosed 中勾选截屏（com.miui.screenshot）"),
         F.SCREENSHOT_NO_CROP_LIMIT to Line("移除截屏裁剪最小限制", "取消截屏裁剪时的最小尺寸限制。请在 LSPosed 中勾选截屏（com.miui.screenshot）"),
+        F.GALLERY_EDITOR_UNLOCK to Line("小米旗舰模式（不含相机）", "无需全局伪装机型，仅在相册、相册编辑、HyperAI（AICR）、笔记、录音机、通话/联系人、主题等小米应用内模拟旗舰机型（Xiaomi 18 Pro Max）；相机、手机管家/GPU 配置、系统更新与系统框架不受影响。请在 LSPosed 中勾选对应应用"),
     )
 }
 

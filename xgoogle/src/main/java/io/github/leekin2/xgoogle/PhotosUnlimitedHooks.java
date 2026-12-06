@@ -3,6 +3,7 @@ package io.github.leekin2.xgoogle;
 import android.os.Build;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.Set;
 
 /**
@@ -39,9 +40,13 @@ final class PhotosUnlimitedHooks {
         int features = 0;
         try {
             for (Method has : Class.forName("android.app.ApplicationPackageManager").getDeclaredMethods()) {
-                if (!has.getName().equals("hasSystemFeature") || has.getParameterCount() == 0
+                if (!has.getName().equals("hasSystemFeature") || has.getReturnType() != boolean.class
+                        || Modifier.isAbstract(has.getModifiers()) || has.getParameterCount() == 0
                         || has.getParameterTypes()[0] != String.class) continue;
-                hooks.install(has, chain -> FEATURES.contains(chain.getArg(0)) ? Boolean.TRUE : chain.proceed());
+                hooks.install(has, chain -> {
+                    Object feature = chain.getArg(0);
+                    return feature != null && FEATURES.contains(feature) ? Boolean.TRUE : chain.proceed();
+                });
                 features++;
             }
         } catch (Throwable error) {

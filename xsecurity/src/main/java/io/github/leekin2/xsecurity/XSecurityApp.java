@@ -4,6 +4,9 @@ import android.app.Application;
 import android.util.Log;
 import io.github.libxposed.service.XposedService;
 import io.github.libxposed.service.XposedServiceHelper;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /**
@@ -12,12 +15,14 @@ import java.util.function.Consumer;
  * and every screen (also a recreated one) reads the kept service.
  */
 public final class XSecurityApp {
+    private static final AtomicBoolean started = new AtomicBoolean();
+    private static final List<Consumer<XposedService>> watchers = new CopyOnWriteArrayList<>();
     private static volatile XposedService service;
     private static volatile boolean answered;
-    private static Consumer<XposedService> watcher;
 
     /** Called once from XApps' Application. */
     public static void start(Application app) {
+        if (!started.compareAndSet(false, true)) return;
         io.github.leekin2.xapps.common.ServiceHub.register(new XposedServiceHelper.OnServiceListener() {
             @Override public void onServiceBind(XposedService value) {
                 Log.i(Hooks.TAG, "LSPosed service bound: API " + safeApi(value));
@@ -34,21 +39,31 @@ public final class XSecurityApp {
         try { return value.getApiVersion(); } catch (Throwable unavailable) { return -1; }
     }
 
-    private static synchronized void update(XposedService value) {
-        service = value;
-        answered = true;
-        Consumer<XposedService> target = watcher;
-        if (target != null) target.accept(value);
+    private static void update(XposedService value) {
+        synchronized (XSecurityApp.class) {
+            service = value;
+            answered = true;
+        }
+        for (Consumer<XposedService> target : watchers) {
+            try { target.accept(value); } catch (Throwable ignored) { }
+        }
     }
 
     /** The current service (or null) now, and every later change, until {@link #unwatch}. */
-    static synchronized void watch(Consumer<XposedService> value) {
-        watcher = value;
-        if (answered || service != null) value.accept(service);
+    static void watch(Consumer<XposedService> value) {
+        if (value == null) return;
+        boolean deliver;
+        XposedService current;
+        synchronized (XSecurityApp.class) {
+            if (!watchers.contains(value)) watchers.add(value);
+            deliver = answered || service != null;
+            current = service;
+        }
+        if (deliver) value.accept(current);
     }
 
-    static synchronized void unwatch(Consumer<XposedService> value) {
-        if (watcher == value) watcher = null;
+    static void unwatch(Consumer<XposedService> value) {
+        if (value != null) watchers.remove(value);
     }
 
     static XposedService current() { return service; }

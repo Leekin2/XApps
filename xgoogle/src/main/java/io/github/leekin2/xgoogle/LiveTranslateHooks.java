@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.LinkedHashSet;
@@ -22,12 +23,16 @@ import org.luckypray.dexkit.result.MethodData;
  */
 final class LiveTranslateHooks {
     private static final int ACTION_ID = 271520;
-    private static volatile boolean nativeLoaded;
+    private static boolean done;
 
     static void install(HookInstaller hooks, ClassLoader loader, String apkPath, String dataDir) {
         if (apkPath == null || apkPath.isEmpty()) {
             hooks.info("LIVE_TRANSLATE skip: Google App path unavailable");
             return;
+        }
+        synchronized (LiveTranslateHooks.class) {
+            if (done) return;
+            done = true;
         }
         try {
             Class<?> action = cachedAction(hooks, loader, apkPath, dataDir);
@@ -41,8 +46,16 @@ final class LiveTranslateHooks {
                 hooks.info("LIVE_TRANSLATE skip: incompatible action " + action.getName());
                 return;
             }
-            hooks.install(capable, chain ->
-                    FeatureConfig.enabled(FeaturePolicy.LIVE_TRANSLATE) ? Boolean.TRUE : chain.proceed());
+            boolean isStatic = Modifier.isStatic(capable.getModifiers());
+            Class<?> owner = capable.getDeclaringClass();
+            hooks.install(capable, chain -> {
+                if (!FeatureConfig.enabled(FeaturePolicy.LIVE_TRANSLATE)) return chain.proceed();
+                if (isStatic) {
+                    try { Class.forName(owner.getName(), true, owner.getClassLoader()); }
+                    catch (Throwable ignored) { }
+                }
+                return Boolean.TRUE;
+            });
             // The visibility predicate reads the capability; drop compiled copies so it re-evaluates.
             boolean deoptimized = hooks.deoptimize(visible);
             hooks.info("LIVE_TRANSLATE READY action=" + action.getName() + " capability=" + capable
@@ -81,27 +94,26 @@ final class LiveTranslateHooks {
         }
         Class<?> action = findAction(loader, apkPath);
         if (cache != null) {
-            try {
-                File temporary = File.createTempFile("xgoogle_live_translate", ".tmp", new File(dataDir));
-                Files.write(temporary.toPath(), (key + "\n" + (action == null ? "" : action.getName()))
-                        .getBytes(StandardCharsets.UTF_8));
-                if (!temporary.renameTo(cache)) temporary.delete();
-            } catch (IOException | RuntimeException unwritable) {
-                hooks.info("LIVE_TRANSLATE cache not written: " + unwritable);
+            File parent = cache.getParentFile();
+            if (parent != null && parent.isDirectory()) {
+                File temporary = null;
+                try {
+                    temporary = File.createTempFile("xgoogle_live_translate", ".tmp", parent);
+                    Files.write(temporary.toPath(), (key + "\n" + (action == null ? "" : action.getName()))
+                            .getBytes(StandardCharsets.UTF_8));
+                    Files.move(temporary.toPath(), cache.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException | RuntimeException unwritable) {
+                    hooks.info("LIVE_TRANSLATE cache not written: " + unwritable);
+                } finally {
+                    if (temporary != null) temporary.delete();
+                }
             }
         }
         return action;
     }
 
-    private static Class<?> findAction(ClassLoader loader, String apkPath) throws ClassNotFoundException {
-        if (!nativeLoaded) {
-            synchronized (LiveTranslateHooks.class) {
-                if (!nativeLoaded) {
-                    System.loadLibrary("dexkit");
-                    nativeLoaded = true;
-                }
-            }
-        }
+    private static Class<?> findAction(ClassLoader loader, String apkPath) {
+        AppDexTargets.loadNative();
         Set<String> owners = new LinkedHashSet<>();
         try (DexKitBridge bridge = DexKitBridge.create(apkPath)) {
             for (MethodData method : bridge.findMethod(FindMethod.create().matcher(MethodMatcher.create()
@@ -111,10 +123,14 @@ final class LiveTranslateHooks {
         }
         Class<?> found = null;
         for (String owner : owners) {
-            Class<?> candidate = Class.forName(owner, false, loader);
-            if (booleanGetter(candidate, "i") == null || capability(candidate) == null) continue;
-            if (found != null) return null;
-            found = candidate;
+            try {
+                Class<?> candidate = Class.forName(owner, false, loader);
+                if (booleanGetter(candidate, "i") == null || capability(candidate) == null) continue;
+                if (found != null) return null;
+                found = candidate;
+            } catch (ClassNotFoundException | LinkageError unavailable) {
+                // Skip unloadable candidates from other splits.
+            }
         }
         return found;
     }

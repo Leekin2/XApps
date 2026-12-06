@@ -9,6 +9,7 @@ import android.widget.CompoundButton;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.locks.ReentrantLock;
@@ -32,6 +33,7 @@ final class PasskeyHooks {
     static final String SETTINGS = "com.android.settings", SECURITY = "com.miui.securitycenter", SCANNER = "com.xiaomi.scanner";
     private static final String HYBRID = "com.google.android.gms/.auth.api.credentials.credman.service.RemoteService";
     private static final String CHOOSER = "com.google.android.gms/.identitycredentials.ui.CredentialChooserActivity";
+    private static final ComponentName CHOOSER_COMPONENT = ComponentName.unflattenFromString(CHOOSER);
     private static final String CREDENTIALS = "com.android.settings.applications.credentials";
     private static final ReentrantLock GLOBAL = new ReentrantLock();
 
@@ -79,27 +81,36 @@ final class PasskeyHooks {
             if (!method.getName().equals("getOemOverrideComponentName") || types.length < 2
                     || types[0] != Context.class || types[1] != builder) continue;
             hooks.install(method, chain -> {
-                if (!FeatureConfig.enabled(FeaturePolicy.PASSKEY) || !(chain.getArg(0) instanceof Context context)) return chain.proceed();
-                ComponentName chooser = ComponentName.unflattenFromString(CHOOSER);
-                if (!usable(context.getPackageManager(), chooser)) return chain.proceed();
-                setPackage.invoke(chain.getArg(1), chooser.getPackageName());
-                setStatus.invoke(chain.getArg(1), success);
-                return chooser;
+                Object resultBuilder = chain.getArg(1);
+                if (!FeatureConfig.enabled(FeaturePolicy.PASSKEY) || !(chain.getArg(0) instanceof Context context)
+                        || resultBuilder == null || CHOOSER_COMPONENT == null) return chain.proceed();
+                if (!usable(context.getPackageManager(), CHOOSER_COMPONENT)) return chain.proceed();
+                setPackage.invoke(resultBuilder, CHOOSER_COMPONENT.getPackageName());
+                setStatus.invoke(resultBuilder, success);
+                return CHOOSER_COMPONENT;
             });
             count++;
         }
         hooks.info("PASSKEY: Google account chooser offered through " + count + " method(s)");
     }
 
-    /** A system-app activity that is exported and not switched off. */
+    /** A system-app activity that is exported, enabled, and permitted to run as credential selector. */
     private static boolean usable(PackageManager pm, ComponentName component) {
+        if (pm == null || component == null) return false;
         try {
             ActivityInfo info = pm.getActivityInfo(component, PackageManager.ComponentInfoFlags.of(PackageManager.MATCH_SYSTEM_ONLY));
             int state = pm.getComponentEnabledSetting(component);
             boolean enabled = state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-                    || state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED && info.enabled;
-            return enabled && info.exported;
-        } catch (PackageManager.NameNotFoundException missing) {
+                    || (state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && info.enabled);
+            if (!enabled || !info.exported || info.applicationInfo == null || !info.applicationInfo.enabled) return false;
+            // On Android 15 / HyperOS 2, forcing GMS CredentialChooserActivity without the selector
+            // permission causes CredentialManagerService to silently drop the Passkey prompt.
+            if (android.os.Build.VERSION.SDK_INT < 36) {
+                int perm = pm.checkPermission("android.permission.LAUNCH_CREDENTIAL_SELECTOR", component.getPackageName());
+                if (perm != PackageManager.PERMISSION_GRANTED) return false;
+            }
+            return true;
+        } catch (PackageManager.NameNotFoundException | IllegalArgumentException missing) {
             return false;
         }
     }
@@ -112,7 +123,7 @@ final class PasskeyHooks {
                 case SCANNER -> {
                     Method owner = Class.forName("com.xiaomi.scanner.module.code.utils.bean.MiFiDoBean", false, loader)
                             .getDeclaredMethod("getAppPackageName");
-                    hooks.install(owner, chain -> "");
+                    hooks.install(owner, chain -> FeatureConfig.enabled(FeaturePolicy.PASSKEY) ? "" : chain.proceed());
                     hooks.info("PASSKEY: Scanner hands FIDO codes to the system");
                 }
                 default -> { }
@@ -130,15 +141,17 @@ final class PasskeyHooks {
         addMethod(global, loader, CREDENTIALS + ".DefaultCombinedPreferenceController", "getCombinedProviderInfos",
                 Class.forName("android.credentials.CredentialManager"), int.class);
         int switches = 0;
-        try (DexKitBridge bridge = dexKit(apkPath)) {
-            String launch = "L" + CREDENTIALS.replace('.', '/') + "/CombinedProviderInfo;->launchSettingsActivityIntent(Landroid/content/Context;Ljava/lang/CharSequence;Ljava/lang/CharSequence;I)";
-            for (MethodData data : bridge.findMethod(FindMethod.create().searchPackages(CREDENTIALS).matcher(MethodMatcher.create()
-                    .name("onLeftSideClicked").paramCount(0)
-                    .anyOf(MethodMatcher.create().addInvoke(launch + "Z"), MethodMatcher.create().addInvoke(launch + "V")))))
-                global.add(data.getMethodInstance(loader));
-            switches = fixProviderSwitches(hooks, loader, bridge);
-        } catch (Throwable error) {
-            hooks.error("PASSKEY: Settings provider list search failed; the pickers are still adjusted", error);
+        if (apkPath != null && !apkPath.isEmpty()) {
+            try (DexKitBridge bridge = dexKit(apkPath)) {
+                String launch = "L" + CREDENTIALS.replace('.', '/') + "/CombinedProviderInfo;->launchSettingsActivityIntent(Landroid/content/Context;Ljava/lang/CharSequence;Ljava/lang/CharSequence;I)";
+                for (MethodData data : bridge.findMethod(FindMethod.create().searchPackages(CREDENTIALS).matcher(MethodMatcher.create()
+                        .name("onLeftSideClicked").paramCount(0)
+                        .anyOf(MethodMatcher.create().addInvoke(launch + "Z"), MethodMatcher.create().addInvoke(launch + "V")))))
+                    global.add(data.getMethodInstance(loader));
+                switches = fixProviderSwitches(hooks, loader, bridge);
+            } catch (Throwable error) {
+                hooks.error("PASSKEY: Settings provider list search failed; the pickers are still adjusted", error);
+            }
         }
         for (Method method : global) {
             hooks.deoptimize(method);
@@ -163,7 +176,10 @@ final class PasskeyHooks {
             try {
                 return chain.proceed();
             } finally {
-                if (changed) FinalFields.set(international, null, false);
+                if (changed) {
+                    try { FinalFields.set(international, null, false); }
+                    catch (ReflectiveOperationException | RuntimeException ignored) { }
+                }
             }
         } finally {
             GLOBAL.unlock();
@@ -199,19 +215,21 @@ final class PasskeyHooks {
         hooks.install(bind, chain -> {
             Object result = chain.proceed();
             Object preference = chain.getThisObject();
-            if (!FeatureConfig.enabled(FeaturePolicy.PASSKEY) || switchView.get(preference) != null
-                    || !(itemView.get(chain.getArg(0)) instanceof View row)
+            Object holder = chain.getArg(0);
+            if (!FeatureConfig.enabled(FeaturePolicy.PASSKEY) || preference == null || holder == null
+                    || switchView.get(preference) != null
+                    || !(itemView.get(holder) instanceof View row)
                     || !(row.findViewById(widgetId) instanceof CompoundButton button)) return result;
             button.setChecked(checked.getBoolean(preference));
             button.setOnClickListener(view -> {
                 try {
                     Object click = listener.get(preference);
                     if (click == null) return;
-                    if (!(boolean) onCheckChanged.invoke(click, preference, button.isChecked())) {
+                    if (!Boolean.TRUE.equals(onCheckChanged.invoke(click, preference, button.isChecked()))) {
                         checked.setBoolean(preference, false);
                         button.setChecked(false);
                     }
-                } catch (ReflectiveOperationException error) {
+                } catch (Throwable error) {
                     hooks.error("PASSKEY: provider switch failed", error);
                 }
             });
@@ -227,12 +245,14 @@ final class PasskeyHooks {
      * Xiaomi's defaults at start; skip those two setters so the user's choice stays.
      */
     private static void hookSecurity(HookInstaller hooks, ClassLoader loader, String apkPath) throws Exception {
+        if (apkPath == null || apkPath.isEmpty()) return;
         try (DexKitBridge bridge = dexKit(apkPath)) {
             List<ClassData> classes = new ArrayList<>();
             for (String name : new String[]{"Lcom/miui/securitycenter/Application;", "Lcom/miui/securitycenter/service/CacheService;"}) {
                 ClassData data = bridge.getClassData(name);
                 if (data != null) classes.add(data);
             }
+            if (classes.isEmpty()) return;
             int skipped = 0;
             String put = "Landroid/provider/Settings$Secure;->putString(Landroid/content/ContentResolver;Ljava/lang/String;Ljava/lang/String;)Z";
             String[][] setters = {
@@ -248,8 +268,18 @@ final class PasskeyHooks {
                 MethodMatcher caller = MethodMatcher.create().addInvoke(helper.get(0).toString());
                 if (setter.length == 2) caller.addEqString(setter[1]); else caller.usingEqStrings(setter[1], setter[2]);
                 for (MethodData data : bridge.findMethod(FindMethod.create().searchInClass(classes).matcher(caller))) {
-                    hooks.install(data.getMethodInstance(loader), chain ->
-                            FeatureConfig.enabled(FeaturePolicy.PASSKEY) ? null : chain.proceed());
+                    Method target = data.getMethodInstance(loader);
+                    Object skippedValue = defaultReturn(target.getReturnType());
+                    boolean isStatic = Modifier.isStatic(target.getModifiers());
+                    Class<?> owner = target.getDeclaringClass();
+                    hooks.install(target, chain -> {
+                        if (!FeatureConfig.enabled(FeaturePolicy.PASSKEY)) return chain.proceed();
+                        if (isStatic) {
+                            try { Class.forName(owner.getName(), true, owner.getClassLoader()); }
+                            catch (Throwable ignored) { }
+                        }
+                        return skippedValue;
+                    });
                     skipped++;
                 }
             }
@@ -257,7 +287,21 @@ final class PasskeyHooks {
         }
     }
 
+    private static Object defaultReturn(Class<?> type) {
+        if (!type.isPrimitive() || type == void.class) return null;
+        if (type == boolean.class) return Boolean.FALSE;
+        if (type == int.class) return 0;
+        if (type == long.class) return 0L;
+        if (type == byte.class) return (byte) 0;
+        if (type == short.class) return (short) 0;
+        if (type == char.class) return '\0';
+        if (type == float.class) return 0f;
+        if (type == double.class) return 0d;
+        return null;
+    }
+
     private static DexKitBridge dexKit(String apkPath) {
+        if (apkPath == null || apkPath.isEmpty()) throw new IllegalArgumentException("APK path unavailable");
         AppDexTargets.loadNative();
         return DexKitBridge.create(apkPath);
     }

@@ -112,6 +112,7 @@ final class DexTargets implements AutoCloseable {
             } catch (ClassNotFoundException | LinkageError stale) {
                 classes.clear();
                 stored.remove("class:" + name);
+                dirty = true;
             }
         }
         if (bridge == null) {
@@ -120,8 +121,12 @@ final class DexTargets implements AutoCloseable {
         }
         List<String> names = new ArrayList<>();
         for (ClassData data : bridge.findClass(FindClass.create().matcher(ClassMatcher.create().usingStrings(List.of(strings))))) {
-            classes.add(data.getInstance(loader));
-            names.add(data.getName());
+            try {
+                classes.add(data.getInstance(loader));
+                names.add(data.getName());
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError unresolvable) {
+                // Skip optional or stub classes that cannot be resolved in this ClassLoader.
+            }
         }
         stored.setProperty("class:" + name, String.join("\n", names));
         dirty = true;
@@ -149,9 +154,13 @@ final class DexTargets implements AutoCloseable {
         List<String> descriptors = new ArrayList<>();
         for (MethodData data : bridge.findMethod(FindMethod.create().matcher(query.build()))) {
             if (!data.isMethod() || java.lang.reflect.Modifier.isAbstract(data.getModifiers())) continue;
-            Method method = data.getMethodInstance(loader);
-            methods.add(method);
-            descriptors.add(new DexMethod(method).serialize());
+            try {
+                Method method = data.getMethodInstance(loader);
+                methods.add(method);
+                descriptors.add(new DexMethod(method).serialize());
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError unresolvable) {
+                // Skip methods whose declaring or parameter classes are absent on this build.
+            }
         }
         stored.setProperty(name, String.join("\n", descriptors));
         dirty = true;

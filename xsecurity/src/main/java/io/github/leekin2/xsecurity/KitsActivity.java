@@ -1,22 +1,36 @@
 package io.github.leekin2.xsecurity;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Insets;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
+import io.github.libxposed.service.XposedService;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /**
  * "Lock screen kits" editor: the chosen kits on a lock-screen-like preview, each with a remove
@@ -24,24 +38,39 @@ import java.util.Locale;
  * XAod panel and from the lock screen editor; choices go to XAod's settings at once.
  */
 public final class KitsActivity extends Activity {
+    private static final int BG_COLOR = 0xFF111114;
+    private static final long RESTART_TIMEOUT_SEC = 10L;
+    private static final int MAX_SHELL_OUTPUT = 4096;
+
     private SharedPreferences prefs;
     private List<String> order = new ArrayList<>();
-    private LinearLayout preview, grid;
-    private TextView slots;
+    private LinearLayout rootView, preview, grid;
+    private TextView slots, layoutLabel;
+    private TextView[] shapeOptions;
+    private final List<View> gridCells = new ArrayList<>();
+    private final List<String> gridIds = new ArrayList<>();
+    private final Map<String, Switch> toggles = new LinkedHashMap<>();
+    private Runnable serviceWaiter;
+    private boolean syncingUi;
+    private boolean resumedOnce;
     private float dp;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         dp = getResources().getDisplayMetrics().density;
-        io.github.libxposed.service.XposedService service = XSecurityApp.current();
-        try { prefs = service == null ? null : service.getRemotePreferences(Features.GROUP); } catch (Throwable t) { prefs = null; }
+        prefs = readRemotePreferences();
         order = LockKits.stored(prefs);
+        if (prefs != null) {
+            LockKits.grid = LockKits.Grid.read(prefs.getString(Features.AOD_KITS_GRID, null));
+            LockKits.square = prefs.getBoolean(Features.AOD_KITS_SQUARE, false);
+        }
         String[] t = texts();
 
         LinearLayout root = new LinearLayout(this);
+        rootView = root;
         root.setOrientation(LinearLayout.VERTICAL);
-        int pad = px(18);
+        final int pad = px(18);
         root.setPadding(pad, pad, pad, pad);
 
         root.addView(label(t[0], 26, true, 0xFFFFFFFF));
@@ -53,19 +82,17 @@ public final class KitsActivity extends Activity {
             none.setPadding(0, 0, 0, px(12));
             root.addView(none);
             // Opened from Settings, the process just started and LSPosed binds a moment later:
-            // reopen as soon as it has.
-            // Reopen once, and only when the settings really open now (at most 5 s of tries).
-            Runnable[] wait = new Runnable[1];
+            // reopen once as soon as the settings really open (at most 5 s of tries).
             int[] tries = {0};
-            wait[0] = () -> {
-                if (isFinishing()) return;
-                android.content.SharedPreferences ready = null;
-                io.github.libxposed.service.XposedService now = XSecurityApp.current();
-                try { if (now != null) ready = now.getRemotePreferences(Features.GROUP); } catch (Throwable ignored) { }
-                if (ready != null) recreate();
-                else if (++tries[0] < 20) root.postDelayed(wait[0], 250);
+            serviceWaiter = () -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (readRemotePreferences() != null) {
+                    recreate();
+                } else if (++tries[0] < 20 && rootView != null) {
+                    rootView.postDelayed(serviceWaiter, 250);
+                }
             };
-            root.postDelayed(wait[0], 250);
+            root.postDelayed(serviceWaiter, 250);
         }
 
         // The feature's own switch, so this page works also when opened from HyperOS Settings.
@@ -74,7 +101,7 @@ public final class KitsActivity extends Activity {
         TextView hint = label(m[2], 12, false, 0x99FFFFFF);
         hint.setPadding(0, 0, 0, px(6));
         root.addView(hint);
-        android.widget.Button restart = new android.widget.Button(this);
+        Button restart = new Button(this);
         restart.setText(m[3]);
         restart.setAllCaps(false);
         restart.setOnClickListener(v -> restartSystemUi(restart, m[4]));
@@ -102,69 +129,173 @@ public final class KitsActivity extends Activity {
         grid = new LinearLayout(this);
         grid.setOrientation(LinearLayout.VERTICAL);
         grid.setPadding(0, px(12), 0, px(12));
+        buildCatalogGrid();
         root.addView(grid);
 
         root.addView(toggle(t[3], t[4], Features.AOD_KITS_ON_AOD));
         root.addView(toggle(t[5], t[6], Features.AOD_KITS_HIDE_NOTIF));
         root.addView(shapePicker());
-        TextView layout = label("", 16, false, 0xFFFFFFFF);
-        layout.setPadding(0, px(12), 0, px(12));
-        if (prefs != null) LockKits.grid = LockKits.Grid.read(prefs.getString(Features.AOD_KITS_GRID, null));
-        layout.setText(LockKits.gridTitle() + "  " + LockKits.grid.label);
-        layout.setOnClickListener(v -> {
+        layoutLabel = label("", 16, false, 0xFFFFFFFF);
+        layoutLabel.setPadding(0, px(12), 0, px(12));
+        layoutLabel.setText(LockKits.gridTitle() + "  " + LockKits.grid.label);
+        layoutLabel.setOnClickListener(v -> {
             if (prefs == null) return;
             LockKits.chooseGrid(this, order, selected -> {
-                prefs.edit().putString(Features.AOD_KITS_GRID, selected.name()).apply();
+                writePref(edit -> edit.putString(Features.AOD_KITS_GRID, selected.name()), false);
                 LockKits.grid = selected;
-                layout.setText(LockKits.gridTitle() + "  " + selected.label);
+                layoutLabel.setText(LockKits.gridTitle() + "  " + selected.label);
                 tellSystemUi();
                 refresh();
             });
         });
-        root.addView(layout);
+        root.addView(layoutLabel);
         TextView note = label(t[11], 12, false, 0x99FFFFFF);
         note.setPadding(0, px(14), 0, 0);
         root.addView(note);
 
         ScrollView scroll = new ScrollView(this);
-        scroll.setFitsSystemWindows(true);
-        scroll.setBackgroundColor(0xFF111114);
+        scroll.setBackgroundColor(BG_COLOR);
+        scroll.setClipToPadding(false);
         scroll.addView(root);
+        scroll.setOnApplyWindowInsetsListener((v, insets) -> {
+            Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            root.setPadding(pad + bars.left, pad + bars.top, pad + bars.right, pad + bars.bottom);
+            return insets;
+        });
+        Window window = getWindow();
+        window.setDecorFitsSystemWindows(false);
         setContentView(scroll);
-        getWindow().setStatusBarColor(0xFF111114);
-        getWindow().setNavigationBarColor(0xFF111114);
+        WindowInsetsController controller = window.getInsetsController();
+        if (controller != null) {
+            // Keep status/navigation icons light on this fixed dark surface regardless of device theme.
+            controller.setSystemBarsAppearance(0,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+        }
         refresh();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        // The lock screen editor may have changed the kits meanwhile (saved in this process).
-        if (prefs != null && preview != null) {
+        if (!resumedOnce) {
+            resumedOnce = true;
+            return;
+        }
+        if (prefs == null) {
+            if (readRemotePreferences() != null) recreate();
+            return;
+        }
+        if (preview == null) return;
+        // The lock screen editor or XAod panel may have changed kits, grid, shape or switches meanwhile.
+        boolean changed = false;
+        try {
             List<String> now = LockKits.stored(prefs);
             if (!now.equals(order)) {
                 order = now;
-                refresh();
+                changed = true;
             }
+            LockKits.Grid storedGrid = LockKits.Grid.read(prefs.getString(Features.AOD_KITS_GRID, null));
+            if (storedGrid != LockKits.grid) {
+                LockKits.grid = storedGrid;
+                if (layoutLabel != null) layoutLabel.setText(LockKits.gridTitle() + "  " + storedGrid.label);
+                changed = true;
+            }
+            boolean storedSquare = prefs.getBoolean(Features.AOD_KITS_SQUARE, false);
+            if (storedSquare != LockKits.square) {
+                LockKits.square = storedSquare;
+                if (shapeOptions != null) paintShape(shapeOptions, storedSquare);
+                invalidateKits(grid);
+                changed = true;
+            }
+            syncingUi = true;
+            try {
+                for (Map.Entry<String, Switch> entry : toggles.entrySet()) {
+                    boolean val = prefs.getBoolean(entry.getKey(), false);
+                    if (entry.getValue().isChecked() != val) entry.getValue().setChecked(val);
+                }
+            } finally {
+                syncingUi = false;
+            }
+        } catch (Throwable ignored) { }
+        if (changed) refresh();
+        fillValues(grid);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (rootView != null && serviceWaiter != null) {
+            rootView.removeCallbacks(serviceWaiter);
+            serviceWaiter = null;
         }
+        super.onDestroy();
+    }
+
+    private static SharedPreferences readRemotePreferences() {
+        XposedService service = XSecurityApp.current();
+        if (service == null) return null;
+        try { return service.getRemotePreferences(Features.GROUP); }
+        catch (Throwable t) { return null; }
+    }
+
+    private interface PrefWrite { void apply(SharedPreferences.Editor edit); }
+
+    private void writePref(PrefWrite write, boolean sync) {
+        if (prefs == null) return;
+        try {
+            SharedPreferences.Editor edit = prefs.edit();
+            write.apply(edit);
+            if (sync) edit.commit(); else edit.apply();
+        } catch (Throwable ignored) { }
     }
 
     /** Applies the kits switch: System UI loads the lock screen kits when it starts. */
-    private void restartSystemUi(android.widget.Button button, String noRoot) {
+    private void restartSystemUi(Button button, String noRoot) {
         button.setEnabled(false);
-        new Thread(() -> {
+        Thread t = new Thread(() -> {
             boolean ok = false;
+            Process p = null;
             try {
-                Process p = new ProcessBuilder("su", "-c", "id -u; killall com.android.systemui; true").redirectErrorStream(true).start();
-                byte[] out = p.getInputStream().readAllBytes();
-                ok = p.waitFor() == 0 && new String(out).trim().startsWith("0");
-            } catch (Throwable ignored) { }
-            boolean done = ok;
+                String cmd = "id -u; for p in $(pidof com.miui.aod com.miui.aod:keyguardeditor com.android.systemui); do kill $p; done; true";
+                p = new ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start();
+                try { p.getOutputStream().close(); } catch (Throwable ignored) { }
+                final InputStream in = p.getInputStream();
+                final ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                Thread reader = new Thread(() -> {
+                    byte[] chunk = new byte[512];
+                    int n;
+                    try {
+                        while ((n = in.read(chunk)) != -1) {
+                            if (buf.size() < MAX_SHELL_OUTPUT) {
+                                buf.write(chunk, 0, Math.min(n, MAX_SHELL_OUTPUT - buf.size()));
+                            }
+                        }
+                    } catch (Throwable ignored) { }
+                }, "XAod-RestartRead");
+                reader.setDaemon(true);
+                reader.start();
+                boolean finished = p.waitFor(RESTART_TIMEOUT_SEC, TimeUnit.SECONDS);
+                if (!finished) {
+                    p.destroyForcibly();
+                } else {
+                    reader.join(500);
+                    String out = new String(buf.toByteArray(), StandardCharsets.UTF_8);
+                    int nl = out.indexOf('\n');
+                    String firstLine = (nl >= 0 ? out.substring(0, nl) : out).trim();
+                    ok = p.exitValue() == 0 && "0".equals(firstLine);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (p != null && p.isAlive()) p.destroyForcibly();
+            }
+            final boolean done = ok;
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 button.setEnabled(true);
-                if (!done) android.widget.Toast.makeText(this, noRoot, android.widget.Toast.LENGTH_SHORT).show();
+                if (!done) Toast.makeText(this, noRoot, Toast.LENGTH_SHORT).show();
             });
-        }, "XApps restart System UI").start();
+        }, "XApps restart System UI");
+        t.setDaemon(true);
+        t.start();
     }
 
     /** Switch title, its summary, restart hint, restart button, root needed. */
@@ -180,6 +311,60 @@ public final class KitsActivity extends Activity {
                     "切换开关后请重启系统界面。", "重启系统界面", "需要 Root 权限"};
             default: return new String[] {"Show lock screen kits", "Glass gauges under the clock; also edited in the lock screen editor",
                     "After changing the switch, restart System UI.", "Restart System UI", "Root access required"};
+        }
+    }
+
+    /** Builds the static "Add kit" catalog once; later updates only dim cells or invalidate shapes. */
+    private void buildCatalogGrid() {
+        grid.removeAllViews();
+        gridCells.clear();
+        gridIds.clear();
+        int gap = px(10);
+        int size = px(64);
+        LinearLayout row = null;
+        int used = 0;
+        for (String id : LockKits.ALL) {
+            int need = LockKits.slots(id);
+            if (row == null || used + need > LockKits.SLOTS_PER_ROW) {
+                row = new LinearLayout(this);
+                row.setGravity(Gravity.CENTER_HORIZONTAL);
+                LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rp.bottomMargin = px(12);
+                grid.addView(row, rp);
+                used = 0;
+            }
+            used += need;
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setGravity(Gravity.CENTER_HORIZONTAL);
+            LockKits.Kit kit = new LockKits.Kit(this, id);
+            item.addView(kit, new LinearLayout.LayoutParams(LockKits.wide(id) ? size * 2 + gap : size, size));
+            TextView name = label(name(id), 11, false, 0xCCFFFFFF);
+            name.setGravity(Gravity.CENTER);
+            name.setPadding(0, px(4), 0, 0);
+            item.addView(name, new LinearLayout.LayoutParams(LockKits.wide(id) ? size * 2 + gap : px(76), ViewGroup.LayoutParams.WRAP_CONTENT));
+            item.setOnClickListener(v -> add(id));
+            LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            ip.leftMargin = px(4);
+            ip.rightMargin = px(4);
+            row.addView(item, ip);
+            gridCells.add(item);
+            gridIds.add(id);
+        }
+        fillValues(grid);
+    }
+
+    private void updateCatalogAlpha() {
+        for (int i = 0; i < gridCells.size(); i++) {
+            gridCells.get(i).setAlpha(order.contains(gridIds.get(i)) ? 0.35f : 1f);
+        }
+    }
+
+    private static void invalidateKits(View v) {
+        if (v instanceof LockKits.Kit) { v.invalidate(); return; }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) invalidateKits(g.getChildAt(i));
         }
     }
 
@@ -225,43 +410,12 @@ public final class KitsActivity extends Activity {
         }
         fillValues(preview);
         slots.setText(String.format(Locale.getDefault(), t[7], LockKits.usedSlots(order), LockKits.grid.columns * LockKits.grid.maxRows));
-
-        grid.removeAllViews();
-        LinearLayout row = null;
-        int used = 0;
-        for (String id : LockKits.ALL) {
-            int need = LockKits.slots(id);
-            if (row == null || used + need > LockKits.SLOTS_PER_ROW) {
-                row = new LinearLayout(this);
-                row.setGravity(Gravity.CENTER_HORIZONTAL);
-                LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                rp.bottomMargin = px(12);
-                grid.addView(row, rp);
-                used = 0;
-            }
-            used += need;
-            LinearLayout item = new LinearLayout(this);
-            item.setOrientation(LinearLayout.VERTICAL);
-            item.setGravity(Gravity.CENTER_HORIZONTAL);
-            LockKits.Kit kit = new LockKits.Kit(this, id);
-            item.addView(kit, new LinearLayout.LayoutParams(LockKits.wide(id) ? size * 2 + gap : size, size));
-            TextView name = label(name(id), 11, false, 0xCCFFFFFF);
-            name.setGravity(Gravity.CENTER);
-            name.setPadding(0, px(4), 0, 0);
-            item.addView(name, new LinearLayout.LayoutParams(LockKits.wide(id) ? size * 2 + gap : px(76), ViewGroup.LayoutParams.WRAP_CONTENT));
-            boolean added = order.contains(id);
-            item.setAlpha(added ? 0.35f : 1f);
-            item.setOnClickListener(v -> add(id));
-            LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            ip.leftMargin = px(4);
-            ip.rightMargin = px(4);
-            row.addView(item, ip);
-        }
-        fillValues(grid);
+        updateCatalogAlpha();
     }
 
     /** Live values for every kit view under {@code group} (samples where there is none). */
     private void fillValues(ViewGroup group) {
+        if (group == null) return;
         List<LockKits.Kit> kits = new ArrayList<>();
         collect(group, kits);
         LockKits.fillKits(this, kits, true);
@@ -311,7 +465,7 @@ public final class KitsActivity extends Activity {
     }
 
     private void save() {
-        if (prefs != null) prefs.edit().putStringSet(Features.AOD_KIT_LIST, LockKits.encode(order)).apply();
+        writePref(edit -> edit.putStringSet(Features.AOD_KIT_LIST, LockKits.encode(order)), false);
         tellSystemUi();
         refresh();
     }
@@ -320,7 +474,7 @@ public final class KitsActivity extends Activity {
     private void tellSystemUi() {
         if (prefs == null) return;
         try {
-            sendBroadcast(new android.content.Intent(AodOverlay.ACTION_KITS).setPackage("com.android.systemui")
+            sendBroadcast(new Intent(AodOverlay.ACTION_KITS).setPackage("com.android.systemui")
                     .putExtra("order", String.join(",", order))
                     .putExtra("on_aod", prefs.getBoolean(Features.AOD_KITS_ON_AOD, false))
                     .putExtra("hide_notif", prefs.getBoolean(Features.AOD_KITS_HIDE_NOTIF, false))
@@ -342,6 +496,7 @@ public final class KitsActivity extends Activity {
         choices.setPadding(0, px(8), 0, 0);
         boolean squareNow = prefs != null && prefs.getBoolean(Features.AOD_KITS_SQUARE, false);
         TextView[] options = new TextView[2];
+        shapeOptions = options;
         for (int i = 0; i < 2; i++) {
             boolean square = i == 1;
             TextView option = label(s[1 + i], 14, false, 0xFFFFFFFF);
@@ -353,10 +508,11 @@ public final class KitsActivity extends Activity {
             choices.addView(option, lp);
             option.setOnClickListener(v -> {
                 if (prefs == null) return;
-                prefs.edit().putBoolean(Features.AOD_KITS_SQUARE, square).commit();
+                writePref(edit -> edit.putBoolean(Features.AOD_KITS_SQUARE, square), true);
                 LockKits.square = square;
                 paintShape(options, square);
-                refresh();
+                invalidateKits(preview);
+                invalidateKits(grid);
                 tellSystemUi();
             });
         }
@@ -400,9 +556,15 @@ public final class KitsActivity extends Activity {
         Switch sw = new Switch(this);
         sw.setChecked(prefs != null && prefs.getBoolean(key, false));
         sw.setEnabled(prefs != null);
+        toggles.put(key, sw);
         sw.setOnCheckedChangeListener((v, on) -> {
-            if (prefs == null) return;
-            prefs.edit().putBoolean(key, on).commit();
+            if (syncingUi || prefs == null) return;
+            writePref(edit -> edit.putBoolean(key, on), true);
+            if (Features.AOD_KITS.equals(key)) {
+                try {
+                    getSharedPreferences("xsecurity_switches", MODE_PRIVATE).edit().putBoolean(key, on).apply();
+                } catch (Throwable ignored) { }
+            }
             tellSystemUi();
         });
         box.addView(sw);
@@ -414,7 +576,7 @@ public final class KitsActivity extends Activity {
         v.setText(value);
         v.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         v.setTextColor(color);
-        if (bold) v.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        if (bold) v.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         return v;
     }
 

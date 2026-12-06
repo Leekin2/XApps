@@ -6,7 +6,13 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.util.Log;
 import io.github.libxposed.api.XposedInterface;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 /**
  * HyperOS Settings › Notifications and Control centre gets two rows under its notification
@@ -35,14 +41,11 @@ final class SettingsEntry {
     static void install(XposedInterface xposed, ClassLoader loader) throws Exception {
         Class<?> page = Class.forName(PAGE, false, loader);
         Method onCreate = method(page, "onCreate", Bundle.class);
-        xposed.hook(onCreate).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-            Object result = chain.proceed();
-            // onCreate may be a shared superclass method, so act on this page only.
-            Object self = chain.getThisObject();
+        Map<Method, List<java.util.function.Consumer<Object>>> handlers = new LinkedHashMap<>();
+        handlers.computeIfAbsent(onCreate, k -> new ArrayList<>()).add(self -> {
             if (page.isInstance(self)) {
                 try { addRows(self); } catch (Throwable t) { Log.w(TAG, "Settings rows not added", t); }
             }
-            return result;
         });
         // The XAod row only while the XAod part runs; the keyboard rules only with XSecurity's
         // "Enhanced keyboard toolbar" switch on (both read from XApps' own settings).
@@ -52,17 +55,26 @@ final class SettingsEntry {
             try {
                 Class<?> aodPage = Class.forName(aodClass, false, loader);
                 Method aodCreate = method(aodPage, "onCreate", Bundle.class);
-                xposed.hook(aodCreate).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-                    Object result = chain.proceed();
-                    Object self = chain.getThisObject();
+                handlers.computeIfAbsent(aodCreate, k -> new ArrayList<>()).add(self -> {
                     if (aodPage.isInstance(self)) {
                         try { addAodRow(self, loader); } catch (Throwable t) { Log.w(TAG, "AOD Settings row not added", t); }
                     }
-                    return result;
                 });
             } catch (Throwable t) {
                 Log.w(TAG, "AOD Settings page unavailable: " + aodClass, t);
             }
+        }
+        // Hook each unique onCreate declaration only once (pages often share a superclass onCreate).
+        for (Map.Entry<Method, List<java.util.function.Consumer<Object>>> entry : handlers.entrySet()) {
+            List<java.util.function.Consumer<Object>> callbacks = entry.getValue();
+            xposed.hook(entry.getKey()).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                Object result = chain.proceed();
+                Object self = chain.getThisObject();
+                if (self != null) {
+                    for (java.util.function.Consumer<Object> cb : callbacks) cb.accept(self);
+                }
+                return result;
+            });
         }
         if (keyboard) hookNativeKeyboardSettings(xposed, loader);
     }
@@ -74,7 +86,16 @@ final class SettingsEntry {
      */
     private static void hookNativeKeyboardSettings(XposedInterface xposed, ClassLoader loader) {
         try {
-            Class<?> utils = Class.forName(IME_UTILS, false, loader);
+            // Initialize before hooking static methods so ART <clinit>/FixupStaticTrampolines
+            // completes first and does not overwrite our hooks or leave sCustomIme uninitialized.
+            Class<?> utils = Class.forName(IME_UTILS, true, loader);
+            Field customImeField = null;
+            try {
+                customImeField = utils.getDeclaredField("sCustomIme");
+                customImeField.setAccessible(true);
+                addCustomIme(customImeField, "com.google.android.inputmethod.latin");
+            } catch (Throwable ignored) { }
+
             int hooked = 0;
             for (Method m : utils.getDeclaredMethods()) {
                 if (m.getReturnType() != boolean.class) continue;
@@ -84,46 +105,48 @@ final class SettingsEntry {
                     hooked++;
                 }
             }
-            // Add current/third-party IMEs into sCustomIme so MiuiLanguageAndInputSettings enables all native rows.
-            try {
-                java.lang.reflect.Field f = utils.getDeclaredField("sCustomIme");
-                f.setAccessible(true);
-                Object list = f.get(null);
-                if (list instanceof java.util.List) {
-                    @SuppressWarnings("unchecked")
-                    java.util.List<String> custom = (java.util.List<String>) list;
-                    if (!custom.contains("com.google.android.inputmethod.latin")) {
-                        custom.add("com.google.android.inputmethod.latin");
-                    }
-                }
-            } catch (Throwable ignored) { }
-            try {
-                Class<?> kbdPage = Class.forName(KEYBOARD_PAGE, false, loader);
-                Method update = method(kbdPage, "updateInputMethodPreferenceViews");
-                xposed.hook(update).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-                    try {
-                        Object self = chain.getThisObject();
-                        Context ctx = (Context) self.getClass().getMethod("getContext").invoke(self);
-                        if (ctx != null) {
-                            String cur = (String) utils.getMethod("getCurrentInputMethod", Context.class).invoke(null, ctx);
-                            if (cur != null && !cur.isEmpty()) {
-                                java.lang.reflect.Field f = utils.getDeclaredField("sCustomIme");
-                                f.setAccessible(true);
-                                Object list = f.get(null);
-                                if (list instanceof java.util.List) {
-                                    @SuppressWarnings("unchecked")
-                                    java.util.List<String> custom = (java.util.List<String>) list;
-                                    if (!custom.contains(cur)) custom.add(cur);
-                                }
+            Field imeField = customImeField;
+            if (imeField != null) {
+                try {
+                    Class<?> kbdPage = Class.forName(KEYBOARD_PAGE, false, loader);
+                    Method update = method(kbdPage, "updateInputMethodPreferenceViews");
+                    Method getContext = kbdPage.getMethod("getContext");
+                    Method getCurrentIme = utils.getMethod("getCurrentInputMethod", Context.class);
+                    xposed.hook(update).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                        try {
+                            Object self = chain.getThisObject();
+                            Context ctx = self == null ? null : (Context) getContext.invoke(self);
+                            if (ctx != null) {
+                                String cur = (String) getCurrentIme.invoke(null, ctx);
+                                if (cur != null && !cur.isEmpty()) addCustomIme(imeField, cur);
                             }
-                        }
-                    } catch (Throwable ignored) { }
-                    return chain.proceed();
-                });
-            } catch (Throwable ignored) { }
+                        } catch (Throwable ignored) { }
+                        return chain.proceed();
+                    });
+                } catch (Throwable ignored) { }
+            }
             if (hooked > 0) Log.i(TAG, "HyperOS Settings: native enhanced keyboard options unlocked (" + hooked + ")");
         } catch (Throwable t) {
             Log.w(TAG, "HyperOS Settings: native keyboard unlock unavailable", t);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void addCustomIme(Field field, String pkg) throws IllegalAccessException {
+        Object list = field.get(null);
+        if (!(list instanceof List)) return;
+        List<String> custom = (List<String>) list;
+        synchronized (custom) {
+            if (custom.contains(pkg)) return;
+            try {
+                custom.add(pkg);
+            } catch (UnsupportedOperationException e) {
+                if (!Modifier.isFinal(field.getModifiers())) {
+                    List<String> mutable = new ArrayList<>(custom);
+                    mutable.add(pkg);
+                    field.set(null, mutable);
+                }
+            }
         }
     }
 
@@ -175,7 +198,8 @@ final class SettingsEntry {
 
     private static void add(Object group, Object row) throws Exception {
         for (Method m : group.getClass().getMethods()) {
-            if (m.getName().equals("addPreference") && m.getParameterCount() == 1) {
+            if (m.getName().equals("addPreference") && m.getParameterCount() == 1
+                    && m.getParameterTypes()[0].isInstance(row)) {
                 m.invoke(group, row);
                 return;
             }
@@ -196,7 +220,7 @@ final class SettingsEntry {
 
     /** Extras title and summary in the device language. */
     private static String[] texts(Context context) {
-        switch (context.getResources().getConfiguration().getLocales().get(0).getLanguage()) {
+        switch (Texts.primaryLocale(context).getLanguage()) {
             case "tr":
                 return new String[] {"Bildirim eklentileri", "Parçacıklı temizleme, canlı şarj ve müzik adası (XApps)"};
             case "ru":
@@ -211,7 +235,7 @@ final class SettingsEntry {
     }
 
     private static String[] aodTexts(Context context) {
-        switch (context.getResources().getConfiguration().getLocales().get(0).getLanguage()) {
+        switch (Texts.primaryLocale(context).getLanguage()) {
             case "tr":
                 return new String[] {"Her zaman açık ekran eklentileri (XAod)", "Zamanlayıcı, pil sınırı, kenar ışığı, şarj bilgisi, çalan şarkı ve kitler (XApps)",
                         "Kilit ekranı kitleri", "Saatin altına tarih, hava, alarm, pil ve daha fazlasını ekleyin (XApps)"};

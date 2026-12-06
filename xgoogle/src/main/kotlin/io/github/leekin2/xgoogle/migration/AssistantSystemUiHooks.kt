@@ -6,6 +6,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.os.Bundle
 import io.github.leekin2.xgoogle.migration.compat.ModernHookBridge as XposedBridge
+import io.github.leekin2.xgoogle.migration.compat.ModernHookRegistry
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook as XC_MethodHook
 import io.github.leekin2.xgoogle.migration.compat.ModernReflect as XposedHelpers
 import io.github.leekin2.xgoogle.migration.AssistantFeatureHooks.hookContextualSearchSystemFeature
@@ -73,10 +74,14 @@ internal object AssistantSystemUiHooks {
         val key = "systemui:application-attach"
         if (!installedHooks.add(key)) return
         runCatching {
-            XposedHelpers.findAndHookMethod(
+            val attach = XposedHelpers.findMethodExact(
                 Application::class.java,
                 "attach",
-                Context::class.java,
+                arrayOf(Context::class.java),
+            )
+            ModernHookRegistry.installCompat(
+                key,
+                attach,
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val context = param.args.firstOrNull() as? Context ?: return
@@ -86,12 +91,15 @@ internal object AssistantSystemUiHooks {
                         sequenceOf(
                             context.classLoader,
                             param.thisObject?.javaClass?.classLoader,
-                            Thread.currentThread().contextClassLoader
+                            Thread.currentThread().contextClassLoader,
                         ).filterNotNull().distinct().forEach { classLoader ->
                             hookSystemUiRoutes(classLoader)
                         }
+                        if ("systemui:native-assistant-route-scope" in installedHooks) {
+                            ModernHookRegistry.unhook(key)
+                        }
                     }
-                }
+                },
             )
         }.onFailure {
             installedHooks.remove(key)

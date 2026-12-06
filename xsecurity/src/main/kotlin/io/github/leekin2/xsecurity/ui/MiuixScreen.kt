@@ -119,6 +119,7 @@ fun MiuixScreen(state: UiState, actions: Actions) {
             }
         )
     }) { padding ->
+        val visibleSections = remember(state.aodOnly) { sectionsFor(state) }
         LazyColumn(
             Modifier.fillMaxHeight()
                 .then(if (blur) Modifier.layerBackdrop(backdrop).background(surface) else Modifier)
@@ -129,8 +130,8 @@ fun MiuixScreen(state: UiState, actions: Actions) {
             if (state.settingsOpen) {
                 item { SettingsPage(state, t, actions) }
             } else {
-                item { StatusHeader(state, t) }
-                items(sectionsFor(state), key = { it.id }) { section -> SectionCard(section, state, t, actions) }
+                item { StatusHeader(state, visibleSections, t) }
+                items(visibleSections, key = { it.id }) { section -> SectionCard(section, state, t, actions) }
                 item { RestartButton(state, t, actions) }
             }
         }
@@ -139,7 +140,7 @@ fun MiuixScreen(state: UiState, actions: Actions) {
 
 /** Shield badge, state and how many switches are on. */
 @Composable
-private fun StatusHeader(state: UiState, t: Texts) {
+private fun StatusHeader(state: UiState, sections: List<Section>, t: Texts) {
     val colors = MiuixTheme.colorScheme
     val dark = colors.surface.luminance() < 0.5f
     val (accent, icon, title) = when (state.connected) {
@@ -147,8 +148,8 @@ private fun StatusHeader(state: UiState, t: Texts) {
         false -> Triple(if (dark) Color(0xFFFF6B6B) else Color(0xFFD32F2F), Icons.Rounded.HighlightOff, t.inactive)
         true -> Triple(if (dark) Color(0xFF4ADE80) else Color(0xFF1B8A3C), Icons.Rounded.CheckCircle, t.active)
     }
-    val total = sectionsFor(state).sumOf { it.items.size }
-    val on = sectionsFor(state).sumOf { s -> s.items.count { state.values[it.key] == true } }
+    val total = sections.sumOf { it.items.size }
+    val on = sections.sumOf { s -> s.items.count { state.values[it.key] == true } }
     Card(Modifier.padding(horizontal = 12.dp).padding(top = 12.dp, bottom = 8.dp)) {
         Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(56.dp).clip(RoundedCornerShape(18.dp)).background(accent.copy(alpha = 0.16f)),

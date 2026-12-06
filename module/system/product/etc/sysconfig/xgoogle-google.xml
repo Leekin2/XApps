@@ -41,6 +41,11 @@
     <!-- Allow SetupWizard keeping at unrestricted mode of Battery usage. -->
     <bg-restriction-exemption package="com.google.android.setupwizard"/>
     <bg-restriction-exemption package="com.google.android.apps.setupwizard.searchselector"/>
+    <!-- Keep Google App & DSP hotword enrollment alive in Doze / screen-off. -->
+    <allow-in-power-save package="com.google.android.googlequicksearchbox" />
+    <bg-restriction-exemption package="com.google.android.googlequicksearchbox" />
+    <allow-in-power-save package="com.android.hotwordenrollment.xgoogle" />
+    <allow-in-power-save package="com.android.hotwordenrollment.okgoogle" />
 
     <!-- These Google applications all handle URLs to their websites by default -->
 

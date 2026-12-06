@@ -75,9 +75,9 @@ final class SecurityExtraHooks {
         if (lists.isEmpty()) throw new NoSuchMethodException("Macro block list not found");
         for (Method method : lists) hooks.install(method, chain -> new ArrayList<String>());
         // The "is this game blocked" check that reads the list.
-        for (Method list : lists) {
-            String descriptor = new org.luckypray.dexkit.wrap.DexMethod(list).serialize();
-            for (Method check : targets.matching("macro_check", () -> MethodMatcher.create().returnType("boolean")
+        for (int i = 0; i < lists.size(); i++) {
+            String descriptor = new org.luckypray.dexkit.wrap.DexMethod(lists.get(i)).serialize();
+            for (Method check : targets.matching("macro_check_" + i, () -> MethodMatcher.create().returnType("boolean")
                     .addInvoke(MethodMatcher.create().descriptor(descriptor)))) {
                 hooks.constant(check, false);
             }
@@ -214,12 +214,19 @@ final class SecurityExtraHooks {
             if (field.getType() == android.content.Context.class) { field.setAccessible(true); contextField = field; }
         }
         final java.lang.reflect.Field context = contextField;
+        Method warnMethod = null;
+        try {
+            Class<?> notify = Class.forName("com.miui.networkassistant.utils.NotificationUtil", false, loader);
+            warnMethod = notify.getDeclaredMethod("sendTetherOverLimitWaringNotify", android.content.Context.class);
+            warnMethod.setAccessible(true);
+        } catch (Throwable unavailable) {
+            hooks.error("hotspot warning method unavailable", unavailable);
+        }
+        final Method warn = warnMethod;
         hooks.install(over, chain -> {
             try {
-                Class<?> notify = Class.forName("com.miui.networkassistant.utils.NotificationUtil", false, loader);
-                Method warn = notify.getDeclaredMethod("sendTetherOverLimitWaringNotify", android.content.Context.class);
-                warn.setAccessible(true);
-                if (context != null) warn.invoke(null, context.get(chain.getThisObject()));
+                Object ctx = context == null ? null : context.get(chain.getThisObject());
+                if (warn != null && ctx != null) warn.invoke(null, ctx);
             } catch (Throwable unavailable) {
                 hooks.error("hotspot warning", unavailable);
             }
@@ -279,7 +286,8 @@ final class SecurityExtraHooks {
             for (Method method : privacy.getDeclaringClass().getDeclaredMethods()) {
                 if (method.getReturnType() == boolean.class && method.getParameterCount() == 0
                         && !Modifier.isAbstract(method.getModifiers()) && !method.equals(privacy)) {
-                    for (Method called : targets.invokedBy("beauty_privacy_" + method.getName(), method)) {
+                    String cacheKey = "beauty_privacy_" + privacy.getDeclaringClass().getName() + "_" + method.getName();
+                    for (Method called : targets.invokedBy(cacheKey, method)) {
                         if (called.equals(privacy)) { hooks.constant(method, true); count++; break; }
                     }
                 }
@@ -425,24 +433,28 @@ final class SecurityExtraHooks {
         Method context = fragment.getMethod("getContext");
         final java.lang.reflect.Field info = infoField;
         final java.lang.reflect.Field group = categoryField;
+        final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
         hooks.install(addRow, chain -> {
             Object result = chain.proceed();
-            Object self = chain.getThisObject();
+            java.lang.ref.WeakReference<Object> selfRef = new java.lang.ref.WeakReference<>(chain.getThisObject());
             // The stock rows come in one go; ours follow once they are all in.
-            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            mainHandler.post(() -> {
+                Object self = selfRef.get();
+                if (self == null) return;
                 try {
                     Object section = group.get(self);
                     android.content.pm.PackageInfo pkg = (android.content.pm.PackageInfo) info.get(self);
                     Context ctx = (Context) context.invoke(self);
-                    if (section == null || pkg == null || ctx == null || (find.invoke(section, "xsecurity_uid") != null || find.invoke(section, "xsecurity_installed") != null)) return;
+                    if (section == null || pkg == null || pkg.applicationInfo == null || ctx == null
+                            || (find.invoke(section, "xsecurity_uid") != null || find.invoke(section, "xsecurity_installed") != null)) return;
                     boolean tr = "tr".equals(java.util.Locale.getDefault().getLanguage());
                     android.content.pm.ApplicationInfo app = pkg.applicationInfo;
                     java.util.List<String[]> rows = new java.util.ArrayList<>();
                     if (Features.enabled(Features.APP_INFO)) {
                         rows.add(new String[] {"xsecurity_version_code", tr ? "Sürüm kodu" : "Version code", String.valueOf(pkg.getLongVersionCode())});
                         rows.add(new String[] {"xsecurity_uid", "UID", String.valueOf(app.uid)});
-                        rows.add(new String[] {"xsecurity_data", tr ? "Veri klasörü" : "Data folder", app.dataDir});
-                        rows.add(new String[] {"xsecurity_apk", tr ? "APK dosyası" : "APK file", app.sourceDir});
+                        rows.add(new String[] {"xsecurity_data", tr ? "Veri klasörü" : "Data folder", app.dataDir != null ? app.dataDir : ""});
+                        rows.add(new String[] {"xsecurity_apk", tr ? "APK dosyası" : "APK file", app.sourceDir != null ? app.sourceDir : ""});
                         rows.add(new String[] {"xsecurity_min_sdk", tr ? "En düşük SDK" : "Minimum SDK", String.valueOf(app.minSdkVersion)});
                         rows.add(new String[] {"xsecurity_target_sdk", tr ? "Hedef SDK" : "Target SDK", String.valueOf(app.targetSdkVersion)});
                         rows.add(new String[] {"xsecurity_play_store", tr ? "Play Store’da aç" : "Open in Play Store", ""});
@@ -459,7 +471,7 @@ final class SecurityExtraHooks {
                                 case "hashCode":
                                     return System.identityHashCode(proxy);
                                 case "equals":
-                                    return proxy == args[0];
+                                    return args != null && args.length == 1 && proxy == args[0];
                                 case "toString":
                                     return "xsecurity_play_store".equals(row[0]) ? "xsecurity_play_store" : "xsecurity_copy";
                                 default:
@@ -469,8 +481,10 @@ final class SecurityExtraHooks {
                                         return true;
                                     }
                                     android.content.ClipboardManager clip = (android.content.ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
-                                    clip.setPrimaryClip(android.content.ClipData.newPlainText(row[1], row[2]));
-                                    android.widget.Toast.makeText(ctx, tr ? "Kopyalandı" : "Copied", android.widget.Toast.LENGTH_SHORT).show();
+                                    if (clip != null) {
+                                        clip.setPrimaryClip(android.content.ClipData.newPlainText(row[1], row[2]));
+                                        android.widget.Toast.makeText(ctx, tr ? "Kopyalandı" : "Copied", android.widget.Toast.LENGTH_SHORT).show();
+                                    }
                                     return true;
                             }
                         });

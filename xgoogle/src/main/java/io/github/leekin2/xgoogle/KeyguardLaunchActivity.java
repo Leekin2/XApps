@@ -23,7 +23,8 @@ public final class KeyguardLaunchActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        Intent target = target(getIntent().getData());
+        Intent incoming = getIntent();
+        Intent target = target(incoming == null ? null : incoming.getData());
         if (target == null) { finish(); return; }
         KeyguardManager keyguard = getSystemService(KeyguardManager.class);
         if (keyguard == null || !keyguard.isKeyguardLocked()) { open(target); return; }
@@ -54,6 +55,7 @@ public final class KeyguardLaunchActivity extends Activity {
         Intent ask = new Intent(SHOW_ASSISTANT).setPackage("com.android.systemui");
         sendOrderedBroadcast(ask, null, new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context context, Intent intent) {
+                if (isFinishing() || isDestroyed()) return;
                 if (getResultCode() != 1) {
                     Intent gemini = getPackageManager().getLaunchIntentForPackage("com.google.android.apps.bard");
                     Intent app = gemini != null ? gemini : new Intent(Intent.ACTION_ASSIST).setPackage(GOOGLE);
@@ -74,11 +76,12 @@ public final class KeyguardLaunchActivity extends Activity {
         sendOrderedBroadcast(new Intent(SHOW_HOME_CONTROLS).setPackage("com.android.systemui"), null,
                 new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context context, Intent intent) {
+                if (isFinishing() || isDestroyed()) return;
                 if (getResultCode() == 1) { finish(); return; }
                 Intent app = getPackageManager().getLaunchIntentForPackage(HOME);
                 if (app == null) { finish(); return; }
                 keyguard.requestDismissKeyguard(KeyguardLaunchActivity.this, new KeyguardManager.KeyguardDismissCallback() {
-                    @Override public void onDismissSucceeded() { open(app); }
+                    @Override public void onDismissSucceeded() { if (!isFinishing() && !isDestroyed()) open(app); }
                     @Override public void onDismissCancelled() { finish(); }
                     @Override public void onDismissError() { finish(); }
                 });
@@ -95,9 +98,10 @@ public final class KeyguardLaunchActivity extends Activity {
         sendOrderedBroadcast(new Intent(SHOW_WALLET).setPackage("com.android.systemui"), null,
                 new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context context, Intent intent) {
+                if (isFinishing() || isDestroyed()) return;
                 if (getResultCode() == 1) { finish(); return; }
                 keyguard.requestDismissKeyguard(KeyguardLaunchActivity.this, new KeyguardManager.KeyguardDismissCallback() {
-                    @Override public void onDismissSucceeded() { open(wallet); }
+                    @Override public void onDismissSucceeded() { if (!isFinishing() && !isDestroyed()) open(wallet); }
                     @Override public void onDismissCancelled() { finish(); }
                     @Override public void onDismissError() { finish(); }
                 });

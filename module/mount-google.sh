@@ -23,10 +23,20 @@ apply_google_mount_choice() {
     mount_live="$mount_root/system/priv-app/GoogleQuickSearchBox"
     mount_parked="$mount_root/google-app-off"
     if [ -e /data/adb/xapps_google_mount_off ]; then
-        if [ -e "$mount_live" ] && [ ! -e "$mount_parked" ]; then
-            mv "$mount_live" "$mount_parked" || return 1
+        if [ -e "$mount_live" ]; then
+            if [ ! -e "$mount_parked" ]; then
+                mv "$mount_live" "$mount_parked" || return 1
+            elif [ ! -f "$mount_live/base.apk" ]; then
+                # Leftover stub directory (e.g. .replace from update) while real APKs are already parked.
+                rm -rf "$mount_live" || return 1
+            fi
         fi
-    elif [ -e "$mount_parked" ] && [ ! -e "$mount_live" ]; then
-        mkdir -p "${mount_live%/*}" && mv "$mount_parked" "$mount_live" || return 1
+    elif [ -e "$mount_parked" ]; then
+        if [ ! -e "$mount_live" ]; then
+            mkdir -p "${mount_live%/*}" && mv "$mount_parked" "$mount_live" || return 1
+        elif [ ! -f "$mount_live/base.apk" ] && [ -f "$mount_parked/base.apk" ]; then
+            rm -rf "$mount_live" && mv "$mount_parked" "$mount_live" || return 1
+        fi
     fi
+    return 0
 }

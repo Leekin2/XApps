@@ -100,12 +100,13 @@ fun MaterialScreen(state: UiState, actions: Actions) {
             )
         }
     ) { padding ->
+        val visibleSections = remember(state.aodOnly) { sectionsFor(state) }
         LazyColumn(contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 32.dp)) {
             if (state.settingsOpen) {
                 item { SettingsPage(state, t, actions) }
             } else {
-                item { StatusHeader(state, t) }
-                items(sectionsFor(state), key = { it.id }) { section -> SectionCard(section, state, t, actions) }
+                item { StatusHeader(state, visibleSections, t) }
+                items(visibleSections, key = { it.id }) { section -> SectionCard(section, state, t, actions) }
                 item {
                     Button(onClick = actions.onRestart, enabled = state.connected == true && !state.restarting,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 16.dp)) {
@@ -122,15 +123,15 @@ fun MaterialScreen(state: UiState, actions: Actions) {
 }
 
 @Composable
-private fun StatusHeader(state: UiState, t: Texts) {
+private fun StatusHeader(state: UiState, sections: List<Section>, t: Texts) {
     val scheme = MaterialTheme.colorScheme
     val (accent, icon, title) = when (state.connected) {
         null -> Triple(scheme.primary, Icons.Rounded.HourglassTop, t.connecting)
         false -> Triple(scheme.error, Icons.Rounded.HighlightOff, t.inactive)
         true -> Triple(Color(0xFF2E9D57), Icons.Rounded.CheckCircle, t.active)
     }
-    val total = sectionsFor(state).sumOf { it.items.size }
-    val on = sectionsFor(state).sumOf { s -> s.items.count { state.values[it.key] == true } }
+    val total = sections.sumOf { it.items.size }
+    val on = sections.sumOf { s -> s.items.count { state.values[it.key] == true } }
     ElevatedCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
         Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(56.dp).clip(RoundedCornerShape(18.dp)).background(accent.copy(alpha = 0.16f)), contentAlignment = Alignment.Center) {

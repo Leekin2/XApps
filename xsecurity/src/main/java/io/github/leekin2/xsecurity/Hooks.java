@@ -7,6 +7,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Executable;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Installs hooks in protective mode and logs to both logcat and the LSPosed log. */
 final class Hooks {
@@ -22,6 +23,25 @@ final class Hooks {
 
     /** The method no longer runs and always answers {@code value} (a "supported" check turned on). */
     void constant(Method method, Object value) {
+        if (java.lang.reflect.Modifier.isStatic(method.getModifiers())) {
+            Class<?> owner = method.getDeclaringClass();
+            AtomicBoolean initialized = new AtomicBoolean();
+            install(method, chain -> {
+                // On Android 17 ART/LSPosed, intercepting a static method without calling proceed()
+                // can skip <clinit>, leaving static final fields (such as gamebooster.utils.t's
+                // display-style Map) null and crashing callers with NPE. Initialize lazily once
+                // when the app itself first invokes the method; set the flag only after <clinit>
+                // completes so concurrent callers block on the JVM class-init lock instead of
+                // racing ahead with uninitialized static fields.
+                if (!initialized.get()) {
+                    try { Class.forName(owner.getName(), true, owner.getClassLoader()); }
+                    catch (Throwable ignored) { }
+                    finally { initialized.set(true); }
+                }
+                return value;
+            });
+            return;
+        }
         install(method, chain -> value);
     }
 
@@ -43,7 +63,10 @@ final class Hooks {
     /** Runs {@code base} (a superclass constructor) on a new {@code type}, for subclasses whose own constructor R8 removed. */
     Object newInstanceSpecial(Constructor<?> base, Class<?> type, Object... args) throws Throwable {
         try { return module.getInvoker(base).newInstanceSpecial(type, args); }
-        catch (InvocationTargetException failure) { throw failure.getCause(); }
+        catch (InvocationTargetException failure) {
+            Throwable cause = failure.getCause();
+            throw cause != null ? cause : failure;
+        }
     }
 
     void info(String message) {

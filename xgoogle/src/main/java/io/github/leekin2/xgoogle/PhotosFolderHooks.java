@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
 import org.luckypray.dexkit.DexKitBridge;
 import org.luckypray.dexkit.query.FindMethod;
@@ -24,7 +25,7 @@ final class PhotosFolderHooks {
     private static boolean done;
 
     static void install(HookInstaller hooks, ClassLoader loader, String processName, String apkPath, String dataDir) {
-        if (!PhotosUnlimitedHooks.PHOTOS.equals(processName)) return;
+        if (!PhotosUnlimitedHooks.PHOTOS.equals(processName) || apkPath == null || apkPath.isEmpty()) return;
         synchronized (PhotosFolderHooks.class) {
             if (done) return;
             done = true;
@@ -35,7 +36,11 @@ final class PhotosFolderHooks {
                 hooks.info("PHOTOS_DCIM: camera folder check not found; backup left as it is");
                 return;
             }
-            hooks.install(check, chain -> Boolean.FALSE);
+            // Proceed so ART runs <clinit> if the helper class was not yet initialized.
+            hooks.install(check, chain -> {
+                Object result = chain.proceed();
+                return FeatureConfig.enabled(FeaturePolicy.PHOTOS_DCIM) ? Boolean.FALSE : result;
+            });
             hooks.info("PHOTOS_DCIM: DCIM folders follow their own backup switch");
         } catch (Throwable error) {
             hooks.error("PHOTOS_DCIM: camera folder check left as it is", error);
@@ -61,13 +66,19 @@ final class PhotosFolderHooks {
         }
         Method found = find(loader, apkPath);
         if (cache != null) {
-            try {
-                File temporary = File.createTempFile("xgoogle_photos_dcim", ".tmp", new File(dataDir));
-                Files.write(temporary.toPath(), (key + "\n" + (found == null ? "" : new DexMethod(found).serialize()))
-                        .getBytes(StandardCharsets.UTF_8));
-                if (!temporary.renameTo(cache)) temporary.delete();
-            } catch (IOException | RuntimeException unwritable) {
-                hooks.info("PHOTOS_DCIM cache not written: " + unwritable);
+            File parent = cache.getParentFile();
+            if (parent != null && parent.isDirectory()) {
+                File temporary = null;
+                try {
+                    temporary = File.createTempFile("xgoogle_photos_dcim", ".tmp", parent);
+                    Files.write(temporary.toPath(), (key + "\n" + (found == null ? "" : new DexMethod(found).serialize()))
+                            .getBytes(StandardCharsets.UTF_8));
+                    Files.move(temporary.toPath(), cache.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException | RuntimeException unwritable) {
+                    hooks.info("PHOTOS_DCIM cache not written: " + unwritable);
+                } finally {
+                    if (temporary != null) temporary.delete();
+                }
             }
         }
         return found;

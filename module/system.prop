@@ -1,0 +1,2 @@
+# "Hey Google" (Assistant voice match) requires an OPA-eligible device property.
+ro.opa.eligible_device=true

@@ -34,7 +34,8 @@ internal object GoogleSettingsEntryHooks {
                         if (id == 0) return
                         val isGoogle = { header: Any? ->
                             header != null &&
-                                runCatching { XposedHelpers.getObjectField(header, "id") as Long }.getOrNull() == id.toLong()
+                                (runCatching { XposedHelpers.getObjectField(header, "id") }.getOrNull() as? Number)
+                                    ?.toLong() == id.toLong()
                         }
                         if (FeatureConfig.enabled(FeaturePolicy.GOOGLE_ENTRY)) {
                             if (headers.none(isGoogle)) XposedHelpers.callMethod(param.thisObject, "AddGoogleSettingsHeaders", headers)

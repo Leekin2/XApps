@@ -2,6 +2,8 @@ package io.github.leekin2.xgoogle;
 
 /** XGoogle runs on HyperOS only. */
 public final class SystemCompatibility {
+    private static volatile Boolean cachedHyperOs;
+
     private SystemCompatibility() { }
 
     public static boolean isSupported() {
@@ -9,6 +11,14 @@ public final class SystemCompatibility {
     }
 
     public static boolean isHyperOs() {
+        Boolean cached = cachedHyperOs;
+        if (cached != null) return cached;
+        boolean detected = detectHyperOs();
+        cachedHyperOs = detected;
+        return detected;
+    }
+
+    private static boolean detectHyperOs() {
         try {
             Class<?> properties = Class.forName("android.os.SystemProperties");
             String version = (String) properties.getMethod("get", String.class)

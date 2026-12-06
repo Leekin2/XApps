@@ -57,6 +57,9 @@ final class FindDeviceHooks {
     private Resolved cache;
     private long retryAfter;
     private final Map<String, Long> lastRefreshCommand = new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile Constructor<?> reportTaskCtor;
+    private volatile Method reportTaskRun;
+    private static volatile Method cachedCurrentApp;
 
     FindDeviceHooks(Hooks hooks, ClassLoader loader) {
         this.hooks = hooks;
@@ -154,8 +157,9 @@ final class FindDeviceHooks {
                 attach(point, gps);
                 addressed = !gps.optString("address", "").isEmpty();
                 if (addressed) {
+                    Context ctx = (Context) getContext.invoke(command);
                     long stamp = System.currentTimeMillis();
-                    if (report(point, (Context) getContext.invoke(command), stamp)) {
+                    if (ctx != null && report(point, ctx, stamp)) {
                         replyStamp.put(command, stamp);
                         addressed = false;
                     }
@@ -163,8 +167,10 @@ final class FindDeviceHooks {
             }
             Object result = chain.proceed();
             // The first report failed: the record must still end up with the address.
-            if (addressed && "NETWORK".equals(String.valueOf(result)))
-                report(point, (Context) getContext.invoke(command), System.currentTimeMillis());
+            if (addressed && "NETWORK".equals(String.valueOf(result))) {
+                Context ctx = (Context) getContext.invoke(command);
+                if (ctx != null) report(point, ctx, System.currentTimeMillis());
+            }
             return result;
         });
         int stamps = 0;
@@ -203,20 +209,40 @@ final class FindDeviceHooks {
         Method isPadOrPhone = device.getMethod("isPadOrPhone");
         Method getFid = device.getMethod("getFid");
         // Only remote devices get this mission; the device itself reports on another path.
-        Constructor<?> mission = loader.loadClass(ROOT + ".coreserver.business.refresh.DeviceDetailRefreshMission")
-                .getDeclaredConstructors()[0];
+        Constructor<?>[] ctors = loader.loadClass(ROOT + ".coreserver.business.refresh.DeviceDetailRefreshMission")
+                .getDeclaredConstructors();
+        Constructor<?> mission = ctors[0];
+        for (Constructor<?> c : ctors) {
+            if (c.getParameterCount() > 0 && c.getParameterTypes()[0] == device) {
+                mission = c;
+                break;
+            }
+        }
         hooks.install(mission, chain -> {
             Object result = chain.proceed();
             Object target = chain.getArg(0);
             if (device.isInstance(target) && Boolean.TRUE.equals(isPadOrPhone.invoke(target))) {
                 String id = String.valueOf(getFid.invoke(target));
                 long now = SystemClock.elapsedRealtime();
-                Long last = lastRefreshCommand.get(id);
-                if (last == null || now - last > 15000) {
-                    lastRefreshCommand.put(id, now);
+                if (lastRefreshCommand.size() > 64) {
+                    lastRefreshCommand.entrySet().removeIf(e -> now - e.getValue() > 60_000L);
+                }
+                boolean[] shouldSend = {false};
+                lastRefreshCommand.compute(id, (k, last) -> {
+                    if (last == null || now - last > 15000) {
+                        shouldSend[0] = true;
+                        return now;
+                    }
+                    return last;
+                });
+                if (shouldSend[0]) {
                     new Thread(() -> {
                         try {
                             Context context = application();
+                            if (context == null) {
+                                lastRefreshCommand.remove(id);
+                                return;
+                            }
                             Object reply = sender.invoke(get.invoke(null, context), context, target, locate);
                             int code = reply instanceof JSONObject ? ((JSONObject) reply).optInt("code", -1) : -1;
                             if (code != 0) {
@@ -241,11 +267,17 @@ final class FindDeviceHooks {
 
     private boolean report(Object point, Context context, long stamp) {
         try {
-            Class<?> type = loader.loadClass(ROOT + ".coreserver.business.device.ReportLocationMission$ReportLocationTask");
-            Constructor<?> constructor = type.getDeclaredConstructor(location, Context.class);
-            constructor.setAccessible(true);
-            Method run = type.getDeclaredMethod("run", Object.class);
-            run.setAccessible(true);
+            Constructor<?> constructor = reportTaskCtor;
+            Method run = reportTaskRun;
+            if (constructor == null || run == null) {
+                Class<?> type = loader.loadClass(ROOT + ".coreserver.business.device.ReportLocationMission$ReportLocationTask");
+                constructor = type.getDeclaredConstructor(location, Context.class);
+                constructor.setAccessible(true);
+                run = type.getDeclaredMethod("run", Object.class);
+                run.setAccessible(true);
+                reportTaskCtor = constructor;
+                reportTaskRun = run;
+            }
             reportStamp.set(stamp);
             reportAccepted.remove();
             run.invoke(constructor.newInstance(point, context), new Object[] {null});
@@ -344,8 +376,10 @@ final class FindDeviceHooks {
         hooks.install(route, chain -> {
             Context context = (Context) chain.getArg(0);
             List<?> points = (List<?>) chain.getArg(1);
+            if (context == null) return chain.proceed();
             Object target = null;
             if (points != null) for (Object point : points) {
+                if (point == null) continue;
                 if (target == null) target = point;
                 if ("google".equals(type.get(point))) { target = point; break; }
             }
@@ -467,6 +501,9 @@ final class FindDeviceHooks {
             cache = new Resolved(y, x, line, component, now);
             retryAfter = 0;
             return cache;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return cache;
         } catch (Throwable failure) {
             hooks.info("Find Device: address unavailable: " + failure.getClass().getSimpleName());
             return null;
@@ -474,7 +511,12 @@ final class FindDeviceHooks {
     }
 
     private static Context application() throws ReflectiveOperationException {
-        return (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
+        Method m = cachedCurrentApp;
+        if (m == null) {
+            m = Class.forName("android.app.ActivityThread").getMethod("currentApplication");
+            cachedCurrentApp = m;
+        }
+        return (Context) m.invoke(null);
     }
 
     private static Method single(List<Method> methods) throws NoSuchMethodException {

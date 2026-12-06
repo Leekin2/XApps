@@ -132,22 +132,26 @@ final class ToolboxHooks {
                 }
             });
         }
+        java.util.Set<String> existingActions = new java.util.HashSet<>(list.size() * 2);
+        for (Object item : list) {
+            Object act = action.invoke(item);
+            if (act instanceof String s) existingActions.add(s);
+        }
         java.util.ArrayList<Object> added = new java.util.ArrayList<>();
         int skipped = 0;
         for (Tool tool : more) {
             if (tool == MOTION ? !Features.enabled(Features.CAR_SICKNESS) : !Features.enabled(Features.TOOLBOX)) continue;
+            if (existingActions.contains(tool.intent())) continue;
             if (tool.needsPackage() != null && !installed(app, tool.needsPackage())) continue;
             Intent destination = Intent.parseUri(tool.intent(), 0);
             if (destination.resolveActivity(app.getPackageManager()) == null) { skipped++; continue; }
             int title = app.getResources().getIdentifier(tool.title(), "string", app.getPackageName());
             int icon = app.getResources().getIdentifier(tool.icon(), "drawable", app.getPackageName());
             if (icon == 0) icon = android.R.drawable.ic_menu_manage;
-            boolean present = false;
-            for (Object item : list) if (tool.intent().equals(action.invoke(item))) { present = true; break; }
-            if (present) continue;
             Object entry = create.newInstance(title == 0 ? fallbackTitle(tool.title()) : app.getString(title), null, icon, tool.intent());
             statKey.invoke(entry, "xsecurity_" + tool.icon());
             added.add(entry);
+            existingActions.add(tool.intent());
         }
         int index = at < 0 ? Math.max(0, list.size() - 1) : Math.min(at, list.size());
         list.addAll(index, added);
@@ -267,9 +271,16 @@ final class ToolboxHooks {
         }
     }
 
+    private static volatile Method cachedCurrentApplication;
+
     private static Context currentApplication() {
         try {
-            return (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
+            Method m = cachedCurrentApplication;
+            if (m == null) {
+                m = Class.forName("android.app.ActivityThread").getMethod("currentApplication");
+                cachedCurrentApplication = m;
+            }
+            return (Context) m.invoke(null);
         } catch (Throwable unavailable) {
             return null;
         }

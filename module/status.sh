@@ -1,5 +1,6 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
+[ "$MODDIR" = "$0" ] && MODDIR=.
 google='⚠️Google is not a system app'
 enrollment='⚠️Enrollment components not ready'
 dsp='⚠️DSP not working'
@@ -13,14 +14,24 @@ fi
 library=$(pm list libraries 2>/dev/null)
 if pm path com.android.hotwordenrollment.xgoogle 2>/dev/null | grep -q '^package:' &&
    pm path com.android.hotwordenrollment.okgoogle 2>/dev/null | grep -q '^package:' &&
-   printf '%s\n' "$library" | grep -q 'com.android.hotwordenrollment.common.util'; then
+   [ -r /data/xapps_fw/com.android.hotwordenrollment.common.util.jar ] &&
+   printf '%s\n' "$library" | grep -Fq 'com.android.hotwordenrollment.common.util'; then
     enrollment='✅Enrollment components loaded'
 fi
-# BusyBox ships in a different place per root manager (KernelSU, Magisk, APatch).
-for BB in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /data/adb/ap/bin/busybox; do
-    [ -x "$BB" ] && break
+# BusyBox ships in a different place per root manager (KernelSU, APatch, Magisk).
+BB=""
+for candidate in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
+    if [ -x "$candidate" ]; then BB="$candidate"; break; fi
 done
-state=$(dumpsys -t 10 voiceinteraction 2>/dev/null | "$BB" awk -f "$MODDIR/hotword-status.awk")
+if [ -n "$BB" ]; then
+    state=$(dumpsys -t 10 voiceinteraction 2>/dev/null | "$BB" awk -f "$MODDIR/hotword-status.awk")
+elif command -v busybox > /dev/null 2>&1; then
+    state=$(dumpsys -t 10 voiceinteraction 2>/dev/null | busybox awk -f "$MODDIR/hotword-status.awk")
+elif command -v awk > /dev/null 2>&1; then
+    state=$(dumpsys -t 10 voiceinteraction 2>/dev/null | awk -f "$MODDIR/hotword-status.awk")
+else
+    state=unknown
+fi
 # The awk check sees a live, initialized detector session, not confirmed listening.
 case "$state" in
     dsp) dsp='✅DSP session ready' ;;
@@ -50,7 +61,9 @@ fi
 base="$MODDIR/module.prop.base"
 if ! grep -q '^id=' "$base" 2>/dev/null; then
     grep -q '^id=' "$MODDIR/module.prop" 2>/dev/null || exit 1
-    grep -av '^description=' "$MODDIR/module.prop" > "$base" || exit 1
+    base_tmp="$base.$$"
+    grep -av '^description=' "$MODDIR/module.prop" > "$base_tmp" || { rm -f "$base_tmp"; exit 1; }
+    mv -f "$base_tmp" "$base" || { rm -f "$base_tmp"; exit 1; }
 fi
 # The boot script and the app can run this at the same time; each writes its own file.
 tmp="$MODDIR/module.prop.$$"

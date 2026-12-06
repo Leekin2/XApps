@@ -30,11 +30,13 @@ import io.github.libxposed.service.XposedService
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class MainActivity : ComponentActivity() {
     private val worker = Executors.newSingleThreadExecutor()
     private val liveKeys = setOf(FeaturePolicy.CIRCLE_VIBRATE, FeaturePolicy.HEY_GOOGLE,
-        FeaturePolicy.CIRCLE_LONG_PRESS, FeaturePolicy.CIRCLE_SIDE_HOLD, FeaturePolicy.CIRCLE_DOUBLE_TAP, FeaturePolicy.POWER_KEY)
+        FeaturePolicy.CIRCLE_LONG_PRESS, FeaturePolicy.CIRCLE_SIDE_HOLD, FeaturePolicy.CIRCLE_DOUBLE_TAP,
+        FeaturePolicy.POWER_KEY)
     private val savingKeys = mutableSetOf<String>()
     private var preferences: SharedPreferences? = null
     private var companionCheckedThisResume = false
@@ -79,6 +81,18 @@ class MainActivity : ComponentActivity() {
         refreshGoogleMount()
     }
 
+    private fun runAsync(onRejected: (() -> Unit)? = null, task: () -> Unit) {
+        if (isDestroyed || worker.isShutdown) {
+            onRejected?.invoke()
+            return
+        }
+        try {
+            worker.execute(task)
+        } catch (_: RejectedExecutionException) {
+            onRejected?.invoke()
+        }
+    }
+
     override fun onDestroy() {
         SettingsConnection.detach(this)
         worker.shutdown()
@@ -105,8 +119,8 @@ class MainActivity : ComponentActivity() {
     private fun requestMissingScope(service: XposedService) {
         runCatching {
             val scope = service.scope.toSet()
-            val declared = javaClass.classLoader!!.getResourceAsStream("META-INF/xposed/scope.list")
-                .bufferedReader().readLines().map(String::trim)
+            val declared = javaClass.classLoader?.getResourceAsStream("META-INF/xposed/scope.list")
+                ?.bufferedReader()?.use { it.readLines() }?.map(String::trim).orEmpty()
                 .plus(if (state.features[FeaturePolicy.WALLET] == true) listOf(WalletPowerPolicy.WALLET_PACKAGE) else emptyList())
             val missing = declared.filter { it.isNotEmpty() && it != "system" && it !in scope }
                 .filter { it != "com.android.camera" || state.features[FeaturePolicy.CAMERA_LENS] == true }
@@ -191,11 +205,12 @@ class MainActivity : ComponentActivity() {
             key == FeaturePolicy.POWER_KEY && state.companion.installed -> { on -> CompanionInstaller.applyHyperOsPowerKey(on) }
             else -> null
         }
-        worker.execute {
+        val appContext = applicationContext
+        runAsync(onRejected = { savingKeys.remove(key) }) {
             var paymentChanged = false
             val result = runCatching {
                 // The double press opens the default wallet: make sure that is Google before saving.
-                if (key == FeaturePolicy.WALLET && enabled) paymentChanged = WalletPayment(applicationContext).ensureGoogle()
+                if (key == FeaturePolicy.WALLET && enabled) paymentChanged = WalletPayment(appContext).ensureGoogle()
                 system?.let { apply ->
                     runCatching { apply(enabled) }.onFailure {
                         throw if (it is RootShell.Failure) it
@@ -227,7 +242,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshGoogleMount() {
-        worker.execute {
+        runAsync {
             val mounted = runCatching { CompanionInstaller.googleMountEnabled() }.getOrNull()
             runOnUiThread {
                 if (!isDestroyed) state = state.copy(googleMountEnabled = mounted)
@@ -238,7 +253,7 @@ class MainActivity : ComponentActivity() {
     private fun changeGoogleMount(enabled: Boolean) {
         if (state.googleMountBusy || state.googleMountEnabled == null) return
         state = state.copy(googleMountBusy = true)
-        worker.execute {
+        runAsync(onRejected = { state = state.copy(googleMountBusy = false) }) {
             val result = runCatching { CompanionInstaller.setGoogleMountEnabled(enabled) }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
@@ -259,8 +274,9 @@ class MainActivity : ComponentActivity() {
             (lastCheck != null && SystemClock.elapsedRealtime() - lastCheck < 30_000L))) return
         companionCheckedThisResume = true
         state = state.copy(busy = true, companion = CompanionState.CHECKING)
-        worker.execute {
-            val result = runCatching { CompanionState.valueOf(CompanionInstaller.check(this)) }
+        val appContext = applicationContext
+        runAsync(onRejected = { state = state.copy(busy = false) }) {
+            val result = runCatching { CompanionState.valueOf(CompanionInstaller.check(appContext)) }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 state = state.copy(busy = false)
@@ -299,12 +315,14 @@ class MainActivity : ComponentActivity() {
         companionCheckedAt = null
         state = state.copy(busy = true, companion = CompanionState.INSTALLING, dialog = DialogKind.NONE)
         val t = texts
+        val appContext = applicationContext
         val navigationOff = state.features[FeaturePolicy.NAVIGATION] == false
         val powerOff = state.features[FeaturePolicy.POWER_KEY] == false
-        worker.execute {
+        runAsync(onRejected = { state = state.copy(busy = false, companion = CompanionState.UNKNOWN) }) {
+            var mounted: Boolean? = null
             val result = runCatching {
-                CompanionInstaller.install(this)
-                refreshGoogleMount()
+                CompanionInstaller.install(appContext)
+                mounted = runCatching { CompanionInstaller.googleMountEnabled() }.getOrNull()
                 // Without this marker the companion's first boot would take the nav handle.
                 if (navigationOff && SystemCompatibility.isHyperOs()) CompanionInstaller.applyHyperOsNavigationKey(false)
                 if (powerOff && SystemCompatibility.isHyperOs()) CompanionInstaller.applyHyperOsPowerKey(false)
@@ -315,7 +333,10 @@ class MainActivity : ComponentActivity() {
             }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
-                state = state.copy(busy = false)
+                state = state.copy(
+                    busy = false,
+                    googleMountEnabled = if (result.isSuccess) mounted else state.googleMountEnabled,
+                )
                 syncPreferences()
                 result.onSuccess {
                     state = state.copy(companion = CompanionState.PENDING)
@@ -409,7 +430,7 @@ class MainActivity : ComponentActivity() {
     private fun checkUpdates() {
         if (state.update == io.github.leekin2.xgoogle.ui.UpdateStatus.CHECKING) return
         state = state.copy(update = io.github.leekin2.xgoogle.ui.UpdateStatus.CHECKING)
-        worker.execute {
+        runAsync(onRejected = { state = state.copy(update = io.github.leekin2.xgoogle.ui.UpdateStatus.IDLE) }) {
             val result = runCatching { UpdateChecker.latest() }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
@@ -433,7 +454,7 @@ class MainActivity : ComponentActivity() {
     private fun openEarthquakeAlerts() {
         val t = texts
         val user = android.os.Process.myUid() / 100000
-        worker.execute {
+        runAsync {
             val result = runCatching {
                 val output = RootShell.run("am start --user $user -n $EARTHQUAKE_ACTIVITY", 15)
                 // am can report a missing activity and still exit 0.
@@ -461,13 +482,14 @@ class MainActivity : ComponentActivity() {
         val restore = Intent().setClassName(RESTORE_PACKAGE, RESTORE_ACTIVITY).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val t = texts
         val user = android.os.Process.myUid() / 100000
+        val appPm = applicationContext.packageManager
         state = state.copy(restoreOpening = true)
-        worker.execute {
+        runAsync(onRejected = { state = state.copy(restoreOpening = false) }) {
             // On Pixels Android Switch is a system app; installed from Play it lacks the secure
             // settings permission and crashes when it records the restore (skipped or finished).
             val preparation = runCatching {
                 GoogleRestoreAccess.prepare(
-                    { packageManager.checkPermission(GoogleRestoreAccess.SECURE_SETTINGS, RESTORE_PACKAGE) == PackageManager.PERMISSION_GRANTED },
+                    { appPm.checkPermission(GoogleRestoreAccess.SECURE_SETTINGS, RESTORE_PACKAGE) == PackageManager.PERMISSION_GRANTED },
                     { RootShell.run("pm grant --user $user $RESTORE_PACKAGE ${GoogleRestoreAccess.SECURE_SETTINGS}", 15) }
                 )
             }
@@ -484,7 +506,7 @@ class MainActivity : ComponentActivity() {
                     state = state.copy(restoreOpening = false)
                     return@runOnUiThread
                 }
-                worker.execute {
+                runAsync(onRejected = { state = state.copy(restoreOpening = false) }) {
                     val result = runCatching {
                         val output = RootShell.run("am start --user $user -n $RESTORE_PACKAGE/$RESTORE_ACTIVITY", 15)
                         // am can report a missing activity and still exit 0.
@@ -509,10 +531,10 @@ class MainActivity : ComponentActivity() {
     /** Restarts the scope apps with root so most switches apply without a reboot. */
     private fun restartApps() {
         if (state.restarting) return
-        val scope = SettingsConnection.currentScope() ?: return
+        val scope = runCatching { SettingsConnection.currentScope() }.getOrNull() ?: return
         state = state.copy(restarting = true)
         val t = texts
-        worker.execute {
+        runAsync(onRejected = { state = state.copy(restarting = false) }) {
             val result = runCatching { RootShell.run(ScopeRestart.command(scope, android.os.Process.myUid() / 100000), 30) }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
@@ -557,7 +579,7 @@ class MainActivity : ComponentActivity() {
 }
 
 /** HyperOS features that reach Google through the companion module, besides Hey Google. */
-private val COMPANION_FEATURES = setOf(FeaturePolicy.NAVIGATION, FeaturePolicy.LIVE_TRANSLATE)
+private val COMPANION_FEATURES = setOf(FeaturePolicy.NAVIGATION, FeaturePolicy.LIVE_TRANSLATE, FeaturePolicy.POWER_KEY)
 
 private const val RESTORE_PACKAGE = "com.google.android.apps.restore"
 private const val EARTHQUAKE_ACTIVITY = "com.google.android.gms/com.google.android.location.settings.EAlertSettingsV31Activity"

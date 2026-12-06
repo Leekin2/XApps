@@ -54,7 +54,11 @@ final class EnhancedKeyboardHooks {
     }
 
     private final Hooks hooks;
-    private final Set<ClassLoader> hookedLoaders = Collections.newSetFromMap(new WeakHashMap<>());
+    private final Set<ClassLoader> hookedLoaders = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+    private static final java.util.concurrent.atomic.AtomicBoolean INSET_DISPATCH_HOOKED = new java.util.concurrent.atomic.AtomicBoolean();
+    private static final InsetGuard SHARED_INSET_GUARD = new InsetGuard();
+    private volatile Field cachedImmField;
+    private volatile Method cachedEnabledImesMethod;
 
     EnhancedKeyboardHooks(Hooks hooks) {
         this.hooks = hooks;
@@ -149,11 +153,20 @@ final class EnhancedKeyboardHooks {
                     try {
                         Object helper = helperField.get(null);
                         if (helper != null) {
-                            Field immField = helper.getClass().getDeclaredField("mImm");
-                            immField.setAccessible(true);
+                            Field immField = cachedImmField;
+                            if (immField == null || immField.getDeclaringClass() != helper.getClass()) {
+                                immField = helper.getClass().getDeclaredField("mImm");
+                                immField.setAccessible(true);
+                                cachedImmField = immField;
+                            }
                             Object imm = immField.get(helper);
                             if (imm != null) {
-                                Object list = imm.getClass().getMethod("getEnabledInputMethodList").invoke(imm);
+                                Method enabledMethod = cachedEnabledImesMethod;
+                                if (enabledMethod == null || !enabledMethod.getDeclaringClass().isInstance(imm)) {
+                                    enabledMethod = imm.getClass().getMethod("getEnabledInputMethodList");
+                                    cachedEnabledImesMethod = enabledMethod;
+                                }
+                                Object list = enabledMethod.invoke(imm);
                                 if (list != null) return list;
                             }
                         }
@@ -167,7 +180,7 @@ final class EnhancedKeyboardHooks {
     /** Prevents duplicate bottom navigation bar inset on Android 15+ (Gboard / third-party IMEs). */
     private void hookInsets(Class<?> manager) {
         if (Build.VERSION.SDK_INT < 35) return;
-        InsetGuard guard = new InsetGuard();
+        InsetGuard guard = SHARED_INSET_GUARD;
         try {
             for (Method m : manager.getDeclaredMethods()) {
                 if (m.getName().equals("addMiuiBottomView")) {
@@ -187,17 +200,20 @@ final class EnhancedKeyboardHooks {
                     });
                 }
             }
-            Method viewDispatch = View.class.getDeclaredMethod("dispatchApplyWindowInsets", WindowInsets.class);
-            Method groupDispatch = ViewGroup.class.getDeclaredMethod("dispatchApplyWindowInsets", WindowInsets.class);
-            for (Method dispatch : new Method[] {viewDispatch, groupDispatch}) {
-                hooks.install(dispatch, chain -> {
-                    Object[] args = chain.getArgs().toArray();
-                    if (args.length > 0 && args[0] instanceof WindowInsets && chain.getThisObject() instanceof View) {
-                        args[0] = guard.filter((View) chain.getThisObject(), (WindowInsets) args[0]);
-                        return chain.proceed(args);
-                    }
-                    return chain.proceed();
-                });
+            if (INSET_DISPATCH_HOOKED.compareAndSet(false, true)) {
+                Method viewDispatch = View.class.getDeclaredMethod("dispatchApplyWindowInsets", WindowInsets.class);
+                Method groupDispatch = ViewGroup.class.getDeclaredMethod("dispatchApplyWindowInsets", WindowInsets.class);
+                for (Method dispatch : new Method[] {viewDispatch, groupDispatch}) {
+                    hooks.install(dispatch, chain -> {
+                        Object arg0 = chain.getArg(0);
+                        Object self = chain.getThisObject();
+                        if (arg0 instanceof WindowInsets original && self instanceof View view) {
+                            WindowInsets filtered = guard.filter(view, original);
+                            if (filtered != original) return chain.proceed(new Object[]{filtered});
+                        }
+                        return chain.proceed();
+                    });
+                }
             }
         } catch (Throwable failure) {
             hooks.error("enhanced keyboard inset guard unavailable", failure);
@@ -215,8 +231,8 @@ final class EnhancedKeyboardHooks {
     private static final class InsetGuard {
         private WeakReference<ViewGroup> inputFrame = new WeakReference<>(null);
         private WeakReference<ViewGroup> bottomArea = new WeakReference<>(null);
+        private WeakReference<ViewTreeObserver> observer = new WeakReference<>(null);
         private boolean bottomReady;
-        private ViewTreeObserver observer;
         private final ViewTreeObserver.OnGlobalLayoutListener listener = () -> {
             ViewGroup area = bottomArea.get();
             boolean ready = area != null && area.getVisibility() == View.VISIBLE && area.getChildCount() > 0;
@@ -230,8 +246,9 @@ final class EnhancedKeyboardHooks {
             clear();
             inputFrame = new WeakReference<>(frame);
             bottomArea = new WeakReference<>(area);
-            observer = area.getViewTreeObserver();
-            observer.addOnGlobalLayoutListener(listener);
+            ViewTreeObserver vto = area.getViewTreeObserver();
+            observer = new WeakReference<>(vto);
+            if (vto.isAlive()) vto.addOnGlobalLayoutListener(listener);
             frame.requestApplyInsets();
         }
 
@@ -256,8 +273,14 @@ final class EnhancedKeyboardHooks {
         }
 
         void clear() {
-            if (observer != null && observer.isAlive()) observer.removeOnGlobalLayoutListener(listener);
-            observer = null;
+            ViewTreeObserver vto = observer.get();
+            if (vto != null && vto.isAlive()) vto.removeOnGlobalLayoutListener(listener);
+            ViewGroup area = bottomArea.get();
+            if (area != null) {
+                ViewTreeObserver currentVto = area.getViewTreeObserver();
+                if (currentVto != null && currentVto.isAlive()) currentVto.removeOnGlobalLayoutListener(listener);
+            }
+            observer.clear();
             inputFrame.clear();
             bottomArea.clear();
             bottomReady = false;

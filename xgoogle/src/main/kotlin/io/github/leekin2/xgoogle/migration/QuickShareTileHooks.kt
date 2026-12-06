@@ -36,8 +36,11 @@ internal object QuickShareTileHooks {
         XposedBridge.hookMethod(impl.getDeclaredMethod("createTileSync", tileSpec), object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 if (param.result != null || param.throwable != null) return
-                if (getSpec.invoke(param.args[0]) != SPEC || !FeatureConfig.enabled(FeaturePolicy.GMS)) return
-                val factory = factoryField.get(ext.get(param.thisObject)) ?: return
+                val specObj = param.args.firstOrNull() ?: return
+                if (getSpec.invoke(specObj) != SPEC || !FeatureConfig.enabled(FeaturePolicy.GMS)) return
+                val target = param.thisObject ?: return
+                val extObj = ext.get(target) ?: return
+                val factory = factoryField.get(extObj) ?: return
                 param.result = createTile.invoke(factory, SPEC)
             }
         })
@@ -58,16 +61,17 @@ internal object QuickShareTileHooks {
 
     /** miui.systemui.plugin, loaded into SystemUI: its edit list leaves the tile out (filterNearby). */
     fun installPlugin(loader: ClassLoader) {
-        if (!installedHooks.add("quick-share-tile-plugin")) return
+        val key = "quick-share-tile-plugin@${System.identityHashCode(loader)}"
+        if (!installedHooks.add(key)) return
         runCatching {
             val companion = XposedHelpers.findClass("miui.systemui.controlcenter.qs.customize.TileQueryHelper\$Companion", loader)
             XposedBridge.hookMethod(companion.getDeclaredMethod("filterNearby", String::class.java), object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (param.args[0] == SPEC && FeatureConfig.enabled(FeaturePolicy.GMS)) param.result = false
+                    if (param.args.firstOrNull() == SPEC && FeatureConfig.enabled(FeaturePolicy.GMS)) param.result = false
                 }
             })
             log("Quick Share tile offered in the control center edit list")
-        }.onFailure { installedHooks.remove("quick-share-tile-plugin"); log("Quick Share tile not offered in the control center edit list", it) }
+        }.onFailure { installedHooks.remove(key); log("Quick Share tile not offered in the control center edit list", it) }
     }
 
     /**
@@ -80,16 +84,25 @@ internal object QuickShareTileHooks {
         if (!installedHooks.add("quick-share-downloads")) return
         runCatching {
             val controller = XposedHelpers.findClass("com.android.server.wm.ActivityStartController", loader)
-            val hooks = XposedBridge.hookAllMethods(controller, "startActivityInPackage", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val index = param.args.indexOfFirst { it is Intent }
-                    val intent = param.args.getOrNull(index) as? Intent ?: return
-                    if (intent.action != VIEW_DOWNLOADS || !FeatureConfig.enabled(FeaturePolicy.GMS)) return
-                    intent.setPackage(null)
-                    param.args[index] = Intent.createChooser(intent, null)
+            val targets = controller.declaredMethods.filter { method ->
+                method.name == "startActivityInPackage" &&
+                    !java.lang.reflect.Modifier.isAbstract(method.modifiers) &&
+                    Intent::class.java in method.parameterTypes
+            }
+            check(targets.isNotEmpty()) { "ActivityStartController.startActivityInPackage was not found" }
+            XposedBridge.atomic {
+                targets.forEach { method ->
+                    val intentIndex = method.parameterTypes.indexOf(Intent::class.java)
+                    XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val intent = param.args[intentIndex] as? Intent ?: return
+                            if (intent.action != VIEW_DOWNLOADS || !FeatureConfig.enabled(FeaturePolicy.GMS)) return
+                            val unpinned = Intent(intent).setPackage(null)
+                            param.args[intentIndex] = Intent.createChooser(unpinned, null)
+                        }
+                    })
                 }
-            })
-            check(hooks.isNotEmpty()) { "ActivityStartController.startActivityInPackage was not found" }
+            }
             log("Quick Share \"View downloads\" opens a chooser instead of the download manager")
         }.onFailure { installedHooks.remove("quick-share-downloads"); log("Quick Share downloads redirect not fixed", it) }
     }

@@ -18,6 +18,7 @@ internal object KeyguardShortcutHooks {
     private const val XAPPS_PACKAGE = "io.github.leekin2.xapps"
     private const val DATA_UTILS = "com.miui.keyguard.shortcuts.utils.DataUtils"
     private val TAGS = listOf("xgoogle_assistant", "xgoogle_lens", "xgoogle_wallet", "xgoogle_home")
+    private val FULL_TAGS = TAGS.map { "$XAPPS_PACKAGE-$it" }
 
     /** com.miui.aod: the shortcut classes are in the app's own loader. */
     fun install(classLoader: ClassLoader) {
@@ -25,6 +26,22 @@ internal object KeyguardShortcutHooks {
     }
 
     private const val HOME_PANEL = "com.google.android.apps.chromecast.app/.systemcontrol.panel.GoogleHomePanelActivity"
+    private val HOME_PANEL_COMPONENT = android.content.ComponentName.unflattenFromString(HOME_PANEL)
+    private val atmGetServiceMethod: java.lang.reflect.Method by lazy {
+        Class.forName("android.app.ActivityTaskManager").getMethod("getService")
+    }
+    @Volatile
+    private var atmRemoveTaskMethod: java.lang.reflect.Method? = null
+    private val getStringForUserMethod: java.lang.reflect.Method? by lazy {
+        runCatching {
+            android.provider.Settings.Secure::class.java.getMethod(
+                "getStringForUser",
+                android.content.ContentResolver::class.java,
+                String::class.java,
+                Int::class.javaPrimitiveType,
+            )
+        }.getOrNull()
+    }
 
     /**
      * The Home controls shortcut opens Google Home's panel over the lock screen, and HyperOS leaves
@@ -40,11 +57,15 @@ internal object KeyguardShortcutHooks {
                 context.registerReceiver(object : android.content.BroadcastReceiver() {
                     override fun onReceive(c: android.content.Context, intent: android.content.Intent) {
                         runCatching {
-                            val panel = android.content.ComponentName.unflattenFromString(HOME_PANEL)
+                            val panel = HOME_PANEL_COMPONENT ?: return@runCatching
+                            val am = c.getSystemService(android.app.ActivityManager::class.java) ?: return@runCatching
                             @Suppress("DEPRECATION")
-                            val tasks = c.getSystemService(android.app.ActivityManager::class.java).getRunningTasks(10)
-                            val service = Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)
-                            val remove = service.javaClass.getMethod("removeTask", Int::class.javaPrimitiveType)
+                            val tasks = am.getRunningTasks(10).orEmpty()
+                            if (tasks.none { it.topActivity == panel || it.baseActivity == panel }) return@runCatching
+                            val service = atmGetServiceMethod.invoke(null) ?: return@runCatching
+                            val remove = atmRemoveTaskMethod ?: service.javaClass
+                                .getMethod("removeTask", Int::class.javaPrimitiveType)
+                                .also { atmRemoveTaskMethod = it }
                             for (task in tasks) if (task.topActivity == panel || task.baseActivity == panel) remove.invoke(service, task.taskId)
                         }.onFailure { log("Google Home panel not closed", it) }
                     }
@@ -72,7 +93,10 @@ internal object KeyguardShortcutHooks {
                     val value = param.args[2] as? String
                     if (value != null && value.contains("packageName")) return
                     val resolver = param.args[0] as? android.content.ContentResolver ?: return
-                    val saved = android.provider.Settings.Secure.getString(resolver, name) ?: return
+                    val userId = param.args.getOrNull(3) as? Int
+                    val saved = (if (userId != null) {
+                        runCatching { getStringForUserMethod?.invoke(null, resolver, name, userId) as? String }.getOrNull()
+                    } else null) ?: android.provider.Settings.Secure.getString(resolver, name) ?: return
                     if (!saved.contains(XAPPS_PACKAGE)) return
                     log("Kept the XGoogle lock screen shortcut ($name) that SystemUI tried to reset")
                     param.result = true
@@ -118,7 +142,7 @@ internal object KeyguardShortcutHooks {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val items = param.result as? MutableList<Any?> ?: return
                         // DataUtils.buildUniqueTag joins package and tag with "-".
-                        TAGS.map { "$XAPPS_PACKAGE-$it" }
+                        FULL_TAGS
                             .filterNot(items::contains)
                             .forEach(items::add)
                     }

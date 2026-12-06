@@ -56,6 +56,7 @@ public final class Features {
     public static final String DAILY_DATA_LIMIT = "kashi_daily_data_limit";
     public static final String SCREENSHOT_MAX_QUALITY = "screenshot_max_quality";
     public static final String SCREENSHOT_NO_CROP_LIMIT = "screenshot_no_crop_limit";
+    public static final String GALLERY_EDITOR_UNLOCK = "gallery_editor_unlock";
     public static final String AOD_ALL = "aod_all_features";
     public static final String KASHI_ADS_OFF = "kashi_ads_off";
     public static final String KASHI_SYSTEM_ALL = "kashi_system_all";
@@ -198,7 +199,7 @@ public final class Features {
     public static final String[] ALL = {
             FIND_DEVICE, FIND_DEVICE_GOOGLE_MAP,
             BATTERY_RANKING, BATTERY_SCREEN_TIME, BATTERY_HEALTH, CHARGE_PROTECT, BATTERY_LIFE, POWER_EXTRAS,
-            SMART_CHARGE, SUPER_WIRELESS, POWER_SAVE_REFRESH, POWER_SAVE_BRIGHTNESS, POWER_SAVE_BOOT, POWER_SAVE_NO_CPU_CAP, POWERKEEPER_MENU, VIDEO_NO_HEADSUP, GAME_SHADE_BUTTON, GAME_SESSION_SUMMARY, GAME_MEDIA, APP_INFO_MORE, APP_BATCH, FORCE_CN_PERM, BATTERY_LIVE, CRASH_LOGS, AOD_GRAYSCALE, AOD_LUNAR, AOD_EDITOR_UNLOCK, AOD_FULLSCREEN, AOD_FLAGSHIP, AOD_TIMEOUT, AOD_BATTERY_CUTOFF, AOD_BURNIN, AOD_GLOW, AOD_CHARGING, AOD_NOW_PLAYING, AOD_DARK_OFF, KASHI_GAME_ALL, KASHI_VIDEO_ALL, KASHI_CALL_ALL, KASHI_POWER_ALL, KASHI_SYSTEM_ALL, KASHI_ADS_OFF, AOD_ALL, SIDEBAR_CLIPBOARD, PANEL_GLASS_BLUR, DAILY_DATA_LIMIT, SCREENSHOT_MAX_QUALITY, SCREENSHOT_NO_CROP_LIMIT, AOD_KITS, AOD_SCREEN_STATE, AOD_SMART_SENSOR, AOD_STANDARD_SENSORS, VIDEO_SLEEP_LOCK, CHARGE_LIMIT, LOCK_SCORE,
+            SMART_CHARGE, SUPER_WIRELESS, POWER_SAVE_REFRESH, POWER_SAVE_BRIGHTNESS, POWER_SAVE_BOOT, POWER_SAVE_NO_CPU_CAP, POWERKEEPER_MENU, VIDEO_NO_HEADSUP, GAME_SHADE_BUTTON, GAME_SESSION_SUMMARY, GAME_MEDIA, APP_INFO_MORE, APP_BATCH, FORCE_CN_PERM, BATTERY_LIVE, CRASH_LOGS, AOD_GRAYSCALE, AOD_LUNAR, AOD_EDITOR_UNLOCK, AOD_FULLSCREEN, AOD_FLAGSHIP, AOD_TIMEOUT, AOD_BATTERY_CUTOFF, AOD_BURNIN, AOD_GLOW, AOD_CHARGING, AOD_NOW_PLAYING, AOD_DARK_OFF, KASHI_GAME_ALL, KASHI_VIDEO_ALL, KASHI_CALL_ALL, KASHI_POWER_ALL, KASHI_SYSTEM_ALL, KASHI_ADS_OFF, AOD_ALL, SIDEBAR_CLIPBOARD, PANEL_GLASS_BLUR, DAILY_DATA_LIMIT, SCREENSHOT_MAX_QUALITY, SCREENSHOT_NO_CROP_LIMIT, GALLERY_EDITOR_UNLOCK, AOD_KITS, AOD_SCREEN_STATE, AOD_SMART_SENSOR, AOD_STANDARD_SENSORS, VIDEO_SLEEP_LOCK, CHARGE_LIMIT, LOCK_SCORE,
             GAME_LOCK_MAX_FPS, FPS_THERMAL_OFF, POWERKEEPER_TASK_BOOST, GAME_FPS, GAME_KEEP_ENABLED, GT_HDR, GT_SUPER_RES, GT_DYNAMIC_PERF, GT_TOUCH, GT_MI_TIME, GT_EXTRAS, GAME_MODES,
             GAME_CENTER_ADS_OFF, GAME_TOAST_OFF, GAME_MACRO, GAME_NETWORK, JOYOSE_GPU, JOYOSE_CLOUD_OFF, JOYOSE_NO_FC,
             NET_QUOTA_KEEP, NET_HOTSPOT_KEEP, NET_APP_CONTROLS, IMS_ICONS, SIM_MENUS,
@@ -222,7 +223,7 @@ public final class Features {
      */
     private static final Set<String> OFF_BY_DEFAULT = Set.of(
             VIDEO_MUSIC_RADAR,
-            GAME_LOCK_MAX_FPS, FPS_THERMAL_OFF, JOYOSE_NO_FC, POWER_SAVE_NO_CPU_CAP, POWERKEEPER_MENU, POWERKEEPER_TASK_BOOST, VIDEO_NO_HEADSUP, GAME_SHADE_BUTTON, GAME_SESSION_SUMMARY, GAME_MEDIA, APP_INFO_MORE, APP_BATCH, FORCE_CN_PERM, BATTERY_LIVE, CRASH_LOGS, AOD_GRAYSCALE, AOD_LUNAR, AOD_EDITOR_UNLOCK, AOD_FULLSCREEN, AOD_FLAGSHIP, AOD_TIMEOUT, AOD_BATTERY_CUTOFF, AOD_BURNIN, AOD_GLOW, AOD_CHARGING, AOD_NOW_PLAYING, AOD_DARK_OFF, KASHI_GAME_ALL, KASHI_VIDEO_ALL, KASHI_CALL_ALL, KASHI_POWER_ALL, KASHI_SYSTEM_ALL, KASHI_ADS_OFF, AOD_ALL, SIDEBAR_CLIPBOARD, PANEL_GLASS_BLUR, DAILY_DATA_LIMIT, SCREENSHOT_MAX_QUALITY, SCREENSHOT_NO_CROP_LIMIT, AOD_KITS, AOD_SCREEN_STATE, AOD_SMART_SENSOR, AOD_STANDARD_SENSORS, VIDEO_SLEEP_LOCK, CHARGE_LIMIT, LOCK_SCORE,
+            GAME_LOCK_MAX_FPS, FPS_THERMAL_OFF, JOYOSE_NO_FC, POWER_SAVE_NO_CPU_CAP, POWERKEEPER_MENU, POWERKEEPER_TASK_BOOST, VIDEO_NO_HEADSUP, GAME_SHADE_BUTTON, GAME_SESSION_SUMMARY, GAME_MEDIA, APP_INFO_MORE, APP_BATCH, FORCE_CN_PERM, BATTERY_LIVE, CRASH_LOGS, AOD_GRAYSCALE, AOD_LUNAR, AOD_EDITOR_UNLOCK, AOD_FULLSCREEN, AOD_FLAGSHIP, AOD_TIMEOUT, AOD_BATTERY_CUTOFF, AOD_BURNIN, AOD_GLOW, AOD_CHARGING, AOD_NOW_PLAYING, AOD_DARK_OFF, KASHI_GAME_ALL, KASHI_VIDEO_ALL, KASHI_CALL_ALL, KASHI_POWER_ALL, KASHI_SYSTEM_ALL, KASHI_ADS_OFF, AOD_ALL, SIDEBAR_CLIPBOARD, PANEL_GLASS_BLUR, DAILY_DATA_LIMIT, SCREENSHOT_MAX_QUALITY, SCREENSHOT_NO_CROP_LIMIT, GALLERY_EDITOR_UNLOCK, AOD_KITS, AOD_SCREEN_STATE, AOD_SMART_SENSOR, AOD_STANDARD_SENSORS, VIDEO_SLEEP_LOCK, CHARGE_LIMIT, LOCK_SCORE,
             FIND_DEVICE_GOOGLE_MAP, VIDEO_SCREEN_OFF_SOUND, CALL_NOISE_REDUCTION, UPDATER_OTA_VALIDATE, UPDATER_NO_AUTO_DIALOG, JOYOSE_CLOUD_OFF, JOYOSE_GPU,
             APPLOCK_SCRAMBLE, LOCKSCREEN_PIN_SCRAMBLE, EXTEND_UNLOCK, CLOCK_SECONDS, LOW_BATTERY_QUIET, GAME_CENTER_ADS_OFF, GAME_TOAST_OFF, GAME_MACRO, GAME_NETWORK,
             APP_INFO_BUTTONS, APP_ICON_LAUNCH, MMS_ADS, MMS_FRAUD, MMS_OVERSEAS, MMS_OLD_DEVICE, MMS_COPY_CODE, HOME_PRESTART, HOME_REPORT,
@@ -287,13 +288,17 @@ public final class Features {
     /** Reads a feature switch, delegating consolidated sub-features to their master switch. */
     public static boolean read(SharedPreferences p, String key) {
         if (p == null) return defaultValue(key);
-        String master = masterOf(key);
-        if (master != null) {
-            if (p.contains(master)) return p.getBoolean(master, false);
-            return p.getBoolean(key, false);
+        try {
+            String master = masterOf(key);
+            if (master != null) {
+                if (p.contains(master)) return p.getBoolean(master, false);
+                return p.getBoolean(key, false);
+            }
+            boolean fallback = FIND_DEVICE.equals(key) || FREEFORM_MOTION_CUES.equals(key);
+            return p.getBoolean(key, fallback);
+        } catch (Throwable corrupted) {
+            return defaultValue(key);
         }
-        boolean fallback = FIND_DEVICE.equals(key) || FREEFORM_MOTION_CUES.equals(key);
-        return p.getBoolean(key, fallback);
     }
 
     public static boolean isVideoOption(String key) {
@@ -306,20 +311,25 @@ public final class Features {
     /** A stored list of package names (empty when unset or settings are unavailable). */
     static Set<String> stringSet(String key) {
         SharedPreferences p = preferences;
-        Set<String> value = p == null ? null : p.getStringSet(key, null);
-        return value == null ? Set.of() : value;
+        if (p == null) return Set.of();
+        try {
+            Set<String> value = p.getStringSet(key, null);
+            return value == null || value.isEmpty() ? Set.of() : java.util.Collections.unmodifiableSet(new java.util.HashSet<>(value));
+        } catch (Throwable corrupted) {
+            return Set.of();
+        }
     }
 
     /** A chosen value (see the UI CHOICES), or the default when unset. */
     static int intValue(String key, int byDefault) {
         SharedPreferences p = preferences;
-        return p == null ? byDefault : p.getInt(key, byDefault);
+        if (p == null) return byDefault;
+        try { return p.getInt(key, byDefault); } catch (Throwable corrupted) { return byDefault; }
     }
 
     /** Charging stop level for CHARGE_LIMIT, kept between 60 and 100. */
     static int chargeLimit() {
-        SharedPreferences p = preferences;
-        int value = p == null ? 80 : p.getInt(CHARGE_LIMIT_PERCENT, 80);
+        int value = intValue(CHARGE_LIMIT_PERCENT, 80);
         return Math.max(60, Math.min(100, value));
     }
 

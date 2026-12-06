@@ -1,13 +1,25 @@
 package io.github.leekin2.xsecurity;
 
+import android.app.AlarmManager;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.os.BatteryManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.os.SystemClock;
+import android.util.Log;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * Always-on display (com.miui.aod) options from kashi's HyperOS AOD mod (Mods Center, used with
@@ -15,6 +27,10 @@ import java.lang.reflect.Method;
  * at the place his patch changes.
  */
 final class AodHooks {
+    private static final float MAX_PROXIMITY_CM = 5.0f;
+    private static final IntentFilter BATTERY_FILTER = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+    private static final IntentFilter SCREEN_ON_FILTER = new IntentFilter(Intent.ACTION_SCREEN_ON);
+
     private final Hooks hooks;
     private final ClassLoader loader;
 
@@ -29,12 +45,13 @@ final class AodHooks {
         if (Features.enabled(Features.AOD_LUNAR)) run("AOD lunar date in every language", () -> {
             Class<?> settings = Class.forName("com.miui.aod.widget.AODSettings", false, loader);
             Method dual = settings.getDeclaredMethod("isDualClock", Context.class);
+            dual.setAccessible(true);
             hooks.install(bool(settings.getDeclaredMethod("supportShowLunarDate", Context.class)),
-                    chain -> !(boolean) dual.invoke(null, chain.getArg(0)));
+                    chain -> !Boolean.TRUE.equals(dual.invoke(null, chain.getArg(0))));
         });
         if (Features.enabled(Features.AOD_EDITOR_UNLOCK)) run("AOD editor templates unlocked", () -> {
             Class<?> hide = Class.forName("com.miui.keyguard.editor.utils.TemplateHide", false, loader);
-            hooks.install(bool(hide.getDeclaredMethod("shouldHide", int.class)), chain -> false);
+            hooks.constant(bool(hide.getDeclaredMethod("shouldHide", int.class)), false);
         });
         if (Features.enabled(Features.AOD_FULLSCREEN)) run("full screen AOD (app only)", () ->
                 hooks.constant(bool(utils("isFullAodSupport", Context.class)), true));
@@ -46,8 +63,15 @@ final class AodHooks {
             Class<?> position = Class.forName("com.miui.aod.AODUpdatePositionController", false, loader);
             Field delay = position.getDeclaredField("UPDATE_POSITION_DELAY");
             delay.setAccessible(true);
-            // A plain (not final) static the controller reads each time; at least 5 s, never 0.
-            delay.setLong(null, Math.max(5, Features.intValue(Features.AOD_BURNIN_SECONDS, 10)) * 1000L);
+            // A plain (not final) static the controller reads each time; clamped to 5 s .. 1 h.
+            long delayMs = Math.max(5, Math.min(3600, Features.intValue(Features.AOD_BURNIN_SECONDS, 10))) * 1000L;
+            if (delay.getType() == long.class) {
+                delay.setLong(null, delayMs);
+            } else if (delay.getType() == int.class) {
+                delay.setInt(null, (int) delayMs);
+            } else {
+                throw new NoSuchFieldException("UPDATE_POSITION_DELAY has unsupported type " + delay.getType());
+            }
         });
         if (Features.enabled(Features.AOD_TIMEOUT) || Features.enabled(Features.AOD_BATTERY_CUTOFF) || Features.enabled(Features.AOD_DARK_OFF))
             run("AOD timer, battery cutoff and darkness", this::guard);
@@ -60,7 +84,7 @@ final class AodHooks {
         if (Features.enabled(Features.AOD_ALL)) run("AOD editor hidden features", this::allFeatures);
         if (Features.enabled(Features.AOD_EDITOR_UNLOCK)) run("AOD editor templates unlocked", () -> {
             Class<?> hide = Class.forName("com.miui.keyguard.editor.utils.TemplateHide", false, loader);
-            hooks.install(bool(hide.getDeclaredMethod("shouldHide", int.class)), chain -> false);
+            hooks.constant(bool(hide.getDeclaredMethod("shouldHide", int.class)), false);
         });
         if (Features.enabled(Features.AOD_KITS)) run("lock screen editor kits", () -> EditorKits.install(hooks, loader));
     }
@@ -88,17 +112,50 @@ final class AodHooks {
         return c;
     }
 
-    /** Skips a call while the motion sensor stands in for the attention camera; void methods only. */
-    private void skipWhenEmulated(Method m) throws Throwable {
+    /** Skips a call while the motion sensor stands in for the attention camera; void/boolean methods only. */
+    private void skipWhenEmulated(Method m, Runnable onEmulated) {
         if (m.getReturnType() == void.class) {
-            hooks.install(m, chain -> emulate ? null : chain.proceed());
+            hooks.install(m, chain -> {
+                if (!emulate) return chain.proceed();
+                if (onEmulated != null) onEmulated.run();
+                return null;
+            });
         } else if (m.getReturnType() == boolean.class) {
-            hooks.install(m, chain -> emulate ? (Object) false : chain.proceed());
+            hooks.install(m, chain -> {
+                if (!emulate) return chain.proceed();
+                if (onEmulated != null) onEmulated.run();
+                return false;
+            });
         }
     }
 
     private Method utils(String name, Class<?>... types) throws ReflectiveOperationException {
         return Class.forName("com.miui.aod.Utils", false, loader).getDeclaredMethod(name, types);
+    }
+
+    // --- Cached Application lookup --------------------------------------------------------------
+
+    private static volatile Method currentAppMethod;
+    private static volatile Context cachedApp;
+
+    private static Context currentApp() {
+        Context app = cachedApp;
+        if (app != null) return app;
+        try {
+            Method m = currentAppMethod;
+            if (m == null) {
+                m = Class.forName("android.app.ActivityThread").getMethod("currentApplication");
+                m.setAccessible(true);
+                currentAppMethod = m;
+            }
+            Object result = m.invoke(null);
+            if (result instanceof Context) {
+                app = (Context) result;
+                cachedApp = app;
+                return app;
+            }
+        } catch (Throwable ignored) { }
+        return null;
     }
 
     /** The checks kashi's AOD mod answers with a fixed value: class, method, answer. */
@@ -138,15 +195,16 @@ final class AodHooks {
         int level = Features.intValue(Features.AOD_PERF_LEVEL, 3);
         Field tier = device.getDeclaredField(level >= 3 ? "HIGH" : "MIDDLE");
         tier.setAccessible(true);
+        final int tierValue = tier.getInt(null);
         for (Method m : device.getDeclaredMethods()) {
             if (!m.getName().startsWith("getDeviceLevel") || m.getReturnType() != int.class) continue;
-            hooks.install(m, chain -> tier.getInt(null));
+            hooks.constant(m, tierValue);
         }
         Class<?> util = own(Class.forName("com.miui.keyguard.editor.utils.DeviceUtil", false, loader));
         boolean effects = level >= 2;
-        hooks.install(bool(util.getDeclaredMethod("isCpuAndGpuHighLevel")), chain -> effects);
-        hooks.install(bool(util.getDeclaredMethod("isLiteDevice")), chain -> false);
-        hooks.install(bool(util.getDeclaredMethod("isLowComputeDevice")), chain -> false);
+        hooks.constant(bool(util.getDeclaredMethod("isCpuAndGpuHighLevel")), effects);
+        hooks.constant(bool(util.getDeclaredMethod("isLiteDevice")), false);
+        hooks.constant(bool(util.getDeclaredMethod("isLowComputeDevice")), false);
     }
 
     /**
@@ -154,19 +212,28 @@ final class AodHooks {
      * which keeps an LCD lit when it shows black in doze.
      */
     private void screenState() throws Throwable {
-        int wanted = Features.intValue(Features.AOD_SCREEN_STATE_VALUE, 4);
+        int rawWanted = Features.intValue(Features.AOD_SCREEN_STATE_VALUE, 4);
+        // Only valid Display states: 2 = ON (LCD), 3 = DOZE, 4 = DOZE_SUSPEND (stock OLED).
+        final int wanted = (rawWanted == 2 || rawWanted == 3 || rawWanted == 4) ? rawWanted : 4;
         Class<?> state = Class.forName("com.miui.aod.doze.DozeMachine$State", false, loader);
         Method screen = state.getDeclaredMethod("screenState");
         if (screen.getReturnType() != int.class) throw new NoSuchMethodException("screenState does not return int");
         hooks.install(screen, chain -> {
             Object value = chain.proceed();
-            return value instanceof Integer && ((Integer) value == 3 || (Integer) value == 4) ? (Object) wanted : value;
+            if (value instanceof Integer) {
+                int v = (Integer) value;
+                if (v == 3 || v == 4) return wanted;
+            }
+            return value;
         });
     }
 
     // --- Smart AOD without the attention camera ------------------------------------------------
 
     private static volatile boolean emulate;
+    private static SensorManager smartSensors;
+    private static SensorEventListener smartListener;
+    private static Runnable smartTimeout;
 
     /**
      * Smart mode asks an attention camera whether someone looks at the phone. Where there is none,
@@ -175,68 +242,158 @@ final class AodHooks {
      */
     private void smartSensors() throws Throwable {
         Class<?> manager = Class.forName("com.miui.aod.attention.AttentionManager", false, loader);
-        Class<?> connection = Class.forName("com.miui.aod.attention.AttentionManager$ConnectionCallback", false, loader);
         Class<?> callback = Class.forName("com.miui.aod.attention.AttentionManager$AttentionCallback", false, loader);
         Method success = null;
-        for (Method m : callback.getMethods()) if (m.getName().equals("onSuccess")) success = m;
+        for (Method m : callback.getMethods()) {
+            if (m.getName().equals("onSuccess")) {
+                success = m;
+                if (m.getParameterCount() == 3) break;
+            }
+        }
         if (success == null) throw new NoSuchMethodException("Attention callback");
-        Method onSuccess = success;
+        success.setAccessible(true);
+        final Method onSuccess = success;
+        final int argCount = onSuccess.getParameterCount();
         hooks.install(bool(manager.getDeclaredMethod("supportAttention", Context.class)), chain -> {
             Object real = chain.proceed();
             if (Boolean.TRUE.equals(real)) return true;
             emulate = true;
             return true;
         });
-        skipWhenEmulated(manager.getDeclaredMethod("bind", connection));
-        skipWhenEmulated(manager.getDeclaredMethod("bind"));
-        skipWhenEmulated(manager.getDeclaredMethod("unbind"));
+        int hookedCheck = 0;
         for (Method m : manager.getDeclaredMethods()) {
-            if (m.getName().equals("checkAttention") && m.getParameterCount() >= 1 && m.getParameterTypes()[0] == callback) {
+            String name = m.getName();
+            if ("bind".equals(name)) {
+                skipWhenEmulated(m, null);
+            } else if ("unbind".equals(name) || "cancelAttentionCheck".equals(name)) {
+                skipWhenEmulated(m, AodHooks::cancelLooked);
+            } else if ("checkAttention".equals(name) && m.getParameterCount() >= 1 && m.getParameterTypes()[0] == callback) {
+                hookedCheck++;
                 hooks.install(m, chain -> {
                     if (!emulate || m.getReturnType() != void.class) return chain.proceed();
                     Object cb = chain.getArg(0);
-                    Context context = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
+                    if (cb == null) return null;
+                    Context context = currentApp();
                     looked(context, held -> {
-                        try { onSuccess.invoke(cb, null, held ? 1 : 0, android.os.SystemClock.elapsedRealtime()); }
-                        catch (Throwable t) { android.util.Log.w("XSecurity", "smart AOD", t); }
+                        try {
+                            long now = SystemClock.elapsedRealtime();
+                            if (argCount == 3) onSuccess.invoke(cb, null, held ? 1 : 0, now);
+                            else if (argCount == 2) onSuccess.invoke(cb, held ? 1 : 0, now);
+                        } catch (Throwable t) {
+                            Log.w("XSecurity", "smart AOD", t);
+                        }
                     });
                     return null;
                 });
             }
-            if (m.getName().equals("cancelAttentionCheck")) skipWhenEmulated(m);
         }
+        if (hookedCheck == 0) throw new NoSuchMethodException("checkAttention not found");
     }
 
     private interface Answer { void held(boolean held); }
 
-    /** Reads the accelerometer for half a second: tilted up or moving means the phone is in hand. */
+    private static void cancelLooked() {
+        Runnable oldTimeout;
+        SensorEventListener oldListener;
+        SensorManager oldSensors;
+        synchronized (AodHooks.class) {
+            oldTimeout = smartTimeout;
+            oldListener = smartListener;
+            oldSensors = smartSensors;
+            smartTimeout = null;
+            smartListener = null;
+            smartSensors = null;
+        }
+        if (oldTimeout != null) MAIN.removeCallbacks(oldTimeout);
+        if (oldListener != null && oldSensors != null) {
+            try { oldSensors.unregisterListener(oldListener); } catch (Throwable ignored) { }
+        }
+    }
+
+    /** Reads the accelerometer briefly: tilted up or moving means the phone is in hand. */
     private static void looked(Context context, Answer answer) {
-        android.hardware.SensorManager sensors = context.getSystemService(android.hardware.SensorManager.class);
-        android.hardware.Sensor accel = sensors == null ? null : sensors.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER);
+        cancelLooked();
+        SensorManager sensors = context == null ? null : context.getSystemService(SensorManager.class);
+        Sensor accel = sensors == null ? null : sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         if (accel == null) { MAIN.post(() -> answer.held(true)); return; }
-        float[] min = {Float.MAX_VALUE}, max = {-Float.MAX_VALUE}, last = {0, 0, 9.8f};
-        android.hardware.SensorEventListener listener = new android.hardware.SensorEventListener() {
-            @Override public void onSensorChanged(android.hardware.SensorEvent e) {
-                float g = (float) Math.sqrt(e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2]);
-                min[0] = Math.min(min[0], g);
-                max[0] = Math.max(max[0], g);
-                System.arraycopy(e.values, 0, last, 0, 3);
+        final float[] min = {Float.MAX_VALUE};
+        final float[] max = {-Float.MAX_VALUE};
+        final float[] last = {0f, 0f, 9.8f};
+        final int[] samples = {0};
+        final boolean[] finished = {false};
+        final SensorEventListener[] holder = new SensorEventListener[1];
+        final Runnable finish = () -> {
+            boolean deliver = false;
+            boolean held = false;
+            Runnable oldTimeout = null;
+            synchronized (AodHooks.class) {
+                if (!finished[0] && smartListener == holder[0]) {
+                    finished[0] = true;
+                    deliver = true;
+                    oldTimeout = smartTimeout;
+                    smartTimeout = null;
+                    smartListener = null;
+                    smartSensors = null;
+                    boolean tilted = samples[0] > 0 && Math.abs(last[2]) < 8.0f; // not lying flat
+                    boolean moving = samples[0] >= 2 && (max[0] - min[0]) > 1.2f;
+                    held = tilted || moving;
+                }
             }
-            @Override public void onAccuracyChanged(android.hardware.Sensor s, int a) { }
+            if (deliver) {
+                if (oldTimeout != null) MAIN.removeCallbacks(oldTimeout);
+                try { sensors.unregisterListener(holder[0]); } catch (Throwable ignored) { }
+                answer.held(held);
+            }
         };
-        sensors.registerListener(listener, accel, android.hardware.SensorManager.SENSOR_DELAY_GAME, MAIN);
-        MAIN.postDelayed(() -> {
-            sensors.unregisterListener(listener);
-            boolean tilted = Math.abs(last[2]) < 8.0f;      // not lying flat on its back or face
-            boolean moving = max[0] - min[0] > 1.2f;
-            answer.held(tilted || moving);
-        }, 500);
+        SensorEventListener listener = new SensorEventListener() {
+            @Override public void onSensorChanged(SensorEvent e) {
+                if (e == null || e.values == null || e.values.length < 3) return;
+                float x = e.values[0], y = e.values[1], z = e.values[2];
+                if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) return;
+                float g = (float) Math.sqrt(x * x + y * y + z * z);
+                boolean earlyPositive = false;
+                synchronized (AodHooks.class) {
+                    if (finished[0] || smartListener != this) return;
+                    min[0] = Math.min(min[0], g);
+                    max[0] = Math.max(max[0], g);
+                    last[0] = x;
+                    last[1] = y;
+                    last[2] = z;
+                    samples[0]++;
+                    // Early-exit as soon as the phone is clearly held or moving, saving sensor time.
+                    if (samples[0] >= 2 && (Math.abs(z) < 7.8f || (max[0] - min[0]) > 1.2f)) {
+                        earlyPositive = true;
+                    }
+                }
+                if (earlyPositive) finish.run();
+            }
+            @Override public void onAccuracyChanged(Sensor s, int a) { }
+        };
+        holder[0] = listener;
+        synchronized (AodHooks.class) {
+            smartSensors = sensors;
+            smartListener = listener;
+            smartTimeout = finish;
+        }
+        boolean registered = false;
+        try {
+            registered = sensors.registerListener(listener, accel, SensorManager.SENSOR_DELAY_UI, MAIN);
+        } catch (Throwable ignored) { }
+        if (!registered) {
+            cancelLooked();
+            MAIN.post(() -> answer.held(true));
+            return;
+        }
+        MAIN.postDelayed(finish, 500);
     }
 
     // --- Auto-off timer and battery cutoff ------------------------------------------------------
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final ThreadLocal<Boolean> HIDING_FOR_DARK = new ThreadLocal<>();
     private static Runnable pendingHide;
+    private static BroadcastReceiver screenOnReceiver;
+    private static Context screenOnContext;
 
     /**
      * The AOD hides itself a while after it appears (until the screen is woken again), and does not
@@ -250,36 +407,101 @@ final class AodHooks {
         boolean timer = Features.enabled(Features.AOD_TIMEOUT);
         boolean cutoff = Features.enabled(Features.AOD_BATTERY_CUTOFF);
         boolean dark = Features.enabled(Features.AOD_DARK_OFF);
-        long timeout = Features.intValue(Features.AOD_TIMEOUT_SECONDS, 60) * 1000L;
-        int level = Features.intValue(Features.AOD_BATTERY_CUTOFF_PERCENT, 15);
+        long timeout = Math.max(5, Features.intValue(Features.AOD_TIMEOUT_SECONDS, 60)) * 1000L;
+        int level = Math.max(1, Math.min(100, Features.intValue(Features.AOD_BATTERY_CUTOFF_PERCENT, 15)));
+        hooks.install(hide, chain -> {
+            if (!Boolean.TRUE.equals(HIDING_FOR_DARK.get())) {
+                cancelPendingHide();
+                if (dark) stopDarkness(true);
+            }
+            return chain.proceed();
+        });
         hooks.install(show, chain -> {
             boolean visible = (boolean) chain.getArg(0);
             Object self = chain.getThisObject();
-            synchronized (AodHooks.class) {
-                if (pendingHide != null) cancelLater(pendingHide);
-                pendingHide = null;
+            cancelPendingHide();
+            if (visible && cutoff && lowBattery(level)) {
+                if (dark) stopDarkness(true);
+                Object[] args = chain.getArgs().toArray();
+                args[0] = false;
+                return chain.proceed(args);
             }
             if (dark) watchDarkness(self, show, hide, visible);
-            if (visible && ((cutoff && lowBattery(level)) || (dark && inDark))) {
+            if (visible && dark && inDark) {
                 Object[] args = chain.getArgs().toArray();
                 args[0] = false;
                 return chain.proceed(args);
             }
             Object result = chain.proceed();
             if (visible && timer) {
+                WeakReference<Object> selfRef = new WeakReference<>(self);
+                final Runnable[] holder = new Runnable[1];
                 Runnable later = () -> {
-                    try { hide.invoke(self); } catch (Throwable t) { android.util.Log.w("XSecurity", "AOD timer", t); }
+                    synchronized (AodHooks.class) {
+                        if (pendingHide != holder[0]) return;
+                        pendingHide = null;
+                        maybeUnregisterScreenOnLocked();
+                    }
+                    // Stop darkness sensors once AOD times out so they never drain overnight or resurrect AOD.
+                    if (dark) stopDarkness(true);
+                    Context ctx = currentApp();
+                    if (ctx != null && screenOn(ctx)) return;
+                    Object target = selfRef.get();
+                    if (target == null) return;
+                    try { hide.invoke(target); } catch (Throwable t) { Log.w("XSecurity", "AOD timer", t); }
                 };
-                synchronized (AodHooks.class) { pendingHide = later; }
+                holder[0] = later;
+                synchronized (AodHooks.class) {
+                    pendingHide = later;
+                    ensureScreenOnReceiverLocked(currentApp());
+                }
                 runLater(later, timeout);
             }
             return result;
         });
     }
 
+    private static void cancelPendingHide() {
+        Runnable old;
+        synchronized (AodHooks.class) {
+            old = pendingHide;
+            pendingHide = null;
+            maybeUnregisterScreenOnLocked();
+        }
+        if (old != null) cancelLater(old);
+    }
+
+    /** Watches ACTION_SCREEN_ON only while a timeout alarm or darkness sensor is active. */
+    private static void ensureScreenOnReceiverLocked(Context context) {
+        if (screenOnReceiver != null || context == null) return;
+        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context c, Intent i) {
+                cancelPendingHide();
+                stopDarkness(true);
+            }
+        };
+        try {
+            app.registerReceiver(receiver, SCREEN_ON_FILTER, Context.RECEIVER_NOT_EXPORTED);
+            screenOnReceiver = receiver;
+            screenOnContext = app;
+        } catch (Throwable ignored) { }
+    }
+
+    private static void maybeUnregisterScreenOnLocked() {
+        if (pendingHide != null || darkListener != null) return;
+        BroadcastReceiver receiver = screenOnReceiver;
+        Context app = screenOnContext;
+        screenOnReceiver = null;
+        screenOnContext = null;
+        if (receiver != null && app != null) {
+            try { app.unregisterReceiver(receiver); } catch (Throwable ignored) { }
+        }
+    }
+
     // --- A timer that also runs in doze -----------------------------------------------------------
 
-    private static final java.util.Map<Runnable, android.app.AlarmManager.OnAlarmListener> ALARMS = new java.util.HashMap<>();
+    private static final Map<Runnable, AlarmManager.OnAlarmListener> ALARMS = new HashMap<>();
 
     /**
      * Handler delays use uptime, which stands still while the phone dozes, so the AOD could stay
@@ -287,124 +509,201 @@ final class AodHooks {
      * fallback when no alarm can be set.
      */
     private static void runLater(Runnable task, long delay) {
+        Context context = currentApp();
+        AlarmManager alarms = context == null ? null : context.getSystemService(AlarmManager.class);
+        if (alarms == null) {
+            MAIN.postDelayed(task, delay);
+            return;
+        }
+        AlarmManager.OnAlarmListener listener = () -> {
+            synchronized (ALARMS) { ALARMS.remove(task); }
+            task.run();
+        };
+        long triggerAt = SystemClock.elapsedRealtime() + delay;
+        synchronized (ALARMS) { ALARMS.put(task, listener); }
         try {
-            Context context = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
-            android.app.AlarmManager alarms = context.getSystemService(android.app.AlarmManager.class);
-            android.app.AlarmManager.OnAlarmListener listener = () -> {
+            alarms.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, "xapps:aod-timeout", listener, MAIN);
+        } catch (SecurityException noExact) {
+            try {
+                alarms.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, "xapps:aod-timeout", listener, MAIN);
+            } catch (Throwable t) {
                 synchronized (ALARMS) { ALARMS.remove(task); }
-                task.run();
-            };
-            alarms.setExact(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, android.os.SystemClock.elapsedRealtime() + delay,
-                    "xapps:aod-timeout", listener, MAIN);
-            synchronized (ALARMS) { ALARMS.put(task, listener); }
+                MAIN.postDelayed(task, delay);
+            }
         } catch (Throwable t) {
+            synchronized (ALARMS) { ALARMS.remove(task); }
             MAIN.postDelayed(task, delay);
         }
     }
 
     private static void cancelLater(Runnable task) {
         MAIN.removeCallbacks(task);
-        android.app.AlarmManager.OnAlarmListener listener;
+        AlarmManager.OnAlarmListener listener;
         synchronized (ALARMS) { listener = ALARMS.remove(task); }
         if (listener == null) return;
         try {
-            Context context = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
-            context.getSystemService(android.app.AlarmManager.class).cancel(listener);
+            Context context = currentApp();
+            AlarmManager alarms = context == null ? null : context.getSystemService(AlarmManager.class);
+            if (alarms != null) alarms.cancel(listener);
         } catch (Throwable ignored) { }
     }
 
     // --- Screen off in darkness or a pocket -----------------------------------------------------
 
     private static volatile boolean inDark;
-    private static android.hardware.SensorEventListener darkListener;
+    private static SensorEventListener darkListener;
     private static Runnable darkChange;
+    private static SensorManager darkSensors;
+    private static WeakReference<Object> darkController;
 
-    /**
-     * While the AOD may show, the light and proximity sensors are watched: in a dark room or a
-     * pocket for two seconds the AOD hides, and it comes back when it is light again.
-     */
-    private static android.hardware.SensorManager darkSensors;
-    private static Object darkController;
-
-    private static synchronized void stopDarkness() {
-        if (darkListener != null && darkSensors != null) {
-            try { darkSensors.unregisterListener(darkListener); } catch (Throwable ignored) { }
+    private static void stopDarkness(boolean resetState) {
+        SensorEventListener oldListener;
+        SensorManager oldSensors;
+        Runnable oldChange;
+        synchronized (AodHooks.class) {
+            oldListener = darkListener;
+            oldSensors = darkSensors;
+            oldChange = darkChange;
+            darkListener = null;
+            darkSensors = null;
+            darkChange = null;
+            darkController = null;
+            if (resetState) inDark = false;
+            maybeUnregisterScreenOnLocked();
         }
-        if (darkChange != null) { MAIN.removeCallbacks(darkChange); darkChange = null; }
-        darkListener = null;
-        darkController = null;
+        if (oldChange != null) MAIN.removeCallbacks(oldChange);
+        if (oldListener != null && oldSensors != null) {
+            try { oldSensors.unregisterListener(oldListener); } catch (Throwable ignored) { }
+        }
     }
 
     private static boolean screenOn(Context context) {
         try {
-            android.os.PowerManager pm = context.getSystemService(android.os.PowerManager.class);
+            PowerManager pm = context == null ? null : context.getSystemService(PowerManager.class);
             return pm != null && pm.isInteractive();
         } catch (Throwable t) {
             return false;
         }
     }
 
-    private static synchronized void watchDarkness(Object controller, Method show, Method hide, boolean visible) {
-        Context context;
-        try {
-            context = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
-        } catch (Throwable t) {
+    /**
+     * While the AOD may show, the light and proximity sensors are watched: in a dark room or a
+     * pocket for two seconds the AOD hides, and it comes back when it is light again.
+     */
+    private static void watchDarkness(Object controller, Method show, Method hide, boolean visible) {
+        Context context = currentApp();
+        if (context == null) return;
+        // Sensors only while the AOD is shown with the screen off, and for the latest controller.
+        if (screenOn(context) || (!visible && !inDark)) {
+            stopDarkness(true);
             return;
         }
-        // Sensors only while the AOD is shown with the screen off, and for the latest controller.
-        if (screenOn(context) || (!visible && !inDark)) { stopDarkness(); return; }
-        if (darkListener != null && darkController == controller) return;
-        stopDarkness();
+        synchronized (AodHooks.class) {
+            if (darkListener != null && darkController != null && darkController.get() == controller) return;
+        }
+        stopDarkness(false);
         try {
-            android.hardware.SensorManager sensors = context.getSystemService(android.hardware.SensorManager.class);
-            android.hardware.Sensor light = sensors.getDefaultSensor(android.hardware.Sensor.TYPE_LIGHT);
-            android.hardware.Sensor near = sensors.getDefaultSensor(android.hardware.Sensor.TYPE_PROXIMITY);
+            SensorManager sensors = context.getSystemService(SensorManager.class);
+            if (sensors == null) return;
+            // Prefer non-wake-up light (avoids AP wakeups in Doze Suspend) and wake-up proximity (pocket pull-out).
+            Sensor light = sensors.getDefaultSensor(Sensor.TYPE_LIGHT, false);
+            if (light == null) light = sensors.getDefaultSensor(Sensor.TYPE_LIGHT, true);
+            Sensor near = sensors.getDefaultSensor(Sensor.TYPE_PROXIMITY, true);
+            if (near == null) near = sensors.getDefaultSensor(Sensor.TYPE_PROXIMITY, false);
             if (light == null && near == null) return;
-            float[] lux = {100f};
-            boolean[] covered = {false};
-            darkListener = new android.hardware.SensorEventListener() {
-                @Override public void onSensorChanged(android.hardware.SensorEvent e) {
-                    if (screenOn(context)) { inDark = false; stopDarkness(); return; }
-                    if (e.sensor.getType() == android.hardware.Sensor.TYPE_LIGHT) lux[0] = e.values[0];
-                    else covered[0] = e.values[0] < e.sensor.getMaximumRange();
-                    boolean nowDark = lux[0] < 1.5f || covered[0];
-                    if (nowDark == inDark) {
-                        if (darkChange != null) { MAIN.removeCallbacks(darkChange); darkChange = null; }
-                        return;
-                    }
-                    if (darkChange != null) return;
-                    darkChange = () -> {
-                        darkChange = null;
-                        inDark = nowDark;
-                        // Never bring the AOD back over a screen that is already on.
-                        if (screenOn(context)) { inDark = false; stopDarkness(); return; }
-                        try {
-                            if (nowDark) hide.invoke(controller); else show.invoke(controller, true, true);
-                        } catch (Throwable t) {
-                            android.util.Log.w("XSecurity", "AOD darkness", t);
+            final float proxThreshold;
+            if (near != null) {
+                float maxRange = near.getMaximumRange();
+                proxThreshold = maxRange > 0f ? Math.min(maxRange, MAX_PROXIMITY_CM) : 0f;
+            } else {
+                proxThreshold = 0f;
+            }
+            final WeakReference<Object> ctrlRef = new WeakReference<>(controller);
+            final float[] lux = {100f};
+            final boolean[] covered = {false};
+            final SensorEventListener listener = new SensorEventListener() {
+                @Override public void onSensorChanged(SensorEvent e) {
+                    if (e == null || e.sensor == null || e.values == null || e.values.length == 0) return;
+                    if (screenOn(context)) { stopDarkness(true); return; }
+                    float val = e.values[0];
+                    if (!Float.isFinite(val) || val < 0f) return;
+                    if (e.sensor.getType() == Sensor.TYPE_LIGHT) lux[0] = val;
+                    else covered[0] = val < proxThreshold;
+                    // Hysteresis on light: enter dark below 1.5 lux, exit dark above 3.5 lux.
+                    boolean dimLight = inDark ? (lux[0] < 3.5f) : (lux[0] < 1.5f);
+                    boolean nowDark = dimLight || covered[0];
+                    Runnable toCancel = null;
+                    Runnable toSchedule = null;
+                    synchronized (AodHooks.class) {
+                        if (darkListener != this) return;
+                        if (nowDark == inDark) {
+                            toCancel = darkChange;
+                            darkChange = null;
+                        } else if (darkChange == null) {
+                            final SensorEventListener selfListener = this;
+                            toSchedule = new Runnable() {
+                                @Override public void run() {
+                                    Object ctrl;
+                                    synchronized (AodHooks.class) {
+                                        if (darkListener != selfListener || darkChange != this) return;
+                                        darkChange = null;
+                                        ctrl = ctrlRef.get();
+                                    }
+                                    // Never bring the AOD back over a screen that is already on.
+                                    if (ctrl == null || screenOn(context)) {
+                                        stopDarkness(true);
+                                        return;
+                                    }
+                                    inDark = nowDark;
+                                    try {
+                                        if (nowDark) {
+                                            cancelPendingHide();
+                                            HIDING_FOR_DARK.set(Boolean.TRUE);
+                                            try { hide.invoke(ctrl); } finally { HIDING_FOR_DARK.remove(); }
+                                        } else {
+                                            show.invoke(ctrl, true, true);
+                                        }
+                                    } catch (Throwable t) {
+                                        Log.w("XSecurity", "AOD darkness", t);
+                                    }
+                                }
+                            };
+                            darkChange = toSchedule;
                         }
-                    };
-                    MAIN.postDelayed(darkChange, 2000);
+                    }
+                    if (toCancel != null) MAIN.removeCallbacks(toCancel);
+                    if (toSchedule != null) MAIN.postDelayed(toSchedule, 2000);
                 }
-                @Override public void onAccuracyChanged(android.hardware.Sensor s, int a) { }
+                @Override public void onAccuracyChanged(Sensor s, int a) { }
             };
-            darkSensors = sensors;
-            darkController = controller;
-            if (light != null) sensors.registerListener(darkListener, light, android.hardware.SensorManager.SENSOR_DELAY_NORMAL, MAIN);
-            if (near != null) sensors.registerListener(darkListener, near, android.hardware.SensorManager.SENSOR_DELAY_NORMAL, MAIN);
+            synchronized (AodHooks.class) {
+                darkSensors = sensors;
+                darkListener = listener;
+                darkController = ctrlRef;
+                ensureScreenOnReceiverLocked(context);
+            }
+            boolean anyRegistered = false;
+            if (light != null) anyRegistered |= sensors.registerListener(listener, light, SensorManager.SENSOR_DELAY_NORMAL, MAIN);
+            if (near != null) anyRegistered |= sensors.registerListener(listener, near, SensorManager.SENSOR_DELAY_NORMAL, MAIN);
+            if (!anyRegistered) stopDarkness(false);
         } catch (Throwable t) {
-            android.util.Log.w("XSecurity", "AOD darkness sensors", t);
+            stopDarkness(false);
+            Log.w("XSecurity", "AOD darkness sensors", t);
         }
     }
 
     private static boolean lowBattery(int level) {
         try {
-            Context context = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
-            Intent battery = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            Context context = currentApp();
+            if (context == null) return false;
+            Intent battery = context.registerReceiver(null, BATTERY_FILTER);
             if (battery == null) return false;
             int status = battery.getIntExtra(BatteryManager.EXTRA_STATUS, 0);
             if (status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL) return false;
-            int now = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, 100) * 100 / Math.max(1, battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100));
+            if (battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0) return false;
+            int rawLevel = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            if (rawLevel < 0) return false;
+            int now = rawLevel * 100 / Math.max(1, battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100));
             return now < level;
         } catch (Throwable t) {
             return false;

@@ -23,6 +23,8 @@ import java.util.List;
  * backup to /sdcard/Security. Written anew.
  */
 final class AppInfoMore {
+    private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
+
     private AppInfoMore() { }
 
     static List<String[]> rows(Context context, PackageInfo pkg, boolean tr) {
@@ -30,17 +32,18 @@ final class AppInfoMore {
         DateFormat date = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT);
         rows.add(new String[] {"xsecurity_installed", tr ? "Yüklenme" : "Installed", date.format(new Date(pkg.firstInstallTime))});
         rows.add(new String[] {"xsecurity_updated", tr ? "Son güncelleme" : "Last updated", date.format(new Date(pkg.lastUpdateTime))});
-        String[] splits = pkg.applicationInfo.splitSourceDirs;
+        String[] splits = pkg.applicationInfo == null ? null : pkg.applicationInfo.splitSourceDirs;
         rows.add(new String[] {"xsecurity_splits", tr ? "Bölünmüş APK'lar" : "Split APKs", String.valueOf(splits == null ? 0 : splits.length)});
-        rows.add(new String[] {"xsecurity_cert", tr ? "İmza (SHA-256)" : "Signature (SHA-256)", signature(context, pkg.packageName)});
-        PackageInfo full = full(context, pkg.packageName, PackageManager.GET_PERMISSIONS);
+        PackageInfo detailed = full(context, pkg.packageName,
+                PackageManager.GET_SIGNING_CERTIFICATES | PackageManager.GET_PERMISSIONS | PackageManager.GET_ACTIVITIES);
+        rows.add(new String[] {"xsecurity_cert", tr ? "İmza (SHA-256)" : "Signature (SHA-256)", signatureFrom(detailed)});
         int granted = 0;
-        if (full != null && full.requestedPermissionsFlags != null) {
-            for (int flag : full.requestedPermissionsFlags) if ((flag & PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0) granted++;
+        if (detailed != null && detailed.requestedPermissionsFlags != null) {
+            for (int flag : detailed.requestedPermissionsFlags) if ((flag & PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0) granted++;
         }
         rows.add(new String[] {"xsecurity_perms", tr ? "Verilen izinler" : "Granted permissions", String.valueOf(granted)});
-        PackageInfo acts = full(context, pkg.packageName, PackageManager.GET_ACTIVITIES);
-        rows.add(new String[] {"xsecurity_activities", tr ? "Aktiviteler" : "Activities", String.valueOf(acts == null || acts.activities == null ? 0 : acts.activities.length)});
+        rows.add(new String[] {"xsecurity_activities", tr ? "Aktiviteler" : "Activities",
+                String.valueOf(detailed == null || detailed.activities == null ? 0 : detailed.activities.length)});
         rows.add(new String[] {"xsecurity_backup", tr ? "APK'yı yedekle" : "Back up APK", "/sdcard/Security"});
         if (Features.enabled(Features.DAILY_DATA_LIMIT)) {
             rows.add(new String[] {"xsecurity_data_limit", tr ? "Günlük mobil veri sınırı" : "Daily mobile data limit",
@@ -68,15 +71,14 @@ final class AppInfoMore {
         }
     }
 
-    private static String signature(Context context, String name) {
-        PackageInfo info = full(context, name, PackageManager.GET_SIGNING_CERTIFICATES);
+    private static String signatureFrom(PackageInfo info) {
         if (info == null || info.signingInfo == null) return "-";
         Signature[] signers = info.signingInfo.hasMultipleSigners()
                 ? info.signingInfo.getApkContentsSigners() : info.signingInfo.getSigningCertificateHistory();
         if (signers == null || signers.length == 0) return "-";
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(signers[signers.length - 1].toByteArray());
-            StringBuilder hex = new StringBuilder();
+            StringBuilder hex = new StringBuilder(digest.length * 3);
             for (int i = 0; i < digest.length; i++) {
                 if (i > 0) hex.append(':');
                 hex.append(String.format("%02X", digest[i]));
@@ -90,8 +92,9 @@ final class AppInfoMore {
     private static void permissions(Context context, String name, boolean tr) {
         PackageInfo info = full(context, name, PackageManager.GET_PERMISSIONS);
         List<String> granted = new ArrayList<>();
-        if (info != null && info.requestedPermissions != null) {
-            for (int i = 0; i < info.requestedPermissions.length; i++) {
+        if (info != null && info.requestedPermissions != null && info.requestedPermissionsFlags != null) {
+            int count = Math.min(info.requestedPermissions.length, info.requestedPermissionsFlags.length);
+            for (int i = 0; i < count; i++) {
                 if ((info.requestedPermissionsFlags[i] & PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0) granted.add(info.requestedPermissions[i]);
             }
         }
@@ -109,7 +112,8 @@ final class AppInfoMore {
         ActivityInfo[] all = info == null || info.activities == null ? new ActivityInfo[0] : info.activities;
         String[] items = new String[all.length];
         for (int i = 0; i < all.length; i++) {
-            String short_ = all[i].name.startsWith(name) ? all[i].name.substring(name.length()) : all[i].name;
+            String actName = all[i].name == null ? "" : all[i].name;
+            String short_ = actName.startsWith(name) ? actName.substring(name.length()) : actName;
             items[i] = (all[i].exported ? "▶ " : "") + short_;
         }
         new AlertDialog.Builder(context)
@@ -127,13 +131,18 @@ final class AppInfoMore {
     }
 
     private static void backup(Context context, PackageInfo pkg, boolean tr) {
-        Toast.makeText(context, tr ? "Yedekleniyor…" : "Backing up…", Toast.LENGTH_SHORT).show();
+        Context app = context.getApplicationContext();
+        Toast.makeText(app, tr ? "Yedekleniyor…" : "Backing up…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             boolean ok;
             String where;
             try {
-                CharSequence label = context.getPackageManager().getApplicationLabel(pkg.applicationInfo);
-                String base = (label + "_" + pkg.versionName).replaceAll("[^\\p{L}\\p{N}._-]+", "_");
+                if (pkg.applicationInfo == null || pkg.applicationInfo.sourceDir == null) {
+                    throw new java.io.IOException("APK path unavailable");
+                }
+                CharSequence label = app.getPackageManager().getApplicationLabel(pkg.applicationInfo);
+                String ver = pkg.versionName != null ? pkg.versionName : String.valueOf(pkg.getLongVersionCode());
+                String base = (label + "_" + ver).replaceAll("[^\\p{L}\\p{N}._-]+", "_");
                 File dir = new File("/sdcard/Security");
                 if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("Cannot create " + dir);
                 String[] splits = pkg.applicationInfo.splitSourceDirs;
@@ -160,15 +169,17 @@ final class AppInfoMore {
             }
             boolean done = ok;
             String path = where;
-            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> Toast.makeText(context,
+            MAIN.post(() -> Toast.makeText(app,
                     done ? (tr ? "Kaydedildi: " : "Saved: ") + path : (tr ? "Yedeklenemedi: " : "Backup failed: ") + path,
                     Toast.LENGTH_LONG).show());
-        }).start();
+        }, "XSecurity-backup").start();
     }
 
     private static void copy(Context context, String text, boolean tr) {
         ClipboardManager clip = context.getSystemService(ClipboardManager.class);
-        clip.setPrimaryClip(ClipData.newPlainText("text", text));
-        Toast.makeText(context, tr ? "Kopyalandı" : "Copied", Toast.LENGTH_SHORT).show();
+        if (clip != null) {
+            clip.setPrimaryClip(ClipData.newPlainText("text", text));
+            Toast.makeText(context, tr ? "Kopyalandı" : "Copied", Toast.LENGTH_SHORT).show();
+        }
     }
 }

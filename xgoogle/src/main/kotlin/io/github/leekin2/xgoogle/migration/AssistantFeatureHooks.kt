@@ -9,6 +9,7 @@ import io.github.leekin2.xgoogle.migration.AssistantRuntime.ANDROID_PACKAGE
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.CONTEXTUAL_SEARCH_SYSTEM_FEATURE
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.log
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.installedHooks
+import java.lang.reflect.Modifier
 
 internal object AssistantFeatureHooks {
     /** Exposes the contextual-search system feature that Circle to Search requires. */
@@ -31,6 +32,7 @@ internal object AssistantFeatureHooks {
             cls.declaredMethods
                 .filter { method ->
                     method.name == "hasSystemFeature" &&
+                        !Modifier.isAbstract(method.modifiers) &&
                         method.returnType == java.lang.Boolean.TYPE &&
                         method.parameterTypes.firstOrNull() == String::class.java
                 }

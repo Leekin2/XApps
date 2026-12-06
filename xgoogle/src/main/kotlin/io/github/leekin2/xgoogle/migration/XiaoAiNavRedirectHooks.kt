@@ -11,6 +11,7 @@ import io.github.leekin2.xgoogle.migration.compat.ModernReflect as XposedHelpers
 import io.github.leekin2.xgoogle.migration.ContextualSearchHooks.triggerCircleToSearch
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.log
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.installedHooks
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * HyperOS 4: the native (Rust) launcher hands the nav-handle long press to XiaoAi's
@@ -33,8 +34,21 @@ internal object XiaoAiNavRedirectHooks {
     private const val LAUNCHER = "MiuiHome"
     private val VOICE_SERVICE = ComponentName(XIAOAI_PACKAGE, "com.xiaomi.voiceassistant.VoiceService")
 
-    @Volatile
-    private var lastRedirectAt = 0L
+    private const val DEBOUNCE_MS = 1000L
+    private val lastRedirectAt = AtomicLong(-DEBOUNCE_MS)
+
+    /** Claims the debounce window atomically; returns the previous timestamp or null if already triggered recently. */
+    private fun claimRedirectSlot(now: Long): Long? {
+        while (true) {
+            val prev = lastRedirectAt.get()
+            if (now - prev < DEBOUNCE_MS) return null
+            if (lastRedirectAt.compareAndSet(prev, now)) return prev
+        }
+    }
+
+    private fun releaseRedirectSlot(claimedAt: Long, previous: Long) {
+        lastRedirectAt.compareAndSet(claimedAt, previous)
+    }
 
     private enum class Route { OPEN, SWALLOW }
 
@@ -95,15 +109,21 @@ internal object XiaoAiNavRedirectHooks {
                                 // Only the gestures set to Circle to Search; XiaoAi keeps the rest.
                                 val route = route(intent) ?: return
                                 // The launcher can deliver the same press twice.
-                                val now = SystemClock.elapsedRealtime()
-                                if (route == Route.SWALLOW || now - lastRedirectAt < 1000) {
+                                if (route == Route.SWALLOW) {
                                     param.result = START_NOT_STICKY
                                     return
                                 }
-                                lastRedirectAt = now
+                                val now = SystemClock.elapsedRealtime()
+                                val previous = claimRedirectSlot(now)
+                                if (previous == null) {
+                                    param.result = START_NOT_STICKY
+                                    return
+                                }
                                 if (triggerCircleToSearch()) {
                                     param.result = START_NOT_STICKY
                                     tick(param.thisObject as? android.content.Context)
+                                } else {
+                                    releaseRedirectSlot(now, previous)
                                 }
                             }
                         },
@@ -145,13 +165,20 @@ internal object XiaoAiNavRedirectHooks {
                                 if (intent.getStringExtra(TRIGGER_FROM) == LAUNCHER) route(intent) else null
                             }.getOrNull() ?: return
                             // The launcher sends the same press twice.
-                            val now = SystemClock.elapsedRealtime()
-                            if (route == Route.SWALLOW || now - lastRedirectAt < 1000) {
+                            if (route == Route.SWALLOW) {
                                 param.result = VOICE_SERVICE
                                 return
                             }
-                            if (!triggerCircleToSearch()) return
-                            lastRedirectAt = now
+                            val now = SystemClock.elapsedRealtime()
+                            val previous = claimRedirectSlot(now)
+                            if (previous == null) {
+                                param.result = VOICE_SERVICE
+                                return
+                            }
+                            if (!triggerCircleToSearch()) {
+                                releaseRedirectSlot(now, previous)
+                                return
+                            }
                             param.result = VOICE_SERVICE
                             tick(AssistantRuntime.findSystemContext())
                         }

@@ -22,6 +22,9 @@ import java.lang.reflect.Method;
 import java.util.Calendar;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Per-app daily mobile data limit and enhanced daily data usage (from kashi's Security Center V8,
@@ -35,11 +38,16 @@ final class DailyDataLimit {
     private static final int MODE_BLOCK = 0, MODE_NOTIFY = 1, MODE_BOTH = 2;
     private static final long CHECK_INTERVAL_MS = 5 * 60_000L;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
+    private static final AtomicBoolean CHECKING = new AtomicBoolean();
+    private static final int MAX_LIMIT_MB = 1_000_000;
     private static volatile boolean monitoring;
+    private static volatile Method cachedGetUidPolicy;
+    private static volatile Method cachedSetUidPolicy;
 
     private DailyDataLimit() { }
 
-    static void hookEnhancedDailyData(Hooks hooks, ClassLoader loader) {
+    static void hookEnhancedDailyData(Hooks hooks, ClassLoader loader, boolean runMonitor) {
         try {
             Class<?> miSim = Class.forName("com.miui.networkassistant.utils.MiSimUtil", false, loader);
             for (Method m : miSim.getDeclaredMethods()) {
@@ -48,9 +56,21 @@ final class DailyDataLimit {
                 }
             }
         } catch (Throwable ignored) { }
+        if (!runMonitor) return;
         try {
             Context app = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
-            if (app != null && hasAnyLimit(app)) startMonitor(app);
+            if (app != null) {
+                if (hasAnyLimit(app)) startMonitor(app);
+                return;
+            }
+            final java.util.concurrent.atomic.AtomicBoolean started = new java.util.concurrent.atomic.AtomicBoolean(false);
+            hooks.install(android.app.Application.class.getDeclaredMethod("onCreate"), chain -> {
+                Object res = chain.proceed();
+                if (started.compareAndSet(false, true) && chain.getThisObject() instanceof Context ctx) {
+                    if (hasAnyLimit(ctx)) startMonitor(ctx);
+                }
+                return res;
+            });
         } catch (Throwable ignored) { }
     }
 
@@ -103,14 +123,36 @@ final class DailyDataLimit {
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(android.R.string.ok, (d, w) -> {
                     int mb = 0;
-                    try { mb = Integer.parseInt(input.getText().toString().trim()); } catch (Throwable ignored) { }
+                    String raw = input.getText().toString().trim();
+                    if (!raw.isEmpty()) {
+                        try {
+                            long parsed = Long.parseLong(raw);
+                            mb = parsed <= 0 ? 0 : (int) Math.min(parsed, MAX_LIMIT_MB);
+                        } catch (Throwable ignored) {
+                            mb = curMb;
+                        }
+                    }
+                    int uid = pkg.applicationInfo != null ? pkg.applicationInfo.uid : -1;
                     if (mb <= 0) {
-                        clearLimit(context, name, pkg.applicationInfo != null ? pkg.applicationInfo.uid : -1);
+                        clearLimit(context, name, uid);
                     } else {
+                        boolean wasBlocked = p.getBoolean("blocked_" + name, false);
                         int mode = Math.max(0, group.getCheckedRadioButtonId());
-                        p.edit().putInt("mb_" + name, mb).putInt("mode_" + name, mode)
-                                .remove("hit_" + name).apply();
-                        startMonitor(context.getApplicationContext());
+                        SharedPreferences.Editor ed = p.edit().putInt("mb_" + name, mb).putInt("mode_" + name, mode)
+                                .remove("hit_" + name);
+                        if (wasBlocked) {
+                            ed.remove("blocked_" + name);
+                            if (uid > 0) setMobileRestricted(context, uid, false);
+                        }
+                        ed.apply();
+                        Context app = context.getApplicationContext();
+                        startMonitor(app);
+                        if (CHECKING.compareAndSet(false, true)) {
+                            WORKER.execute(() -> {
+                                try { checkAll(app); }
+                                finally { CHECKING.set(false); }
+                            });
+                        }
                     }
                     if (onChanged != null) onChanged.run();
                 });
@@ -164,7 +206,12 @@ final class DailyDataLimit {
                     synchronized (DailyDataLimit.class) { monitoring = false; }
                     return;
                 }
-                new Thread(() -> checkAll(app), "xsecurity-data-limit").start();
+                if (CHECKING.compareAndSet(false, true)) {
+                    WORKER.execute(() -> {
+                        try { checkAll(app); }
+                        finally { CHECKING.set(false); }
+                    });
+                }
                 MAIN.postDelayed(this, CHECK_INTERVAL_MS);
             }
         };
@@ -230,8 +277,14 @@ final class DailyDataLimit {
         try {
             Object npm = context.getSystemService("netpolicy");
             if (npm == null) return;
-            Method get = npm.getClass().getMethod("getUidPolicy", int.class);
-            Method set = npm.getClass().getMethod("setUidPolicy", int.class, int.class);
+            Method get = cachedGetUidPolicy;
+            Method set = cachedSetUidPolicy;
+            if (get == null || set == null) {
+                get = npm.getClass().getMethod("getUidPolicy", int.class);
+                set = npm.getClass().getMethod("setUidPolicy", int.class, int.class);
+                cachedGetUidPolicy = get;
+                cachedSetUidPolicy = set;
+            }
             int cur = (Integer) get.invoke(npm, uid);
             // POLICY_REJECT_METERED_BACKGROUND = 1
             int next = block ? (cur | 1) : (cur & ~1);

@@ -42,8 +42,9 @@ final class WalletPayment {
         if (roleIsGoogle && isGoogle(current())) return false;
         // HyperOS does not copy the wallet role into the NFC setting (or the other way round),
         // so set both: the role for the double press, the setting for the tap at the reader.
+        String serviceComponent = paymentService(context.getPackageManager()).replace("'", "'\\''");
         String setting = "case \"$(settings --user " + user + " get secure " + DEFAULT + ")\" in " + GMS + "/*) ;; "
-                + "*) settings --user " + user + " put secure " + DEFAULT + " '" + paymentService(context.getPackageManager()) + "' || exit 1;; esac";
+                + "*) settings --user " + user + " put secure " + DEFAULT + " '" + serviceComponent + "' || exit 1;; esac";
         RootShell.run((roleIsGoogle ? "" : "cmd role add-role-holder --user " + user + " " + ROLE_WALLET + " " + GMS + " 0 || exit 1; "
                 // The role callback may still update the NFC setting itself; give it a moment.
                 + "sleep 0.5; ") + setting, 20);
@@ -67,7 +68,7 @@ final class WalletPayment {
         try {
             ServiceInfo service = context.getPackageManager().getServiceInfo(selected,
                     PackageManager.MATCH_DIRECT_BOOT_AWARE | PackageManager.MATCH_DIRECT_BOOT_UNAWARE);
-            return service.enabled && service.applicationInfo.enabled;
+            return service.enabled && service.applicationInfo != null && service.applicationInfo.enabled;
         } catch (PackageManager.NameNotFoundException missing) { return false; }
     }
 
@@ -78,7 +79,7 @@ final class WalletPayment {
             ServiceInfo service = result.serviceInfo;
             if (service != null && service.enabled && service.exported
                     && "android.permission.BIND_NFC_SERVICE".equals(service.permission)
-                    && service.name.endsWith("TpHceService"))
+                    && service.name != null && service.name.endsWith("TpHceService"))
                 return new ComponentName(service.packageName, service.name).flattenToString();
         }
         throw new Failure(Problem.FAILED);

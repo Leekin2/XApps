@@ -1,5 +1,6 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
+[ "$MODDIR" = "$0" ] && MODDIR=.
 # The XApps app, when installing it while flashing was not possible (e.g. flashed from recovery).
 if [ -f "$MODDIR/xapps.apk" ]; then
     (

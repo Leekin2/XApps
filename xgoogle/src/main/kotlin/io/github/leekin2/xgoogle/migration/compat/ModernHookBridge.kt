@@ -3,6 +3,8 @@ package io.github.leekin2.xgoogle.migration.compat
 
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Executable
+import java.lang.reflect.Modifier
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * ONextBox's independently designed adapter from its before/after callbacks to
@@ -10,6 +12,7 @@ import java.lang.reflect.Executable
  */
 internal object ModernHookBridge {
     private val installingHandles = ThreadLocal<MutableList<XposedInterface.HookHandle>>()
+    private val initializedStaticClasses = ConcurrentHashMap.newKeySet<Class<*>>()
 
     /** Roll back an incomplete group; bookkeeping runs only during installation. */
     fun <T> atomic(block: () -> T): T {
@@ -52,7 +55,7 @@ internal object ModernHookBridge {
     ): Set<XposedInterface.HookHandle> = atomic {
         hookClass.declaredMethods
             .asSequence()
-            .filter { it.name == methodName }
+            .filter { it.name == methodName && !Modifier.isAbstract(it.modifiers) }
             .map { hookMethod(it, callback) }
             .toSet()
     }
@@ -85,6 +88,7 @@ internal object ModernHookBridge {
         var result: Any? = null
         var throwable: Throwable? = null
         if (param.returnEarly) {
+            ensureClassInitializedIfStatic(chain.executable)
             result = param.result
             throwable = param.throwable
         } else {
@@ -102,6 +106,14 @@ internal object ModernHookBridge {
         }
         if (!afterSucceeded) param.restoreOutcome(originalOutcome)
         return param.resultOrThrow()
+    }
+
+    private fun ensureClassInitializedIfStatic(executable: Executable) {
+        if (!Modifier.isStatic(executable.modifiers)) return
+        val owner = executable.declaringClass
+        if (owner !in initializedStaticClasses && initializedStaticClasses.add(owner)) {
+            runCatching { Class.forName(owner.name, true, owner.classLoader) }
+        }
     }
 
     private inline fun runCallback(

@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.net.Uri;
 import android.service.quicksettings.Tile;
 import android.service.quicksettings.TileService;
+import android.util.Log;
 
 /** Control center tile that opens Google Lens (QR codes included). */
 public final class LensTileService extends TileService {
@@ -21,6 +22,9 @@ public final class LensTileService extends TileService {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         PendingIntent pending = PendingIntent.getActivity(this, 0, lens,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        unlockAndRun(() -> startActivityAndCollapse(pending));
+        unlockAndRun(() -> {
+            try { startActivityAndCollapse(pending); }
+            catch (Throwable failure) { Log.w("XGoogle", "Lens tile unavailable", failure); }
+        });
     }
 }

@@ -24,6 +24,7 @@ import io.github.leekin2.xsecurity.ui.textsFor
 import io.github.libxposed.service.XposedService
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 open class MainActivity : ComponentActivity() {
     /** The XAod panel subclass shows only the always-on display options. */
@@ -32,10 +33,18 @@ open class MainActivity : ComponentActivity() {
     private companion object {
         /** Set once the install's defaults have been frozen; keeps updates from resetting choices. */
         const val MATERIALIZED = "defaults_materialized"
+        const val ROOT_TIMEOUT_SECONDS = 15L
     }
     private var preferences: SharedPreferences? = null
     private var state by mutableStateOf(UiState())
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "XSecurity-ui").apply { isDaemon = true }
+    }
+    private val connectTimeout = Runnable {
+        if (!isFinishing && !isDestroyed && state.connected == null && XSecurityApp.current() == null) {
+            state = state.copy(connected = false)
+        }
+    }
     private val texts get() = textsFor(state.language)
 
     /** The switches shown before LSPosed connects, and the screen's own choices. */
@@ -64,7 +73,7 @@ open class MainActivity : ComponentActivity() {
                 val info = packageManager.getApplicationInfo("com.miui.home", 0)
                 info.flags and android.content.pm.ApplicationInfo.FLAG_HAS_CODE == 0
             }.getOrDefault(false),
-            look = Look(ui.getBoolean("hyper", true), ui.getInt("theme", 0), ui.getBoolean("monet", false), ui.getBoolean("blur", false)),
+            look = Look(ui.getBoolean("hyper", true), ui.getInt("theme", 0).coerceIn(0, 2), ui.getBoolean("monet", false), ui.getBoolean("blur", false)),
             iconHidden = iconHidden(),
             clipboardApps = local.getStringSet(Features.CLIPBOARD_APPS, emptySet())?.size ?: 0,
             ints = io.github.leekin2.xsecurity.ui.CHOICES.values.associate { it.key to local.getInt(it.key, it.default) }
@@ -78,10 +87,11 @@ open class MainActivity : ComponentActivity() {
         }
         XSecurityApp.watch(serviceWatcher)
         // LSPosed hands its service right after the process starts; give a slow boot a few seconds.
-        window.decorView.postDelayed({ if (state.connected == null && XSecurityApp.current() == null) state = state.copy(connected = false) }, 6000)
+        window.decorView.postDelayed(connectTimeout, 6000)
     }
 
     override fun onDestroy() {
+        window.decorView.removeCallbacks(connectTimeout)
         XSecurityApp.unwatch(serviceWatcher)
         worker.shutdown()
         super.onDestroy()
@@ -100,10 +110,18 @@ open class MainActivity : ComponentActivity() {
                 "developer_signature_test", "developer_downgrade_test", "developer_test_packages", "developer_certificate_sha256",
                 "ims_icon_support", "ims_restart_pending", "gallery_google_backup", "find_device")
             remote.edit().apply { retired.forEach { remove(it) } }.apply()
-            local.edit().apply { retired.forEach { remove(it) } }.apply()
             val values = Features.ALL.associateWith { Features.read(remote, it) }
-            local.edit().apply { values.forEach { (k, v) -> putBoolean(k, v) } }.apply()
-            state = state.copy(values = values)
+            val clipApps = runCatching { remote.getStringSet(Features.CLIPBOARD_APPS, null) }.getOrNull() ?: emptySet()
+            val ints = io.github.leekin2.xsecurity.ui.CHOICES.values.associate { choice ->
+                choice.key to runCatching { remote.getInt(choice.key, choice.default) }.getOrDefault(choice.default)
+            }
+            local.edit().apply {
+                retired.forEach { remove(it) }
+                values.forEach { (k, v) -> putBoolean(k, v) }
+                putStringSet(Features.CLIPBOARD_APPS, clipApps.toSet())
+                ints.forEach { (k, v) -> putInt(k, v) }
+            }.apply()
+            state = state.copy(values = values, clipboardApps = clipApps.size, ints = ints)
         }
         requestMissingScope(service)
     }
@@ -119,7 +137,7 @@ open class MainActivity : ComponentActivity() {
             val hadRun = Features.ALL.any { remote.contains(it) || local.contains(it) } || ui.all.isNotEmpty()
             val editor = remote.edit()
             for (key in Features.ALL) {
-                if (key != Features.APP_INFO_BUTTONS && key != Features.FIND_DEVICE && !Features.isVideoOption(key) && !remote.contains(key)) {
+                if (key != Features.APP_INFO_BUTTONS && !Features.defaultValue(key) && !Features.isVideoOption(key) && !remote.contains(key)) {
                     editor.putBoolean(key, if (hadRun) Features.legacyDefault(key) else false)
                 }
             }
@@ -147,7 +165,10 @@ open class MainActivity : ComponentActivity() {
                 .filter { state.values[it.key] == true }.values
             val gameCenter = if (state.values[Features.GAME_CENTER_ADS_OFF] == true) listOf("com.miui.securityadd") else emptyList()
             val keyboard = if (state.values[Features.ENHANCED_KEYBOARD] == true) listOf("com.google.android.inputmethod.latin") else emptyList()
-            val missing = (supported + privacy + gameCenter + keyboard).filter { it !in scope }
+            val screenshot = if (state.values[Features.SCREENSHOT_MAX_QUALITY] == true || state.values[Features.SCREENSHOT_NO_CROP_LIMIT] == true)
+                listOf("com.miui.screenshot") else emptyList()
+            val flagship = if (state.values[Features.GALLERY_EDITOR_UNLOCK] == true) FlagshipAppHooks.PACKAGES else emptySet()
+            val missing = (supported + privacy + gameCenter + keyboard + screenshot + flagship).filter { it !in scope }
                 .filter { it == "system" || runCatching { packageManager.getPackageInfo(it, 0) }.isSuccess }
             if (missing.isEmpty()) return
             val version = packageManager.getPackageInfo(packageName, 0).longVersionCode
@@ -185,28 +206,37 @@ open class MainActivity : ComponentActivity() {
             Toast.makeText(this, texts.notConnected, Toast.LENGTH_SHORT).show()
             return
         }
-        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val apps = packageManager.queryIntentActivities(launcher, 0)
-            .map { it.activityInfo.packageName to it.loadLabel(packageManager).toString() }
-            .filter { it.first != packageName }
-            .distinctBy { it.first }
-            .sortedBy { it.second.lowercase() }
-        val chosen = (remote.getStringSet(Features.CLIPBOARD_APPS, null) ?: emptySet()).toMutableSet()
-        val labels = apps.map { "${it.second}\n${it.first}" }.toTypedArray()
-        val checked = BooleanArray(apps.size) { apps[it].first in chosen }
-        val pick = texts.features[io.github.leekin2.xsecurity.ui.PICK_CLIPBOARD]
-        android.app.AlertDialog.Builder(this)
-            .setTitle(pick?.title)
-            .setMultiChoiceItems(labels, checked) { _, index, on ->
-                if (on) chosen.add(apps[index].first) else chosen.remove(apps[index].first)
+        if (worker.isShutdown) return
+        val selfPkg = packageName
+        val pm = applicationContext.packageManager
+        val pickTitle = texts.features[io.github.leekin2.xsecurity.ui.PICK_CLIPBOARD]?.title
+        worker.execute {
+            val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val apps = pm.queryIntentActivities(launcher, 0)
+                .map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
+                .filter { it.first != selfPkg }
+                .distinctBy { it.first }
+                .sortedBy { it.second.lowercase(Locale.ROOT) }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val currentRemote = preferences ?: return@runOnUiThread
+                val chosen = (currentRemote.getStringSet(Features.CLIPBOARD_APPS, null) ?: emptySet()).toMutableSet()
+                val labels = apps.map { "${it.second}\n${it.first}" }.toTypedArray()
+                val checked = BooleanArray(apps.size) { apps[it].first in chosen }
+                android.app.AlertDialog.Builder(this)
+                    .setTitle(pickTitle)
+                    .setMultiChoiceItems(labels, checked) { _, index, on ->
+                        if (on) chosen.add(apps[index].first) else chosen.remove(apps[index].first)
+                    }
+                    .setPositiveButton(android.R.string.ok) { _, _ ->
+                        currentRemote.edit().putStringSet(Features.CLIPBOARD_APPS, chosen.toSet()).apply()
+                        local.edit().putStringSet(Features.CLIPBOARD_APPS, chosen.toSet()).apply()
+                        state = state.copy(clipboardApps = chosen.size)
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
             }
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                remote.edit().putStringSet(Features.CLIPBOARD_APPS, chosen.toSet()).apply()
-                local.edit().putStringSet(Features.CLIPBOARD_APPS, chosen.toSet()).apply()
-                state = state.copy(clipboardApps = chosen.size)
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+        }
     }
 
     /** Value picker for a switch that takes one; saved where the hooks read it. */
@@ -271,46 +301,69 @@ open class MainActivity : ComponentActivity() {
         startActivity(android.content.Intent(this, io.github.leekin2.xsecurity.KitsActivity::class.java))
     }
 
+    private fun runRoot(cmd: String): Pair<Int, String> {
+        val process = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+        val out = StringBuilder()
+        val reader = Thread({
+            runCatching {
+                process.inputStream.bufferedReader().use { r ->
+                    val buf = CharArray(1024)
+                    while (true) {
+                        val n = r.read(buf)
+                        if (n < 0) break
+                        if (out.length < 4096) out.append(buf, 0, n)
+                    }
+                }
+            }
+        }, "XSecurity-su-read").apply { isDaemon = true; start() }
+        val finished = process.waitFor(ROOT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        if (!finished) {
+            process.destroyForcibly()
+            reader.join(500)
+            return -1 to out.toString()
+        }
+        reader.join(1000)
+        return process.exitValue() to out.toString()
+    }
+
     private fun openExtendUnlock() {
+        if (worker.isShutdown) return
+        val app = applicationContext
+        val failMsg = texts.features[io.github.leekin2.xsecurity.ui.EXTEND_UNLOCK_FAILED]?.title ?: texts.restartFailed
         worker.execute {
             val ok = runCatching {
-                val process = ProcessBuilder("su", "-c",
-                    "am start -n com.google.android.gms/.trustagent.TrustAgentSearchEntryPointActivity")
-                    .redirectErrorStream(true).start()
-                process.inputStream.readBytes()
-                process.waitFor() == 0
+                runRoot("am start -n com.google.android.gms/.trustagent.TrustAgentSearchEntryPointActivity").first == 0
             }.getOrDefault(false)
             if (!ok) runOnUiThread {
-                Toast.makeText(this, texts.features[io.github.leekin2.xsecurity.ui.EXTEND_UNLOCK_FAILED]?.title ?: texts.restartFailed, Toast.LENGTH_LONG).show()
+                Toast.makeText(app, failMsg, Toast.LENGTH_LONG).show()
             }
         }
     }
 
     /** Changes apply when the scope apps start again; this needs root. */
     private fun restartApps() {
+        if (worker.isShutdown) return
         val t = texts
+        val app = applicationContext
         state = state.copy(restarting = true)
         worker.execute {
             // Root is proven by "id -u" printing 0; a process that is already gone is not a failure.
             // Processes are found by exact name: "pkill -f" would also match (and kill) this shell.
             val cmd = if (aodOnly) {
-                "id -u; for p in \$(pidof com.miui.aod com.android.systemui); do kill \$p; done; true"
+                "id -u; for p in \$(pidof com.miui.aod com.miui.aod:keyguardeditor com.android.systemui); do kill \$p; done; true"
             } else {
                 val names = "com.miui.securitycenter com.miui.securitycenter.remote com.miui.securitycenter.power " +
-                    "com.miui.securitycenter:ui com.miui.securitycenter.bootaware com.miui.powerkeeper com.xiaomi.joyose com.android.updater com.android.thememanager com.miui.guardprovider com.xiaomi.finddevice com.android.settings com.android.mms com.miui.home com.miui.aod"
+                    "com.miui.securitycenter:ui com.miui.securitycenter.bootaware com.miui.powerkeeper com.xiaomi.joyose com.android.updater com.android.thememanager com.miui.guardprovider com.xiaomi.finddevice com.android.settings com.android.mms com.miui.home com.miui.aod com.miui.screenshot"
                 "id -u; am force-stop com.miui.securityadd; am force-stop com.miui.securitycenter; am force-stop com.android.updater; " +
                     "for p in \$(pidof $names); do kill \$p; done; true"
             }
             val ok = runCatching {
-                val process = ProcessBuilder("su", "-c", cmd)
-                    .redirectErrorStream(true).start()
-                val output = String(process.inputStream.readBytes())
-                process.waitFor()
-                output.lineSequence().firstOrNull()?.trim() == "0"
+                val (code, output) = runRoot(cmd)
+                code >= 0 && output.lineSequence().firstOrNull()?.trim() == "0"
             }.getOrDefault(false)
             runOnUiThread {
-                state = state.copy(restarting = false)
-                Toast.makeText(this, if (ok) t.restarted else t.restartFailed, Toast.LENGTH_LONG).show()
+                if (!isFinishing && !isDestroyed) state = state.copy(restarting = false)
+                Toast.makeText(app, if (ok) t.restarted else t.restartFailed, Toast.LENGTH_LONG).show()
             }
         }
     }

@@ -79,6 +79,7 @@ final class ApkIntegrityHooks {
                 Object signing = detailsConstructor.newInstance(signatures, 1);
                 Object result = withDigestsConstructor.newInstance(signing, null);
                 Object input = chain.getArg(0);
+                if (input == null) return original;
                 // reset belongs to the concrete parser, not the ParseInput interface.
                 // Resolve the actual implementation for ROMs with different parser types.
                 Method reset = input.getClass().getMethod("reset");
@@ -93,17 +94,27 @@ final class ApkIntegrityHooks {
     }
 
     private Object installedSignatures(String path) throws ReflectiveOperationException {
+        if (path == null) return null;
         Class<?> thread = loader.loadClass("android.app.ActivityThread");
         Object current = thread.getDeclaredMethod("currentActivityThread").invoke(null);
         if (current == null) return null;
         Object context = thread.getDeclaredMethod("getSystemContext").invoke(current);
         if (context == null) return null;
         Object manager = context.getClass().getMethod("getPackageManager").invoke(context);
+        if (manager == null) return null;
         Class<?> packageManager = loader.loadClass("android.content.pm.PackageManager");
         Object archive = packageManager.getMethod("getPackageArchiveInfo", String.class, int.class).invoke(manager, path, 0);
         if (archive == null) return null;
         String name = (String) archive.getClass().getField("packageName").get(archive);
-        Object installed = packageManager.getMethod("getPackageInfo", String.class, int.class).invoke(manager, name, 0x08000000);
+        if (name == null || name.isEmpty()) return null;
+        Object installed;
+        try {
+            installed = packageManager.getMethod("getPackageInfo", String.class, int.class).invoke(manager, name, 0x08000000);
+        } catch (java.lang.reflect.InvocationTargetException notInstalled) {
+            // Fresh install (NameNotFoundException): fall back to JAR certificate lookup.
+            return null;
+        }
+        if (installed == null) return null;
         Object signing = installed.getClass().getField("signingInfo").get(installed);
         return signing == null ? null : signing.getClass().getMethod("getApkContentsSigners").invoke(signing);
     }

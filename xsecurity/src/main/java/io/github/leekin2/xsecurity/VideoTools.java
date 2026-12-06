@@ -45,6 +45,7 @@ final class VideoTools {
     private static long sleepAt;
     private static final Runnable PAUSE = VideoTools::pause;
     private static View lockView;
+    private static Runnable activeRelease;
     private final Hooks hooks;
     private final ClassLoader loader;
 
@@ -59,13 +60,17 @@ final class VideoTools {
         Class<?> type = Class.forName("ib.b", false, loader);
         Class<?> list = Class.forName("hb.i", false, loader);
         Constructor<?> make = item.getDeclaredConstructor(int.class, int.class, type);
+        make.setAccessible(true);
         // Any type will do: our cells are drawn and tapped by our own hooks below.
-        Object anyType = type.getEnumConstants()[0];
+        Object[] enumConstants = type.getEnumConstants();
+        if (enumConstants == null || enumConstants.length == 0) throw new NoSuchFieldException("Video toolbox enum type empty");
+        Object anyType = enumConstants[0];
         Method addItem = null;
         for (Method m : group.getDeclaredMethods()) {
             if (m.getParameterCount() == 1 && m.getParameterTypes()[0].isAssignableFrom(item) && m.getReturnType() == void.class) addItem = m;
         }
         if (addItem == null) throw new NoSuchMethodException("Video toolbox group add");
+        addItem.setAccessible(true);
         Method add = addItem;
         int hooked = 0;
         for (Method m : list.getDeclaredMethods()) {
@@ -126,6 +131,7 @@ final class VideoTools {
     }
 
     private static void bind(View cell, int which) {
+        if (cell == null) return;
         try {
             Object holder = cell.getTag();
             if (holder == null) return;
@@ -178,13 +184,17 @@ final class VideoTools {
     /** Time left in the video playing now, from its media session. */
     private static long remaining(Context context) {
         try {
-            for (MediaController c : context.getSystemService(MediaSessionManager.class).getActiveSessions(null)) {
+            MediaSessionManager msm = context.getSystemService(MediaSessionManager.class);
+            if (msm == null) return -1;
+            java.util.List<MediaController> sessions = msm.getActiveSessions(null);
+            if (sessions == null) return -1;
+            for (MediaController c : sessions) {
                 PlaybackState s = c.getPlaybackState();
                 MediaMetadata m = c.getMetadata();
                 if (s == null || m == null || s.getState() != PlaybackState.STATE_PLAYING) continue;
                 long duration = m.getLong(MediaMetadata.METADATA_KEY_DURATION);
                 long position = s.getPosition() + (long) ((SystemClock.elapsedRealtime() - s.getLastPositionUpdateTime()) * s.getPlaybackSpeed());
-                if (duration > 0 && duration > position) return duration - position - 1500;
+                if (duration > 0 && duration > position) return Math.max(1000L, duration - position - 1500);
             }
         } catch (Throwable ignored) { }
         return -1;
@@ -194,7 +204,9 @@ final class VideoTools {
         sleepStep = 0;
         try {
             Context context = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
+            if (context == null) return;
             AudioManager audio = context.getSystemService(AudioManager.class);
+            if (audio == null) return;
             long now = SystemClock.uptimeMillis();
             audio.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0));
             audio.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0));
@@ -209,7 +221,10 @@ final class VideoTools {
         String[] w = words();
         if (lockView != null) { unlock(context); return; }
         Context app = context.getApplicationContext();
+        if (app == null) app = context;
         WindowManager wm = app.getSystemService(WindowManager.class);
+        if (wm == null) return;
+        Context finalApp = app;
         float dp = app.getResources().getDisplayMetrics().density;
         FrameLayout shield = new FrameLayout(app);
         shield.setOnTouchListener((v, e) -> true); // swallow every touch
@@ -226,10 +241,17 @@ final class VideoTools {
         lp.rightMargin = (int) (24 * dp);
         shield.addView(icon, lp);
         // Holding the lock for a second unlocks.
-        Runnable release = () -> unlock(app);
+        Runnable release = () -> unlock(finalApp);
         icon.setOnTouchListener((v, e) -> {
-            if (e.getAction() == MotionEvent.ACTION_DOWN) { v.setAlpha(0.5f); MAIN.postDelayed(release, 1000); }
-            else if (e.getAction() == MotionEvent.ACTION_UP || e.getAction() == MotionEvent.ACTION_CANCEL) { v.setAlpha(1f); MAIN.removeCallbacks(release); }
+            int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                v.setAlpha(0.5f);
+                MAIN.removeCallbacks(release);
+                MAIN.postDelayed(release, 1000);
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                v.setAlpha(1f);
+                MAIN.removeCallbacks(release);
+            }
             return true;
         });
         WindowManager.LayoutParams params = new WindowManager.LayoutParams(
@@ -238,16 +260,29 @@ final class VideoTools {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
         params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
-        wm.addView(shield, params);
-        lockView = shield;
-        Toast.makeText(app, w[6], Toast.LENGTH_LONG).show();
+        try {
+            wm.addView(shield, params);
+            lockView = shield;
+            activeRelease = release;
+            Toast.makeText(app, w[6], Toast.LENGTH_LONG).show();
+        } catch (Throwable t) {
+            android.util.Log.w("XSecurity", "touch lock overlay failed", t);
+        }
     }
 
     private static void unlock(Context context) {
+        if (activeRelease != null) {
+            MAIN.removeCallbacks(activeRelease);
+            activeRelease = null;
+        }
         View view = lockView;
         lockView = null;
         if (view == null) return;
-        try { context.getApplicationContext().getSystemService(WindowManager.class).removeView(view); } catch (Throwable ignored) { }
+        try {
+            Context app = context.getApplicationContext();
+            WindowManager wm = (app != null ? app : context).getSystemService(WindowManager.class);
+            if (wm != null) wm.removeView(view);
+        } catch (Throwable ignored) { }
         Toast.makeText(context, words()[7], Toast.LENGTH_SHORT).show();
     }
 
@@ -255,25 +290,29 @@ final class VideoTools {
     private static final class Glyph extends Drawable {
         private final boolean lock;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint cut = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF workRect = new RectF();
 
         Glyph(boolean lock) {
             this.lock = lock;
             paint.setColor(0xFFFFFFFF);
+            cut.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR));
         }
 
         @Override public void draw(Canvas canvas) {
             float w = getBounds().width(), h = getBounds().height(), s = Math.min(w, h);
+            if (s <= 0) return;
             float l = getBounds().left + (w - s) / 2, t = getBounds().top + (h - s) / 2;
             if (lock) {
                 paint.setStyle(Paint.Style.FILL);
-                canvas.drawRoundRect(new RectF(l + s * 0.22f, t + s * 0.45f, l + s * 0.78f, t + s * 0.88f), s * 0.08f, s * 0.08f, paint);
+                workRect.set(l + s * 0.22f, t + s * 0.45f, l + s * 0.78f, t + s * 0.88f);
+                canvas.drawRoundRect(workRect, s * 0.08f, s * 0.08f, paint);
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(s * 0.09f);
-                canvas.drawArc(new RectF(l + s * 0.32f, t + s * 0.15f, l + s * 0.68f, t + s * 0.6f), 180, 180, false, paint);
+                workRect.set(l + s * 0.32f, t + s * 0.15f, l + s * 0.68f, t + s * 0.6f);
+                canvas.drawArc(workRect, 180, 180, false, paint);
             } else {
                 paint.setStyle(Paint.Style.FILL);
-                Paint cut = new Paint(Paint.ANTI_ALIAS_FLAG);
-                cut.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR));
                 int save = canvas.saveLayer(l, t, l + s, t + s, null);
                 canvas.drawCircle(l + s * 0.5f, t + s * 0.5f, s * 0.32f, paint);
                 canvas.drawCircle(l + s * 0.65f, t + s * 0.38f, s * 0.27f, cut);

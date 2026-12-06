@@ -1,7 +1,9 @@
 package io.github.leekin2.xgoogle;
 
 import android.content.Context;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.Set;
 
 /**
@@ -22,18 +24,30 @@ final class LocationHooks {
             Class<?> supplier = Class.forName(SUPPLIER, false, loader);
             Method fromConfig = supplier.getDeclaredMethod("createFromConfig", Context.class, String.class, int.class, int.class);
             Method create = supplier.getDeclaredMethod("create", Context.class, String.class, String.class, String.class, String.class);
+            create.setAccessible(true);
             // The providers are created once at boot; keep ART from inlining the config call into them.
             for (String caller : new String[]{"ProxyLocationProvider", "ProxyGeocodeProvider"}) {
                 try {
                     Class<?> type = Class.forName("com.android.server.location.provider.proxy." + caller, false, loader);
                     for (java.lang.reflect.Constructor<?> constructor : type.getDeclaredConstructors()) hooks.deoptimize(constructor);
+                    for (Method method : type.getDeclaredMethods()) {
+                        if (method.getName().startsWith("create") && !Modifier.isNative(method.getModifiers())
+                                && !Modifier.isAbstract(method.getModifiers())) hooks.deoptimize(method);
+                    }
                 } catch (ClassNotFoundException ignored) { }
             }
             hooks.install(fromConfig, chain -> {
-                String action = (String) chain.getArg(1);
-                if (!ACTIONS.contains(action) || !FeatureConfig.enabled(FeaturePolicy.LOCATION)) return chain.proceed();
+                Object rawAction = chain.getArg(1);
+                if (!(rawAction instanceof String action) || !ACTIONS.contains(action)
+                        || !FeatureConfig.enabled(FeaturePolicy.LOCATION)) return chain.proceed();
                 hooks.info("LOCATION: " + action + " picks the best system provider");
-                return create.invoke(null, chain.getArg(0), action, null, null, null);
+                try {
+                    return create.invoke(null, chain.getArg(0), action, null, null, null);
+                } catch (InvocationTargetException failure) {
+                    Throwable cause = failure.getCause();
+                    if (cause != null) throw cause;
+                    throw failure;
+                }
             });
             hooks.info("LOCATION: provider selection hooked");
         } catch (Throwable error) {

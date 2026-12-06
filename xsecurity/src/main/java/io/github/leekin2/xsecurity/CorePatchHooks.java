@@ -4,6 +4,8 @@ import io.github.libxposed.api.XposedInterface;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 
 /**
  * Optional PackageManager installation policies. Target names were cross-checked
@@ -12,8 +14,10 @@ import java.util.Arrays;
  */
 final class CorePatchHooks {
     static final String[] FEATURES = Features.CORE_PATCH;
+    private static final StackWalker STACK_WALKER = StackWalker.getInstance();
     private final Hooks hooks;
     private final ClassLoader loader;
+    private final Set<Method> hookedMethods = new HashSet<>();
     private static final ThreadLocal<Boolean> ORIGINAL_SIGNING = new ThreadLocal<>();
     private interface Step { void run() throws Throwable; }
     interface OriginalStep { Object run() throws Throwable; }
@@ -71,14 +75,25 @@ final class CorePatchHooks {
     }
 
     private void constant(String owner, String name, Class<?> result, Object value) throws ReflectiveOperationException {
-        methods(owner, name, result, chain -> value);
+        int count = 0;
+        for (Method method : loader.loadClass(owner).getDeclaredMethods()) {
+            if (method.getName().equals(name) && method.getReturnType() == result) {
+                if (hookedMethods.add(method)) hooks.constant(method, value);
+                count++;
+            }
+        }
+        if (count == 0) throw new NoSuchMethodException(owner + "." + name + ":" + result.getName());
+    }
+
+    private void installOnce(Method method, XposedInterface.Hooker interceptor) {
+        if (hookedMethods.add(method)) hooks.install(method, interceptor);
     }
 
     private void methods(String owner, String name, Class<?> result, XposedInterface.Hooker interceptor) throws ReflectiveOperationException {
         int count = 0;
         for (Method method : loader.loadClass(owner).getDeclaredMethods()) {
             if (method.getName().equals(name) && method.getReturnType() == result) {
-                hooks.install(method, interceptor);
+                installOnce(method, interceptor);
                 count++;
             }
         }
@@ -112,7 +127,10 @@ final class CorePatchHooks {
 
     private void digestEquality() throws ReflectiveOperationException {
         Method method = java.security.MessageDigest.class.getDeclaredMethod("isEqual", byte[].class, byte[].class);
-        hooks.install(method, chain -> inInstallFlow() ? true : chain.proceed());
+        installOnce(method, chain -> {
+            Object res = chain.proceed();
+            return Boolean.TRUE.equals(res) ? res : (inInstallFlow() ? true : res);
+        });
     }
 
     private void jarVerification() throws ReflectiveOperationException {
@@ -201,7 +219,7 @@ final class CorePatchHooks {
                 });
                 count++;
             } else if ("getMinimumSignatureSchemeVersionForTargetSdk".equals(m.getName()) && m.getReturnType() == int.class) {
-                hooks.install(m, chain -> 1);
+                installOnce(m, chain -> 1);
                 count++;
             }
         }
@@ -279,7 +297,7 @@ final class CorePatchHooks {
         } catch (Throwable ignored) { }
         try {
             Method digestEq = java.security.MessageDigest.class.getDeclaredMethod("isEqual", byte[].class, byte[].class);
-            hooks.install(digestEq, chain -> {
+            installOnce(digestEq, chain -> {
                 Object res = chain.proceed();
                 return Boolean.TRUE.equals(res) ? res : (inInstallFlow() ? true : res);
             });
@@ -305,15 +323,15 @@ final class CorePatchHooks {
 
     static boolean inInstallFlow() {
         if (Boolean.TRUE.equals(ORIGINAL_SIGNING.get())) return false;
-        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+        return STACK_WALKER.walk(frames -> frames.anyMatch(frame -> {
             String name = frame.getClassName();
-            if (name.equals("com.android.server.pm.InstallPackageHelper")
+            return name.equals("com.android.server.pm.InstallPackageHelper")
                     || name.equals("com.android.server.pm.PackageManagerServiceUtils")
                     || name.equals("com.android.server.pm.ReconcilePackageUtils")
                     || name.equals("com.android.server.pm.ScanPackageUtils")
-                    || name.startsWith("android.util.apk.") || name.equals("android.util.jar.StrictJarVerifier")) return true;
-        }
-        return false;
+                    || name.startsWith("android.util.apk.")
+                    || name.equals("android.util.jar.StrictJarVerifier");
+        }));
     }
 
     static Object originalSigning(OriginalStep step) throws Throwable {

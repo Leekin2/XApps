@@ -13,6 +13,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -34,9 +35,15 @@ import static io.github.leekin2.xgoogle.HookInstaller.target;
  */
 final class CameraLensHooks {
     private static final String GOOGLE = "com.google.android.googlequicksearchbox";
+    private static boolean installed;
 
     static void install(HookInstaller hooks, ClassLoader loader, String apkPath, String dataDir) {
+        synchronized (CameraLensHooks.class) {
+            if (installed) return;
+            installed = true;
+        }
         try {
+            if (apkPath == null || apkPath.isEmpty()) throw new IOException("Camera APK unavailable");
             Method gate = cachedGate(hooks, loader, apkPath, dataDir);
             if (gate == null) throw new NoSuchMethodException("Camera Lens gate not found");
             hooks.untracked(gate, chain -> {
@@ -69,12 +76,18 @@ final class CameraLensHooks {
         }
         Method found = findGate(hooks, loader, apkPath);
         if (found != null && cache != null) {
-            try {
-                File temporary = File.createTempFile("xgoogle_camera_lens", ".tmp", new File(dataDir));
-                Files.write(temporary.toPath(), (key + "\n" + new DexMethod(found).serialize()).getBytes(StandardCharsets.UTF_8));
-                if (!temporary.renameTo(cache)) temporary.delete();
-            } catch (IOException | RuntimeException unwritable) {
-                hooks.info("CAMERA Lens cache not written: " + unwritable);
+            File parent = cache.getParentFile();
+            if (parent != null && parent.isDirectory()) {
+                File temporary = null;
+                try {
+                    temporary = File.createTempFile("xgoogle_camera_lens", ".tmp", parent);
+                    Files.write(temporary.toPath(), (key + "\n" + new DexMethod(found).serialize()).getBytes(StandardCharsets.UTF_8));
+                    Files.move(temporary.toPath(), cache.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException | RuntimeException unwritable) {
+                    hooks.info("CAMERA Lens cache not written: " + unwritable);
+                } finally {
+                    if (temporary != null) temporary.delete();
+                }
             }
         }
         return found;
@@ -120,8 +133,9 @@ final class CameraLensHooks {
     }
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static Runnable pendingDismiss;
+    private static volatile Runnable pendingDismiss;
     private static boolean dismissing;
+    private static volatile Method currentApplicationMethod;
 
     /**
      * Over the lock screen the camera asks for the lock before opening Lens. Lens shows over the
@@ -135,19 +149,20 @@ final class CameraLensHooks {
                     Activity.class, KeyguardManager.KeyguardDismissCallback.class);
             hooks.untracked(dismiss, chain -> {
                 KeyguardManager keyguard = (KeyguardManager) chain.getThisObject();
-                if (dismissing || Looper.myLooper() != Looper.getMainLooper() || !lockScreenLens()
-                        || !keyguard.isKeyguardLocked()) return chain.proceed();
                 Activity activity = (Activity) chain.getArg(0);
+                if (dismissing || activity == null || Looper.myLooper() != Looper.getMainLooper() || !lockScreenLens()
+                        || keyguard == null || !keyguard.isKeyguardLocked()) return chain.proceed();
                 KeyguardManager.KeyguardDismissCallback callback = (KeyguardManager.KeyguardDismissCallback) chain.getArg(1);
                 Runnable later = () -> {
                     pendingDismiss = null;
-                    if (activity.isDestroyed()) return;
+                    if (activity.isFinishing() || activity.isDestroyed()) return;
                     dismissing = true;
                     try { keyguard.requestDismissKeyguard(activity, callback); }
                     catch (Throwable error) { hooks.error("CAMERA lock request failed", error); }
                     finally { dismissing = false; }
                 };
-                if (pendingDismiss != null) MAIN.removeCallbacks(pendingDismiss);
+                Runnable previous = pendingDismiss;
+                if (previous != null) MAIN.removeCallbacks(previous);
                 pendingDismiss = later;
                 MAIN.post(later);
                 return null;
@@ -157,10 +172,11 @@ final class CameraLensHooks {
                 Intent intent = (Intent) chain.getArg(0);
                 Uri data = intent == null ? null : intent.getData();
                 if (data != null && lockScreenLens() && "google".equals(data.getScheme()) && "lens".equals(data.getHost())
-                        && GOOGLE.equals(intent.getPackage())) {
-                    KeyguardManager keyguard = ((Activity) chain.getThisObject()).getSystemService(KeyguardManager.class);
+                        && GOOGLE.equals(intent.getPackage()) && chain.getThisObject() instanceof Activity host) {
+                    KeyguardManager keyguard = host.getSystemService(KeyguardManager.class);
                     if (keyguard != null && keyguard.isKeyguardLocked()) {
-                        if (pendingDismiss != null) { MAIN.removeCallbacks(pendingDismiss); pendingDismiss = null; }
+                        Runnable pending = pendingDismiss;
+                        if (pending != null) { MAIN.removeCallbacks(pending); pendingDismiss = null; }
                         // Open it as the lock screen shortcut does: googleapp://lens in its own
                         // task (the camera's task closes when the lock screen comes back).
                         intent.setData(Uri.parse("googleapp://lens")).putExtra(LensHooks.KEYGUARD_EXTRA, true)
@@ -182,8 +198,13 @@ final class CameraLensHooks {
 
     private static boolean googleInstalled() {
         try {
-            android.content.Context context = (android.content.Context) Class.forName("android.app.ActivityThread")
-                    .getMethod("currentApplication").invoke(null);
+            Method method = currentApplicationMethod;
+            if (method == null) {
+                method = Class.forName("android.app.ActivityThread").getMethod("currentApplication");
+                currentApplicationMethod = method;
+            }
+            android.content.Context context = (android.content.Context) method.invoke(null);
+            if (context == null) return false;
             context.getPackageManager().getPackageInfo(GOOGLE, 0);
             return true;
         } catch (Throwable missing) {

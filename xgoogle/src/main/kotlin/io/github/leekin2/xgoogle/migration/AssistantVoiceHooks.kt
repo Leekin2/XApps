@@ -29,6 +29,23 @@ import io.github.leekin2.xgoogle.migration.AssistantRuntime.systemContext
 internal object AssistantVoiceHooks {
     private val roleHandler by lazy { Handler(Looper.getMainLooper()) }
     private val roleReconciliationTokens = ConcurrentHashMap<Int, Any>()
+    private val userHandleClass by lazy { Class.forName("android.os.UserHandle") }
+    private val userHandleOf by lazy { userHandleClass.getMethod("of", Integer.TYPE) }
+    private val createContextAsUser by lazy {
+        Context::class.java.getMethod("createContextAsUser", userHandleClass, Integer.TYPE)
+    }
+    private val getRoleHoldersAsUser by lazy {
+        RoleManager::class.java.getMethod("getRoleHoldersAsUser", String::class.java, userHandleClass)
+    }
+    private val voiceInfoClass by lazy { Class.forName("android.service.voice.VoiceInteractionServiceInfo") }
+    private val voiceInfoCtor by lazy {
+        voiceInfoClass.getConstructor(
+            android.content.pm.PackageManager::class.java,
+            android.content.pm.ServiceInfo::class.java,
+        )
+    }
+    private val voiceInfoSupportsAssist by lazy { voiceInfoClass.getMethod("getSupportsAssist") }
+    private val voiceInfoRecognitionService by lazy { voiceInfoClass.getMethod("getRecognitionService") }
 
     /** Assistant-role and voice-service synchronization. */
     fun hookVoiceInteractionServiceRepair(
@@ -179,26 +196,21 @@ internal object AssistantVoiceHooks {
     }
     private fun reconcileAssistantRoleState(context: Context, userId: Int): Boolean {
         val token = Binder.clearCallingIdentity()
-        return runCatching {
-            val userHandleClass = Class.forName("android.os.UserHandle")
-            val user = userHandleClass.getMethod("of", Integer.TYPE).invoke(null, userId)
-            val userContext = Context::class.java
-                .getMethod("createContextAsUser", userHandleClass, Integer.TYPE)
-                .invoke(context, user, 0) as Context
+        return try {
+            val user = userHandleOf.invoke(null, userId)
+            val userContext = createContextAsUser.invoke(context, user, 0) as Context
             val roleManager = context.getSystemService(RoleManager::class.java)
-                ?: return@runCatching false
-            if (!roleManager.isRoleAvailable(ASSISTANT_ROLE)) return@runCatching false
+                ?: return false
+            if (!roleManager.isRoleAvailable(ASSISTANT_ROLE)) return false
 
             @Suppress("UNCHECKED_CAST")
-            val holders = roleManager.javaClass
-                .getMethod("getRoleHoldersAsUser", String::class.java, userHandleClass)
-                .invoke(roleManager, ASSISTANT_ROLE, user) as? List<String>
+            val holders = getRoleHoldersAsUser.invoke(roleManager, ASSISTANT_ROLE, user) as? List<String>
                 ?: emptyList()
             val target = if (holders.isEmpty()) {
                 AssistantSecureState("", "")
             } else {
                 resolveRoleAssistantState(userContext, holders.first())
-                    ?: return@runCatching false
+                    ?: return false
             }
 
             val resolver = userContext.contentResolver
@@ -225,11 +237,12 @@ internal object AssistantVoiceHooks {
                 )
             }
             assistantWritten && voiceWritten
-        }.onFailure {
-            log("Failed to reconcile the Assistant Role state for user $userId", it)
-        }.also {
+        } catch (error: Throwable) {
+            log("Failed to reconcile the Assistant Role state for user $userId", error)
+            false
+        } finally {
             Binder.restoreCallingIdentity(token)
-        }.getOrDefault(false)
+        }
     }
     private fun scheduleAssistantRoleReconciliation(context: Context, userId: Int) {
         val token = roleReconciliationTokens.getOrPut(userId) { Any() }
@@ -285,17 +298,10 @@ internal object AssistantVoiceHooks {
         serviceInfo: android.content.pm.ServiceInfo,
     ): VoiceInteractionCapability? {
         return runCatching {
-            val infoClass = Class.forName("android.service.voice.VoiceInteractionServiceInfo")
-            val info = infoClass
-                .getConstructor(
-                    android.content.pm.PackageManager::class.java,
-                    android.content.pm.ServiceInfo::class.java,
-                )
-                .newInstance(packageManager, serviceInfo)
+            val info = voiceInfoCtor.newInstance(packageManager, serviceInfo)
             VoiceInteractionCapability(
-                supportsAssist = infoClass.getMethod("getSupportsAssist").invoke(info) == true,
-                hasRecognitionService =
-                    infoClass.getMethod("getRecognitionService").invoke(info) != null,
+                supportsAssist = voiceInfoSupportsAssist.invoke(info) == true,
+                hasRecognitionService = voiceInfoRecognitionService.invoke(info) != null,
             )
         }.onFailure {
             log("Failed to inspect ${serviceInfo.packageName}/${serviceInfo.name}", it)
@@ -303,8 +309,7 @@ internal object AssistantVoiceHooks {
     }
     /** Refresh the active assistant binding. */
     fun refreshLiveAssistantBinding(context: Context, userId: Int) {
-        val handler = Handler(Looper.getMainLooper())
-        handler.post {
+        roleHandler.post {
             reconcileAssistantRoleState(context, userId)
             val stub = voiceInteractionManagerStub
             if (stub == null) {

@@ -6,7 +6,9 @@ import io.github.leekin2.xgoogle.migration.compat.ModernHookRegistry
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook
 import io.github.leekin2.xgoogle.migration.compat.ModernReflect
 import java.lang.reflect.Array as ReflectArray
+import java.lang.reflect.Constructor
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 
 /** PackageManager view of CN-GMS feature declarations, without modifying system partitions. */
 internal object GmsRegionRestrictionHooker {
@@ -24,6 +26,12 @@ internal object GmsRegionRestrictionHooker {
         "cn.google.services",
         "com.google.android.feature.services_updater",
     )
+    private val parceledListSliceGetList: Method? by lazy {
+        runCatching { Class.forName("android.content.pm.ParceledListSlice").getMethod("getList") }.getOrNull()
+    }
+    private val parceledListSliceCtor: Constructor<*>? by lazy {
+        runCatching { Class.forName("android.content.pm.ParceledListSlice").getConstructor(List::class.java) }.getOrNull()
+    }
 
     fun hook(classLoader: ClassLoader?): Boolean {
         val enabledAtStart = runCatching {
@@ -74,13 +82,14 @@ internal object GmsRegionRestrictionHooker {
             .asSequence()
             .filter { method ->
                 method.name == METHOD_HAS_SYSTEM_FEATURE &&
+                    !Modifier.isAbstract(method.modifiers) &&
                     method.parameterTypes.firstOrNull() == String::class.java &&
                     (method.returnType == Boolean::class.javaPrimitiveType ||
                         method.returnType == Boolean::class.javaObjectType)
             }
             .count { method ->
-                install(method) { param ->
-                    val featureName = param.args.firstOrNull() as? String ?: return@install
+                installBefore(method) { param ->
+                    val featureName = param.args.firstOrNull() as? String ?: return@installBefore
                     if (featureName in blockedFeatures) {
                         param.result = false
                     }
@@ -92,13 +101,28 @@ internal object GmsRegionRestrictionHooker {
         return targetClass.declaredMethods
             .asSequence()
             .filter { method ->
-                method.name == METHOD_GET_SYSTEM_AVAILABLE_FEATURES && method.parameterCount == 0
+                method.name == METHOD_GET_SYSTEM_AVAILABLE_FEATURES &&
+                    !Modifier.isAbstract(method.modifiers) &&
+                    method.parameterCount == 0
             }
             .count { method ->
                 install(method) { param ->
-                    param.result = filterFeatureArray(param.result)
+                    param.result = filterFeatureResult(param.result)
                 }
             }
+    }
+
+    private fun installBefore(method: Method, before: (ModernMethodHook.MethodHookParam) -> Unit): Boolean {
+        val key = "gms-region:${method.declaringClass.name}:${method.toGenericString()}"
+        return runCatching {
+            ModernHookRegistry.installCompat(
+                key = key,
+                executable = method,
+                callback = object : ModernMethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) = before(param)
+                },
+            )
+        }.isSuccess
     }
 
     private fun install(method: Method, after: (ModernMethodHook.MethodHookParam) -> Unit): Boolean {
@@ -114,15 +138,25 @@ internal object GmsRegionRestrictionHooker {
         }.isSuccess
     }
 
-    private fun filterFeatureArray(value: Any?): Any? {
-        if (value !is kotlin.Array<*>) return value
-        val retained = value.filterNot(::isBlockedFeature)
-        if (retained.size == value.size) return value
-
-        val componentType = value.javaClass.componentType ?: return value
-        val copy = ReflectArray.newInstance(componentType, retained.size)
-        retained.forEachIndexed { index, feature -> ReflectArray.set(copy, index, feature) }
-        return copy
+    private fun filterFeatureResult(value: Any?): Any? {
+        if (value == null) return null
+        if (value is kotlin.Array<*>) {
+            if (value.none(::isBlockedFeature)) return value
+            val retained = value.filterNot(::isBlockedFeature)
+            val componentType = value.javaClass.componentType ?: return value
+            val copy = ReflectArray.newInstance(componentType, retained.size)
+            retained.forEachIndexed { index, feature -> ReflectArray.set(copy, index, feature) }
+            return copy
+        }
+        if (value.javaClass.name == "android.content.pm.ParceledListSlice") {
+            val getList = parceledListSliceGetList ?: return value
+            val ctor = parceledListSliceCtor ?: return value
+            val list = runCatching { getList.invoke(value) as? List<*> }.getOrNull() ?: return value
+            if (list.none(::isBlockedFeature)) return value
+            val retained = list.filterNot(::isBlockedFeature)
+            return runCatching { ctor.newInstance(retained) }.getOrDefault(value)
+        }
+        return value
     }
 
     private fun isBlockedFeature(value: Any?): Boolean =

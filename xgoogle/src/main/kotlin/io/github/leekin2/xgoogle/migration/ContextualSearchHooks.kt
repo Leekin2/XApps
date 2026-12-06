@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Binder
 import android.os.IBinder
 import android.os.Process
+import java.lang.reflect.Modifier
 import io.github.leekin2.xgoogle.migration.compat.ModernHookBridge as XposedBridge
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook as XC_MethodHook
 import io.github.leekin2.xgoogle.migration.compat.ModernReflect as XposedHelpers
@@ -64,7 +65,7 @@ internal object ContextualSearchHooks {
         runCatching {
             XposedBridge.atomic {
                 cls.declaredMethods
-                    .filter { it.name == "getContextualSearchPackageName" }
+                    .filter { it.name == "getContextualSearchPackageName" && !Modifier.isAbstract(it.modifiers) }
                     .forEach { method ->
                         XposedBridge.hookMethod(
                             method,
@@ -78,7 +79,7 @@ internal object ContextualSearchHooks {
                         )
                     }
                 cls.declaredMethods
-                    .filter { it.name == "enforcePermission" }
+                    .filter { it.name == "enforcePermission" && !Modifier.isAbstract(it.modifiers) }
                     .forEach { method ->
                         XposedBridge.hookMethod(
                             method,
@@ -94,7 +95,7 @@ internal object ContextualSearchHooks {
                         )
                     }
                 cls.declaredMethods
-                    .filter { it.name == "startContextualSearch" }
+                    .filter { it.name == "startContextualSearch" && !Modifier.isAbstract(it.modifiers) }
                     .forEach { method ->
                         XposedBridge.hookMethod(method, ContextualSearchIdentityHook)
                     }
@@ -105,35 +106,38 @@ internal object ContextualSearchHooks {
         }
     }
     private object ContextualSearchIdentityHook : XC_MethodHook() {
-        private val identity = ThreadLocal<Long?>()
-
         override fun beforeHookedMethod(param: MethodHookParam) {
             if (!isCircleFeatureEnabled() || !isTrustedContextualSearchCaller()) return
-            identity.set(Binder.clearCallingIdentity())
+            // Store per-invocation token on MethodHookParam so nested startContextualSearch
+            // overloads never clobber or leak the outer caller's Binder identity.
+            param.extra = Binder.clearCallingIdentity()
         }
 
         override fun afterHookedMethod(param: MethodHookParam) {
-            identity.get()?.let(Binder::restoreCallingIdentity)
-            identity.remove()
+            val token = param.extra as? Long ?: return
+            param.extra = null
+            Binder.restoreCallingIdentity(token)
         }
     }
     fun triggerCircleToSearch(): Boolean {
         val token = Binder.clearCallingIdentity()
-        return runCatching {
-            val api = contextualSearchApi
-            // Cache only reflection members. Always resolve the current service Binder.
-            val binder = api.getService.invoke(null, "contextual_search") as? IBinder ?: return@runCatching false
-            val service = api.asInterface.invoke(null, binder)
-                ?: return@runCatching false
-            // A null ContextualSearchConfig selects the framework's DEFAULT_CONFIG.
-            // Android 16 (HyperOS 3) has no config class, only startContextualSearch(int).
-            if (api.withConfig) api.start.invoke(service, 1, null) else api.start.invoke(service, 1)
-            true
-        }.onFailure {
-            log("Failed to trigger Circle to Search through the contextual search service", it)
-        }.also {
+        return try {
+            runCatching {
+                val api = contextualSearchApi
+                // Cache only reflection members. Always resolve the current service Binder.
+                val binder = api.getService.invoke(null, "contextual_search") as? IBinder ?: return@runCatching false
+                val service = api.asInterface.invoke(null, binder)
+                    ?: return@runCatching false
+                // A null ContextualSearchConfig selects the framework's DEFAULT_CONFIG.
+                // Android 16 (HyperOS 3) has no config class, only startContextualSearch(int).
+                if (api.withConfig) api.start.invoke(service, 1, null) else api.start.invoke(service, 1)
+                true
+            }.onFailure {
+                log("Failed to trigger Circle to Search through the contextual search service", it)
+            }.getOrDefault(false)
+        } finally {
             Binder.restoreCallingIdentity(token)
-        }.getOrDefault(false)
+        }
     }
     private class ContextualSearchApi {
         val getService = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)

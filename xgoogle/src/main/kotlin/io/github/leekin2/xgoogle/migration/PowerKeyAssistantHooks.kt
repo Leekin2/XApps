@@ -86,11 +86,17 @@ internal object PowerKeyAssistantHooks {
         }
         synchronized(this) {
             if (observer != null) return
-            observer = watcher
+            val resolver = context.contentResolver
+            runCatching {
+                resolver.registerContentObserver(Settings.Secure.getUriFor(SECURE_ASSISTANT), false, watcher)
+                resolver.registerContentObserver(Settings.Secure.getUriFor(SECURE_VOICE_INTERACTION_SERVICE), false, watcher)
+                observer = watcher
+            }.onFailure {
+                runCatching { resolver.unregisterContentObserver(watcher) }
+                log("Failed to register assistant observer for power key", it)
+                return
+            }
         }
-        val resolver = context.contentResolver
-        resolver.registerContentObserver(Settings.Secure.getUriFor(SECURE_ASSISTANT), false, watcher)
-        resolver.registerContentObserver(Settings.Secure.getUriFor(SECURE_VOICE_INTERACTION_SERVICE), false, watcher)
         apply.run()
     }
 }

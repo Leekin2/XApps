@@ -113,8 +113,10 @@ final class AppDexTargets implements AutoCloseable {
         if (gate == null) return List.of();
         Map<Method, MethodData> candidates = new LinkedHashMap<>();
         for (MethodData caller : gate.getCallers()) {
-            if (caller.getParamCount() == 0 && caller.getReturnTypeName().equals("boolean"))
-                candidates.put(caller.getMethodInstance(loader), caller);
+            if (caller.isMethod() && caller.getParamCount() == 0 && caller.getReturnTypeName().equals("boolean")) {
+                try { candidates.put(caller.getMethodInstance(loader), caller); }
+                catch (ReflectiveOperationException | LinkageError unavailable) { }
+            }
         }
         Method[] selected = LensBinding.select(candidates.keySet(), gate.getClassInstance(loader));
         if (selected == null && gate.getClassInstance(loader).getName().equals("chmv")) {
@@ -141,15 +143,19 @@ final class AppDexTargets implements AutoCloseable {
         Set<String> visited = new LinkedHashSet<>();
         for (MethodData method : frontier) visited.add(method.getDescriptor());
         // Follow the inspected eligibility callers, replacing the old fixed caller-name list.
-        for (int depth = 0; depth < 3; depth++) {
+        for (int depth = 0; depth < 3 && !frontier.isEmpty(); depth++) {
             List<MethodData> next = new ArrayList<>();
             for (MethodData method : frontier) {
                 for (MethodData caller : method.getCallers()) {
                     if (!caller.isMethod() || Modifier.isAbstract(caller.getModifiers()) || Modifier.isNative(caller.getModifiers())
                             || !visited.add(caller.getDescriptor())) continue;
                     if (visited.size() > 512) return List.of();
-                    result.add(caller.getMethodInstance(loader));
-                    next.add(caller);
+                    try {
+                        result.add(caller.getMethodInstance(loader));
+                        next.add(caller);
+                    } catch (ReflectiveOperationException | LinkageError unavailable) {
+                        // Skip callers in unloaded split APKs rather than aborting Lens lookup.
+                    }
                 }
             }
             frontier = next;
@@ -169,15 +175,18 @@ final class AppDexTargets implements AutoCloseable {
             if (bridge != null) bridge.close();
         } finally {
             if (dirty && cache != null) {
-                File temporary = null;
-                try {
-                    temporary = File.createTempFile("xgoogle_google_targets", ".tmp", cache.getParentFile());
-                    try (var output = Files.newOutputStream(temporary.toPath())) { stored.store(output, "XGoogle DexKit targets"); }
-                    Files.move(temporary.toPath(), cache.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                } catch (IOException | RuntimeException unavailable) {
-                    // Unwritable cache must not prevent feature installation.
-                } finally {
-                    if (temporary != null) temporary.delete();
+                File parent = cache.getParentFile();
+                if (parent != null && parent.isDirectory()) {
+                    File temporary = null;
+                    try {
+                        temporary = File.createTempFile("xgoogle_google_targets", ".tmp", parent);
+                        try (var output = Files.newOutputStream(temporary.toPath())) { stored.store(output, "XGoogle DexKit targets"); }
+                        Files.move(temporary.toPath(), cache.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    } catch (IOException | RuntimeException unavailable) {
+                        // Unwritable cache must not prevent feature installation.
+                    } finally {
+                        if (temporary != null) temporary.delete();
+                    }
                 }
             }
         }

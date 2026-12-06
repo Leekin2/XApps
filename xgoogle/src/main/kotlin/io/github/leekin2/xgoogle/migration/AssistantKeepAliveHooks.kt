@@ -6,6 +6,7 @@ import io.github.leekin2.xgoogle.migration.compat.ModernReflect as XposedHelpers
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.GOOGLE_APP_PACKAGE
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.log
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.installedHooks
+import java.lang.reflect.Method
 
 /**
  * HyperOS "one-key clean" (clear all recents / memory cleanup) force-stops the Google app,
@@ -35,7 +36,13 @@ internal object AssistantKeepAliveHooks {
                         // The voice interaction service and its sandboxed Hey Google detector;
                         // neither is restarted by the system once killed.
                         if (processName == INTERACTOR || processName.contains("hotword_detector")) {
-                            param.result = null
+                            val returnType = (param.method as? Method)?.returnType
+                            param.result = when (returnType) {
+                                java.lang.Boolean.TYPE -> false
+                                java.lang.Integer.TYPE -> 0
+                                java.lang.Long.TYPE -> 0L
+                                else -> null
+                            }
                             return
                         }
                         // killOnce(app, policy, reason, canForceStop, ...): kill this process only,

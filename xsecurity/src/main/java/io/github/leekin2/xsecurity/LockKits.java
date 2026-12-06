@@ -1,6 +1,13 @@
 package io.github.leekin2.xsecurity;
 
+import android.app.Activity;
 import android.app.AlarmManager;
+import android.app.AlertDialog;
+import android.app.KeyguardManager;
+import android.app.NotificationManager;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.content.ContentUris;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -11,25 +18,42 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
 import android.net.Uri;
 import android.os.BatteryManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.AlarmClock;
+import android.provider.CalendarContract;
+import android.provider.Settings;
+import android.text.TextPaint;
 import android.text.TextUtils;
 import android.text.format.DateFormat;
+import android.util.Log;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
+import android.widget.Toast;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Lock screen kits: glass gauges under the lock screen clock (and, if chosen, on the AOD).
@@ -79,16 +103,21 @@ final class LockKits {
         };
     }
 
-    static void chooseGrid(Context context, List<String> order, java.util.function.Consumer<Grid> select) {
+    static void chooseGrid(Context context, List<String> order, Consumer<Grid> select) {
+        if (context == null) return;
+        if (context instanceof Activity) {
+            Activity a = (Activity) context;
+            if (a.isFinishing() || a.isDestroyed()) return;
+        }
         Grid[] options = Grid.values();
         String[] labels = new String[options.length];
         for (int i = 0; i < options.length; i++) labels[i] = options[i].label;
-        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(context)
+        AlertDialog dialog = new AlertDialog.Builder(context)
                 .setTitle(gridTitle())
                 .setSingleChoiceItems(labels, grid.ordinal(), (d, index) -> {
                     Grid selected = options[index];
                     if (!fitsGrid(order, selected)) {
-                        android.widget.Toast.makeText(context, gridFullText(), android.widget.Toast.LENGTH_SHORT).show();
+                        Toast.makeText(context, gridFullText(), Toast.LENGTH_SHORT).show();
                         return;
                     }
                     select.accept(selected);
@@ -108,7 +137,27 @@ final class LockKits {
     }
     static final List<String> DEFAULT = List.of(DATE, TEMP, ALARM, BATTERY);
 
-    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
+    private static final IntentFilter BATTERY_FILTER = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+    private static final Pattern NON_DIGITS = Pattern.compile("[^0-9]");
+    private static final Pattern FIRST_INT = Pattern.compile("-?\\d+");
+    private static final Pattern ONLY_NUM_DASH = Pattern.compile("[0-9-]+");
+
+    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "XAod-LockKits");
+        t.setDaemon(true);
+        return t;
+    });
+
+    // Cached reflection handles for hot-path kit updates and taps.
+    private static volatile Method btIsConnected;
+    private static volatile Method btGetBatteryLevel;
+    private static volatile boolean btReflectionFailed;
+    private static volatile Method nmSetZenMode;
+    private static volatile Field sysUiDependencyField;
+    private static volatile Method sysUiGetDepMethod;
+    private static volatile Class<?> sysUiStarterType;
+    private static volatile Method sysUiStartMethod;
+    private static volatile boolean sysUiStarterFailed;
 
     /** Rounded square & rectangle instead of pill & circle (kashi's "Kit shape"). */
     static volatile boolean square;
@@ -148,6 +197,7 @@ final class LockKits {
         if (stored == null || stored.isEmpty()) return new ArrayList<>(DEFAULT);
         TreeMap<Integer, String> sorted = new TreeMap<>();
         for (String entry : stored) {
+            if (entry == null) continue;
             int colon = entry.indexOf(':');
             if (colon <= 0) continue;
             try {
@@ -155,7 +205,10 @@ final class LockKits {
                 if (known(id)) sorted.put(Integer.parseInt(entry.substring(0, colon)), id);
             } catch (NumberFormatException ignored) { }
         }
-        List<String> list = new ArrayList<>(sorted.values());
+        List<String> list = new ArrayList<>(sorted.size());
+        for (String id : sorted.values()) {
+            if (!list.contains(id)) list.add(id);
+        }
         // "none" keeps an emptied list empty instead of falling back to the default.
         return list;
     }
@@ -177,6 +230,8 @@ final class LockKits {
 
     private static List<List<String>> rows(List<String> order, Grid layout) {
         List<List<String>> rows = new ArrayList<>();
+        if (order == null || order.isEmpty()) return rows;
+        if (layout == null) layout = Grid.WIDE;
         List<String> row = new ArrayList<>();
         int used = 0;
         for (String id : order) {
@@ -250,21 +305,47 @@ final class LockKits {
     }
 
     private static void fill(Context context, List<Kit> kits, boolean preview) {
-        if (kits.isEmpty()) return;
+        if (context == null || kits == null || kits.isEmpty()) return;
+        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        // Snapshot IDs and weak refs on caller thread so detached views/activities never leak into WORKER.
+        int n = kits.size();
+        List<String> ids = new ArrayList<>(n);
+        List<WeakReference<Kit>> refs = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            Kit k = kits.get(i);
+            ids.add(k.id);
+            refs.add(new WeakReference<>(k));
+        }
         WORKER.execute(() -> {
+            boolean anyAlive = false;
+            for (int i = 0; i < refs.size(); i++) {
+                if (refs.get(i).get() != null) { anyAlive = true; break; }
+            }
+            if (!anyAlive) return;
             Weather weather = null;
-            List<Value> values = new ArrayList<>();
-            for (Kit kit : kits) {
-                if (weather == null && (TEMP.equals(kit.id) || SUN.equals(kit.id) || UV.equals(kit.id) || AQI.equals(kit.id) || WEATHER.equals(kit.id))) {
-                    weather = Weather.read(context);
+            boolean weatherRead = false;
+            Intent batteryIntent = null;
+            boolean batteryRead = false;
+            List<Value> values = new ArrayList<>(ids.size());
+            for (String id : ids) {
+                if (!weatherRead && (TEMP.equals(id) || SUN.equals(id) || UV.equals(id) || AQI.equals(id) || WEATHER.equals(id))) {
+                    weather = Weather.read(app);
+                    weatherRead = true;
+                }
+                if (!batteryRead && (BATTERY.equals(id) || DEVICE.equals(id))) {
+                    try { batteryIntent = app.registerReceiver(null, BATTERY_FILTER); } catch (Throwable ignored) { }
+                    batteryRead = true;
                 }
                 Value v;
-                try { v = value(context, kit.id, weather); } catch (Throwable t) { v = null; }
-                if (v == null && preview) v = sample(kit.id);
+                try { v = value(app, id, weather, batteryIntent); } catch (Throwable t) { v = null; }
+                if (v == null && preview) v = sample(id);
                 values.add(v);
             }
             MAIN.post(() -> {
-                for (int i = 0; i < kits.size(); i++) kits.get(i).set(values.get(i));
+                for (int i = 0; i < refs.size(); i++) {
+                    Kit k = refs.get(i).get();
+                    if (k != null) k.set(values.get(i));
+                }
             });
         });
     }
@@ -275,33 +356,35 @@ final class LockKits {
         final String value, sub, label;
 
         Value(float progress, String value, String sub, String label) {
-            this.progress = Math.max(0f, Math.min(1f, progress));
-            this.value = value;
-            this.sub = sub;
+            this.progress = Float.isFinite(progress) ? Math.max(0f, Math.min(1f, progress)) : 0f;
+            this.value = value == null ? "" : value;
+            this.sub = sub == null ? "" : sub;
             this.label = label;
         }
     }
 
-    private static Value value(Context context, String id, Weather w) {
+    private static Value value(Context context, String id, Weather w, Intent batteryIntent) {
         switch (id) {
             case DATE: {
                 Calendar c = Calendar.getInstance();
                 String day = c.getDisplayName(Calendar.DAY_OF_WEEK, Calendar.SHORT, Locale.getDefault());
-                float month = c.get(Calendar.DAY_OF_MONTH) / (float) c.getActualMaximum(Calendar.DAY_OF_MONTH);
+                float month = c.get(Calendar.DAY_OF_MONTH) / (float) Math.max(1, c.getActualMaximum(Calendar.DAY_OF_MONTH));
                 return new Value(month, String.valueOf(c.get(Calendar.DAY_OF_MONTH)), day == null ? "" : day.toUpperCase(Locale.getDefault()), null);
             }
             case ALARM: {
-                AlarmManager.AlarmClockInfo next = context.getSystemService(AlarmManager.class).getNextAlarmClock();
+                AlarmManager am = context.getSystemService(AlarmManager.class);
+                AlarmManager.AlarmClockInfo next = am == null ? null : am.getNextAlarmClock();
                 if (next == null) return new Value(0f, "--:--", "", null);
-                long left = next.getTriggerTime() - System.currentTimeMillis();
+                long left = Math.max(0L, next.getTriggerTime() - System.currentTimeMillis());
                 float p = 1f - Math.min(1f, left / (float) (24 * 3_600_000L));
                 return new Value(p, DateFormat.getTimeFormat(context).format(next.getTriggerTime()), "", null);
             }
             case BATTERY:
             case DEVICE: {
-                Intent b = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-                int level = b == null ? -1 : b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) * 100 / Math.max(1, b.getIntExtra(BatteryManager.EXTRA_SCALE, 100));
-                if (level < 0) return null;
+                if (batteryIntent == null) return null;
+                int rawLevel = batteryIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                if (rawLevel < 0) return null;
+                int level = Math.max(0, Math.min(100, rawLevel * 100 / Math.max(1, batteryIntent.getIntExtra(BatteryManager.EXTRA_SCALE, 100))));
                 String name = DEVICE.equals(id) ? deviceName(context) : null;
                 return new Value(level / 100f, percent(level), "", name);
             }
@@ -331,7 +414,7 @@ final class LockKits {
                 String steps = steps(context);
                 if (steps == null) return null;
                 int n = 0;
-                try { n = Integer.parseInt(steps.replaceAll("[^0-9]", "")); } catch (NumberFormatException ignored) { }
+                try { n = Integer.parseInt(NON_DIGITS.matcher(steps).replaceAll("")); } catch (NumberFormatException ignored) { }
                 return new Value(n / 10000f, steps, "", null);
             }
             case BUDS:
@@ -348,8 +431,8 @@ final class LockKits {
                 watchTorch(context);
                 return new Value(torchOn ? 1f : 0f, "", word(context, torchOn ? 0 : 1), null);
             case DND: {
-                android.app.NotificationManager nm = context.getSystemService(android.app.NotificationManager.class);
-                boolean on = nm != null && nm.getCurrentInterruptionFilter() > android.app.NotificationManager.INTERRUPTION_FILTER_ALL;
+                NotificationManager nm = context.getSystemService(NotificationManager.class);
+                boolean on = nm != null && nm.getCurrentInterruptionFilter() > NotificationManager.INTERRUPTION_FILTER_ALL;
                 return new Value(on ? 1f : 0f, "", word(context, on ? 0 : 1), null);
             }
             default:
@@ -364,20 +447,25 @@ final class LockKits {
     private static volatile String torchCamera;
     private static boolean torchWatched;
 
-    private static void watchTorch(Context context) {
-        if (torchWatched) return;
-        torchWatched = true;
+    private static synchronized void watchTorch(Context context) {
+        if (torchWatched || context == null) return;
         try {
-            android.hardware.camera2.CameraManager cm = context.getSystemService(android.hardware.camera2.CameraManager.class);
+            CameraManager cm = context.getSystemService(CameraManager.class);
+            if (cm == null) return;
             for (String id : cm.getCameraIdList()) {
-                Boolean flash = cm.getCameraCharacteristics(id).get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                Boolean flash = cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
                 if (Boolean.TRUE.equals(flash)) { torchCamera = id; break; }
             }
-            cm.registerTorchCallback(new android.hardware.camera2.CameraManager.TorchCallback() {
+            if (torchCamera == null) {
+                torchWatched = true;
+                return;
+            }
+            cm.registerTorchCallback(new CameraManager.TorchCallback() {
                 @Override public void onTorchModeChanged(String cameraId, boolean enabled) {
-                    if (cameraId.equals(torchCamera)) torchOn = enabled;
+                    if (cameraId != null && cameraId.equals(torchCamera)) torchOn = enabled;
                 }
             }, MAIN);
+            torchWatched = true;
         } catch (Throwable ignored) { }
     }
 
@@ -385,23 +473,36 @@ final class LockKits {
     static void tap(View kit, String id) {
         Context context = kit.getContext();
         try {
-            kit.performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK);
+            kit.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
             switch (id) {
                 case TORCH: {
                     watchTorch(context);
-                    if (torchCamera == null) return;
-                    context.getSystemService(android.hardware.camera2.CameraManager.class).setTorchMode(torchCamera, !torchOn);
-                    torchOn = !torchOn;
+                    String cam = torchCamera;
+                    CameraManager cm = context.getSystemService(CameraManager.class);
+                    if (cam == null || cm == null) return;
+                    boolean next = !torchOn;
+                    cm.setTorchMode(cam, next);
+                    torchOn = next;
                     refill(kit);
                     return;
                 }
                 case DND: {
-                    android.app.NotificationManager nm = context.getSystemService(android.app.NotificationManager.class);
-                    boolean on = nm.getCurrentInterruptionFilter() > android.app.NotificationManager.INTERRUPTION_FILTER_ALL;
+                    NotificationManager nm = context.getSystemService(NotificationManager.class);
+                    if (nm == null) return;
+                    boolean on = nm.getCurrentInterruptionFilter() > NotificationManager.INTERRUPTION_FILTER_ALL;
                     // System UI may set the zen mode itself (as its own DND tile does).
-                    android.app.NotificationManager.class.getMethod("setZenMode", int.class, Uri.class, String.class)
-                            .invoke(nm, on ? 0 : 1, null, "XApps lock screen kit");
-                    MAIN.postDelayed(() -> refill(kit), 250);
+                    Method setZen = nmSetZenMode;
+                    if (setZen == null) {
+                        setZen = NotificationManager.class.getMethod("setZenMode", int.class, Uri.class, String.class);
+                        setZen.setAccessible(true);
+                        nmSetZenMode = setZen;
+                    }
+                    setZen.invoke(nm, on ? 0 : 1, null, "XApps lock screen kit");
+                    WeakReference<View> kitRef = new WeakReference<>(kit);
+                    MAIN.postDelayed(() -> {
+                        View v = kitRef.get();
+                        if (v != null && v.isAttachedToWindow()) refill(v);
+                    }, 250);
                     return;
                 }
                 default:
@@ -410,7 +511,7 @@ final class LockKits {
             Intent intent = intentFor(context, id);
             if (intent != null) startDismissingKeyguard(context, intent);
         } catch (Throwable t) {
-            android.util.Log.w("XAod", "Kit tap failed: " + id, t);
+            Log.w("XAod", "Kit tap failed: " + id, t);
         }
     }
 
@@ -424,8 +525,8 @@ final class LockKits {
 
     private static Intent intentFor(Context context, String id) {
         switch (id) {
-            case TIMER: return new Intent(android.provider.AlarmClock.ACTION_SHOW_TIMERS);
-            case ALARM: return new Intent(android.provider.AlarmClock.ACTION_SHOW_ALARMS);
+            case TIMER: return new Intent(AlarmClock.ACTION_SHOW_TIMERS);
+            case ALARM: return new Intent(AlarmClock.ACTION_SHOW_ALARMS);
             case STOPWATCH: {
                 Intent i = launch(context, "com.android.deskclock");
                 if (i != null) i.putExtra("DeskClockTabActivity.tab", 2).putExtra("tab", 2);
@@ -436,7 +537,7 @@ final class LockKits {
             case RECORDER: return launch(context, "com.android.soundrecorder");
             case CALL: return new Intent(Intent.ACTION_DIAL);
             case WEATHER: case TEMP: case UV: case AQI: case SUN: return launch(context, "com.miui.weather2");
-            case EVENT: case DATE: return new Intent(Intent.ACTION_VIEW, android.provider.CalendarContract.CONTENT_URI.buildUpon()
+            case EVENT: case DATE: return new Intent(Intent.ACTION_VIEW, CalendarContract.CONTENT_URI.buildUpon()
                     .appendPath("time").appendPath(String.valueOf(System.currentTimeMillis())).build());
             case STEPS: return launch(context, "com.mi.health");
             default: return null;
@@ -451,14 +552,39 @@ final class LockKits {
     /** System UI's own starter: it asks for the unlock first, as the lock screen shortcuts do. */
     private static void startDismissingKeyguard(Context context, Intent intent) {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        try {
-            ClassLoader loader = context.getClassLoader();
-            Class<?> dependency = Class.forName("com.android.systemui.Dependency", false, loader);
-            Object instance = dependency.getField("sDependency").get(null);
-            Class<?> starterType = Class.forName("com.android.systemui.plugins.ActivityStarter", false, dependency.getClassLoader());
-            Object starter = dependency.getMethod("getDependencyInner", Object.class).invoke(instance, starterType);
-            starterType.getMethod("postStartActivityDismissingKeyguard", Intent.class, int.class).invoke(starter, intent, 0);
-        } catch (Throwable t) {
+        if (!sysUiStarterFailed) {
+            try {
+                Field depField = sysUiDependencyField;
+                Method getDep = sysUiGetDepMethod;
+                Class<?> starterType = sysUiStarterType;
+                Method startMethod = sysUiStartMethod;
+                if (depField == null || getDep == null || starterType == null || startMethod == null) {
+                    ClassLoader loader = context.getClassLoader();
+                    Class<?> dependency = Class.forName("com.android.systemui.Dependency", false, loader);
+                    depField = dependency.getDeclaredField("sDependency");
+                    depField.setAccessible(true);
+                    starterType = Class.forName("com.android.systemui.plugins.ActivityStarter", false, dependency.getClassLoader());
+                    getDep = dependency.getDeclaredMethod("getDependencyInner", Object.class);
+                    getDep.setAccessible(true);
+                    startMethod = starterType.getMethod("postStartActivityDismissingKeyguard", Intent.class, int.class);
+                    startMethod.setAccessible(true);
+                    sysUiDependencyField = depField;
+                    sysUiStarterType = starterType;
+                    sysUiGetDepMethod = getDep;
+                    sysUiStartMethod = startMethod;
+                }
+                Object instance = depField.get(null);
+                Object starter = instance == null ? null : getDep.invoke(instance, starterType);
+                if (starter != null) {
+                    startMethod.invoke(starter, intent, 0);
+                    return;
+                }
+            } catch (ClassNotFoundException | NoSuchFieldException | NoSuchMethodException e) {
+                sysUiStarterFailed = true;
+            } catch (Throwable ignored) { }
+        }
+        KeyguardManager km = context.getSystemService(KeyguardManager.class);
+        if (km != null && !km.isKeyguardLocked()) {
             context.startActivity(intent);
         }
     }
@@ -467,14 +593,14 @@ final class LockKits {
     private static Value nextEvent(Context context) {
         String name = word(context, 3);
         long now = System.currentTimeMillis();
-        Uri.Builder uri = android.provider.CalendarContract.Instances.CONTENT_URI.buildUpon();
-        android.content.ContentUris.appendId(uri, now);
-        android.content.ContentUris.appendId(uri, now + 86_400_000L);
+        Uri.Builder uri = CalendarContract.Instances.CONTENT_URI.buildUpon();
+        ContentUris.appendId(uri, now);
+        ContentUris.appendId(uri, now + 86_400_000L);
         try (Cursor c = context.getContentResolver().query(uri.build(),
-                new String[] {android.provider.CalendarContract.Instances.TITLE, android.provider.CalendarContract.Instances.BEGIN,
-                        android.provider.CalendarContract.Instances.ALL_DAY},
-                android.provider.CalendarContract.Instances.END + " > ?", new String[] {String.valueOf(now)},
-                android.provider.CalendarContract.Instances.BEGIN + " ASC")) {
+                new String[] {CalendarContract.Instances.TITLE, CalendarContract.Instances.BEGIN,
+                        CalendarContract.Instances.ALL_DAY},
+                CalendarContract.Instances.END + " > ?", new String[] {String.valueOf(now)},
+                CalendarContract.Instances.BEGIN + " ASC")) {
             if (c == null || !c.moveToFirst()) return new Value(0f, "--", "", name);
             String title = c.getString(0);
             long begin = c.getLong(1);
@@ -520,7 +646,9 @@ final class LockKits {
     }
 
     private static long todayAt(long msOfDayUtc) {
-        Calendar c = Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"));
+        // Handle both epoch milliseconds and milliseconds-since-UTC-midnight.
+        if (msOfDayUtc >= 1_000_000_000_000L) return msOfDayUtc;
+        Calendar c = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
         c.set(Calendar.HOUR_OF_DAY, 0);
         c.set(Calendar.MINUTE, 0);
         c.set(Calendar.SECOND, 0);
@@ -530,10 +658,10 @@ final class LockKits {
 
     private static String deviceName(Context context) {
         try {
-            String name = android.provider.Settings.Global.getString(context.getContentResolver(), "device_name");
+            String name = Settings.Global.getString(context.getContentResolver(), "device_name");
             if (!TextUtils.isEmpty(name)) return name;
         } catch (Throwable ignored) { }
-        return android.os.Build.MODEL;
+        return Build.MODEL;
     }
 
     private static String steps(Context context) {
@@ -549,22 +677,38 @@ final class LockKits {
 
     /** Battery of connected earbuds (Android reports it for most Bluetooth headsets). */
     private static Value buds() {
-        try {
-            android.bluetooth.BluetoothAdapter adapter = android.bluetooth.BluetoothAdapter.getDefaultAdapter();
-            if (adapter == null || !adapter.isEnabled()) return new Value(0f, "--", "", "Buds");
-            java.lang.reflect.Method connected = android.bluetooth.BluetoothDevice.class.getMethod("isConnected");
-            java.lang.reflect.Method level = android.bluetooth.BluetoothDevice.class.getMethod("getBatteryLevel");
-            for (android.bluetooth.BluetoothDevice d : adapter.getBondedDevices()) {
-                if (!(boolean) connected.invoke(d)) continue;
-                int battery = (int) level.invoke(d);
-                if (battery >= 0) {
-                    String name = null;
-                    try { name = d.getAlias(); } catch (Throwable ignored) { }
-                    if (TextUtils.isEmpty(name)) name = d.getName();
-                    return new Value(battery / 100f, percent(battery), "", TextUtils.isEmpty(name) ? "Buds" : name);
+        if (!btReflectionFailed) {
+            try {
+                BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+                if (adapter == null || !adapter.isEnabled()) return new Value(0f, "--", "", "Buds");
+                Method connected = btIsConnected;
+                Method level = btGetBatteryLevel;
+                if (connected == null || level == null) {
+                    connected = BluetoothDevice.class.getMethod("isConnected");
+                    level = BluetoothDevice.class.getMethod("getBatteryLevel");
+                    connected.setAccessible(true);
+                    level.setAccessible(true);
+                    btIsConnected = connected;
+                    btGetBatteryLevel = level;
                 }
-            }
-        } catch (Throwable ignored) { }
+                Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+                if (bonded != null) {
+                    for (BluetoothDevice d : bonded) {
+                        if (d == null || !Boolean.TRUE.equals(connected.invoke(d))) continue;
+                        Object batObj = level.invoke(d);
+                        if (batObj instanceof Integer && (Integer) batObj >= 0) {
+                            int battery = (Integer) batObj;
+                            String name = null;
+                            try { name = d.getAlias(); } catch (Throwable ignored) { }
+                            if (TextUtils.isEmpty(name)) name = d.getName();
+                            return new Value(battery / 100f, percent(battery), "", TextUtils.isEmpty(name) ? "Buds" : name);
+                        }
+                    }
+                }
+            } catch (NoSuchMethodException e) {
+                btReflectionFailed = true;
+            } catch (Throwable ignored) { }
+        }
         return new Value(0f, "--", "", "Buds");
     }
 
@@ -592,7 +736,7 @@ final class LockKits {
                 w.sunset = longNumber(col(c, "sunset"));
                 for (String name : new String[] {"description", "weather_desc", "weathername", "weather"}) {
                     String d = col(c, name);
-                    if (!TextUtils.isEmpty(d) && !d.matches("[0-9-]+")) { w.description = d; break; }
+                    if (!TextUtils.isEmpty(d) && !ONLY_NUM_DASH.matcher(d).matches()) { w.description = d; break; }
                 }
                 return w;
             } catch (Throwable t) {
@@ -607,8 +751,9 @@ final class LockKits {
 
         private static int number(String s, int byDefault) {
             if (TextUtils.isEmpty(s)) return byDefault;
-            String digits = s.replaceAll("[^0-9-]", "");
-            try { return digits.isEmpty() || digits.equals("-") ? byDefault : Integer.parseInt(digits); }
+            Matcher m = FIRST_INT.matcher(s);
+            if (!m.find()) return byDefault;
+            try { return Integer.parseInt(m.group()); }
             catch (NumberFormatException e) { return byDefault; }
         }
 
@@ -625,7 +770,7 @@ final class LockKits {
                 track = new Paint(Paint.ANTI_ALIAS_FLAG), ring = new Paint(Paint.ANTI_ALIAS_FLAG),
                 text = new Paint(Paint.ANTI_ALIAS_FLAG), small = new Paint(Paint.ANTI_ALIAS_FLAG),
                 glyph = new Paint(Paint.ANTI_ALIAS_FLAG), glyphFill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final android.text.TextPaint workTextPaint = new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
+        private final TextPaint workTextPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
         private final RectF rect = new RectF(), workRect = new RectF();
         private final Path workPath = new Path(), workPath2 = new Path();
         private final float dp;
@@ -736,18 +881,32 @@ final class LockKits {
             float p = value == null ? 0f : value.progress;
             if (p > 0.005f) canvas.drawArc(workRect, -90, 360 * p, false, ring);
             drawGlyph(canvas, cx, cy, 7f * dp);
-            float tx = cx + s / 2f + 8 * dp, avail = w - tx - 14 * dp;
-            String label = value == null || value.label == null ? (BUDS.equals(id) ? "Buds" : "") : value.label;
-            if (value != null && WEATHER.equals(id) && !TextUtils.isEmpty(value.label)) label = value.label;
-            small.setTextAlign(Paint.Align.LEFT);
-            small.setTextSize(10f * dp);
-            workTextPaint.set(small);
-            text.setTextAlign(Paint.Align.LEFT);
-            text.setTextSize(15f * dp);
-            canvas.drawText(TextUtils.ellipsize(label, workTextPaint, avail, TextUtils.TruncateAt.END).toString(), tx, cy - 3 * dp, small);
-            canvas.drawText(value == null ? "--" : value.value, tx, cy + 15 * dp, text);
-            small.setTextAlign(Paint.Align.CENTER);
-            text.setTextAlign(Paint.Align.CENTER);
+            float tx = cx + s / 2f + 8 * dp, avail = Math.max(0f, w - tx - 14 * dp);
+            if (avail > 0f) {
+                String label = value == null || value.label == null ? (BUDS.equals(id) ? "Buds" : "") : value.label;
+                if (value != null && WEATHER.equals(id) && !TextUtils.isEmpty(value.label)) label = value.label;
+                small.setTextAlign(Paint.Align.LEFT);
+                small.setTextSize(10f * dp);
+                text.setTextAlign(Paint.Align.LEFT);
+                text.setTextSize(15f * dp);
+                if (small.measureText(label) > avail) {
+                    workTextPaint.set(small);
+                    CharSequence ell = TextUtils.ellipsize(label, workTextPaint, avail, TextUtils.TruncateAt.END);
+                    canvas.drawText(ell, 0, ell.length(), tx, cy - 3 * dp, small);
+                } else {
+                    canvas.drawText(label, tx, cy - 3 * dp, small);
+                }
+                String big = value == null ? "--" : value.value;
+                if (text.measureText(big) > avail) {
+                    workTextPaint.set(text);
+                    CharSequence ell = TextUtils.ellipsize(big, workTextPaint, avail, TextUtils.TruncateAt.END);
+                    canvas.drawText(ell, 0, ell.length(), tx, cy + 15 * dp, text);
+                } else {
+                    canvas.drawText(big, tx, cy + 15 * dp, text);
+                }
+                small.setTextAlign(Paint.Align.CENTER);
+                text.setTextAlign(Paint.Align.CENTER);
+            }
         }
 
         /** Small line icons drawn in white, so they stay sharp on any wallpaper. */

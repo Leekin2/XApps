@@ -80,25 +80,44 @@ final class KashiSecurityHooks {
         if (hooked == 0) throw new NoSuchMethodException("Toolbox blur helper not found");
     }
 
+    private static volatile boolean glassMethodsInit;
+    private static Method mPassWindowBlur, mBgBlurMode, mBgBlurRadius, mViewBlurMode, mBgBlendColors;
+
+    private static void initGlassMethods() {
+        if (glassMethodsInit) return;
+        synchronized (KashiSecurityHooks.class) {
+            if (glassMethodsInit) return;
+            Class<?> vc = android.view.View.class;
+            try { mPassWindowBlur = vc.getMethod("setPassWindowBlurEnabled", boolean.class); } catch (Throwable ignored) { }
+            try { mBgBlurMode = vc.getMethod("setMiBackgroundBlurMode", int.class); } catch (Throwable ignored) { }
+            try { mBgBlurRadius = vc.getMethod("setMiBackgroundBlurRadius", int.class); } catch (Throwable ignored) { }
+            try { mViewBlurMode = vc.getMethod("setMiViewBlurMode", int.class); } catch (Throwable ignored) { }
+            try { mBgBlendColors = vc.getMethod("setMiBackgroundBlendColors", java.util.ArrayList.class); } catch (Throwable ignored) { }
+            glassMethodsInit = true;
+        }
+    }
+
     private static void applyGlass(android.view.ViewGroup view, android.content.Context ctx) {
         try {
+            initGlassMethods();
             boolean dark = (ctx.getResources().getConfiguration().uiMode
                     & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
                     == android.content.res.Configuration.UI_MODE_NIGHT_YES;
-            Class<?> vc = android.view.View.class;
-            try { vc.getMethod("setPassWindowBlurEnabled", boolean.class).invoke(view, true); } catch (Throwable ignored) { }
-            try { vc.getMethod("setMiBackgroundBlurMode", int.class).invoke(view, 1); } catch (Throwable ignored) { }
-            try { vc.getMethod("setMiBackgroundBlurRadius", int.class).invoke(view, 80); } catch (Throwable ignored) { }
-            try { vc.getMethod("setMiViewBlurMode", int.class).invoke(view, 1); } catch (Throwable ignored) { }
-            java.util.ArrayList<android.graphics.Point> blend = new java.util.ArrayList<>();
-            if (dark) {
-                blend.add(new android.graphics.Point(0x88181A1E, 3));
-                blend.add(new android.graphics.Point(0x28FFFFFF, 15));
-            } else {
-                blend.add(new android.graphics.Point(0xB8F5F7FA, 3));
-                blend.add(new android.graphics.Point(0x24000000, 15));
+            if (mPassWindowBlur != null) try { mPassWindowBlur.invoke(view, true); } catch (Throwable ignored) { }
+            if (mBgBlurMode != null) try { mBgBlurMode.invoke(view, 1); } catch (Throwable ignored) { }
+            if (mBgBlurRadius != null) try { mBgBlurRadius.invoke(view, 80); } catch (Throwable ignored) { }
+            if (mViewBlurMode != null) try { mViewBlurMode.invoke(view, 1); } catch (Throwable ignored) { }
+            if (mBgBlendColors != null) {
+                java.util.ArrayList<android.graphics.Point> blend = new java.util.ArrayList<>(2);
+                if (dark) {
+                    blend.add(new android.graphics.Point(0x88181A1E, 3));
+                    blend.add(new android.graphics.Point(0x28FFFFFF, 15));
+                } else {
+                    blend.add(new android.graphics.Point(0xB8F5F7FA, 3));
+                    blend.add(new android.graphics.Point(0x24000000, 15));
+                }
+                try { mBgBlendColors.invoke(view, blend); } catch (Throwable ignored) { }
             }
-            try { vc.getMethod("setMiBackgroundBlendColors", java.util.ArrayList.class).invoke(view, blend); } catch (Throwable ignored) { }
         } catch (Throwable ignored) { }
     }
 
@@ -110,6 +129,7 @@ final class KashiSecurityHooks {
         // when most of a group is missing, this is another build and none of it is touched,
         // so a short name that now means something else is never forced.
         List<Method[]> found = new ArrayList<>();
+        java.util.Map<Method, String> answers = new java.util.HashMap<>();
         int total = 0, missing = 0;
         for (String[] f : KashiFlags.FLAGS) {
             if (!f[0].equals(group)) continue;
@@ -138,10 +158,69 @@ final class KashiSecurityHooks {
             hooks.constant(m[0], answer(m[0].getReturnType(), answers.get(m[0])));
             hooked++;
         }
+        if ("ADS".equals(group)) {
+            hooked += disableTelemetryAndAdsNops();
+        } else if ("GAME".equals(group)) {
+            keepGameToolboxOpenOnSubpanels();
+        }
         hooks.info(group + " features: " + hooked + " on" + (missing > 0 ? ", " + missing + " not in this build" : ""));
     }
 
-    private final java.util.Map<Method, String> answers = new java.util.HashMap<>();
+    /** Stops SecurityCenter's built-in analytics/ad trackers and MiSafetyDetect background upload. */
+    private int disableTelemetryAndAdsNops() {
+        String[][] nops = {
+                {"com.miui.analytics.StatManager", "adTrack", "3"},
+                {"com.miui.analytics.StatManager", "setAccessNetworkEnable", "1"},
+                {"com.miui.analytics.StatManager", "track", "1"},
+                {"com.miui.analytics.StatManager", "track", "2"},
+                {"com.miui.analytics.StatManager", "track", "3"},
+                {"com.miui.analytics.StatManager", "trackAppMan", "2"},
+                {"com.miui.analytics.StatManager", "trackPluginEvent", "4"},
+                {"com.miui.analytics.StatManager", "trackV2", "1"},
+                {"com.miui.analytics.StatManager", "trackV2", "2"},
+                {"com.miui.appmanager.i", "j", "1"},
+                {"com.miui.appmanager.i", "q", "1"},
+                {"com.xiaomi.security.xsof.MiSafetyDetectService", "n", "1"},
+        };
+        int count = 0;
+        for (String[] entry : nops) {
+            try {
+                Class<?> cls = Class.forName(entry[0], false, loader);
+                int argc = Integer.parseInt(entry[2]);
+                for (Method m : cls.getDeclaredMethods()) {
+                    if (m.getName().equals(entry[1]) && m.getParameterCount() == argc && m.getReturnType() == void.class) {
+                        hooks.install(m, chain -> null);
+                        count++;
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) { }
+        }
+        return count;
+    }
+
+    /**
+     * Prevents Game Turbo from auto-closing its side panel when opening Enhanced Visuals,
+     * Performance Config, Smotion, or AI Net Accelerate across both CN and Global builds.
+     */
+    private void keepGameToolboxOpenOnSubpanels() {
+        try {
+            Class<?> k1 = Class.forName("com.miui.gamebooster.utils.k1", true, loader);
+            Class<?> itemEnum = Class.forName("g9.c", false, loader);
+            Method closeCheck = k1.getDeclaredMethod("a", android.content.Context.class, itemEnum);
+            hooks.install(closeCheck, chain -> {
+                Object item = chain.getArg(1);
+                if (item != null) {
+                    String name = item.toString();
+                    if ("PERFORMANCE_CONFIG".equals(name) || "GAME_DISPLAY_ENHANCE".equals(name)
+                            || "SMOTION".equals(name) || "AI_NET_ACCELERATE".equals(name)) {
+                        return null;
+                    }
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable ignored) { }
+    }
 
     private static boolean fits(Class<?> type, String value) {
         switch (value) {
@@ -201,12 +280,19 @@ final class KashiSecurityHooks {
                 .returnType("java.util.List").paramTypes("android.content.Context", "java.lang.String", "int").usingNumbers(10020200));
         if (lists.isEmpty()) throw new NoSuchMethodException("Toolbox list not found");
         java.lang.reflect.Constructor<?> make = item.getDeclaredConstructor(int.class, String.class, int.class);
+        make.setAccessible(true);
+        Method id = item.getDeclaredMethod("e");
+        id.setAccessible(true);
         for (Method m : lists) hooks.install(m, chain -> {
             Object result = chain.proceed();
             if (result instanceof List) {
                 android.content.Context context = (android.content.Context) chain.getArg(0);
-                int icon = context.getResources().getIdentifier("game_toolbox_slow_charge_notification_icon", "drawable", context.getPackageName());
+                if (context == null) return result;
                 @SuppressWarnings("unchecked") List<Object> list = (List<Object>) result;
+                for (Object existing : list) {
+                    if (existing != null && item.isInstance(existing) && (int) id.invoke(existing) == SHADE_ITEM) return result;
+                }
+                int icon = context.getResources().getIdentifier("game_toolbox_slow_charge_notification_icon", "drawable", context.getPackageName());
                 // Before the Settings item, which Game Turbo keeps last.
                 int at = Math.max(0, list.size() - 1);
                 list.add(at, make.newInstance(SHADE_ITEM, shadeTitle(), icon));
@@ -241,7 +327,6 @@ final class KashiSecurityHooks {
         List<Method> clicks = targets.matching("kashi_toolbox_click", () -> org.luckypray.dexkit.query.matchers.MethodMatcher.create()
                 .returnType("boolean").paramTypes("java.lang.String", "int", "com.miui.gamebooster.model.n", "android.content.Context", "android.view.View"));
         if (clicks.isEmpty()) throw new NoSuchMethodException("Toolbox click not found");
-        Method id = item.getDeclaredMethod("e");
         for (Method m : clicks) hooks.install(m, chain -> {
             Object tapped = chain.getArg(2);
             if (tapped == null || (int) id.invoke(tapped) != SHADE_ITEM) return chain.proceed();
@@ -380,14 +465,13 @@ final class KashiSecurityHooks {
         android.widget.FrameLayout artBox = new android.widget.FrameLayout(context);
         android.graphics.drawable.GradientDrawable artBg = new android.graphics.drawable.GradientDrawable();
         artBg.setColor(0x28FFFFFF);
-        artBg.setCornerRadius(10 * dp);
+        artBg.setCornerRadius(12 * dp);
         artBox.setBackground(artBg);
         artBox.setClipToOutline(true);
-        android.widget.TextView note = new android.widget.TextView(context);
-        note.setText("♪");
-        note.setTextColor(0xCCFFFFFF);
-        note.setTextSize(18);
-        note.setGravity(android.view.Gravity.CENTER);
+        android.widget.ImageView note = new android.widget.ImageView(context);
+        note.setImageDrawable(new MediaGlyph(MediaGlyph.NOTE, 0xCCFFFFFF));
+        int notePad = (int) (9 * dp);
+        note.setPadding(notePad, notePad, notePad, notePad);
         artBox.addView(note, new android.widget.FrameLayout.LayoutParams(-1, -1));
         android.widget.ImageView art = new android.widget.ImageView(context);
         art.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
@@ -404,52 +488,71 @@ final class KashiSecurityHooks {
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.setPadding(0, 0, (int) (6 * dp), 0);
         capsule.addView(title, new android.widget.LinearLayout.LayoutParams(0, -2, 1f));
-        android.widget.ImageButton prev = mediaButton(context, android.R.drawable.ic_media_previous, dp);
-        android.widget.ImageButton play = mediaButton(context, android.R.drawable.ic_media_play, dp);
-        android.widget.ImageButton next = mediaButton(context, android.R.drawable.ic_media_next, dp);
+        android.widget.ImageButton prev = mediaButton(context, MediaGlyph.PREV, dp);
+        android.widget.ImageButton play = mediaButton(context, MediaGlyph.PLAY, dp);
+        android.widget.ImageButton next = mediaButton(context, MediaGlyph.NEXT, dp);
         capsule.addView(prev); capsule.addView(play); capsule.addView(next);
         // Place right under the FPS/CPU/RAM header (index 1), matching kashi's Game Turbo layout.
         list.addView(capsule, Math.min(1, list.getChildCount()));
 
         android.media.session.MediaSessionManager sessions = context.getSystemService(android.media.session.MediaSessionManager.class);
+        android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+        MediaGlyph playGlyph = new MediaGlyph(MediaGlyph.PLAY, 0xFFFFFFFF);
+        MediaGlyph pauseGlyph = new MediaGlyph(MediaGlyph.PAUSE, 0xFFFFFFFF);
         android.media.session.MediaController[] current = new android.media.session.MediaController[1];
+        Runnable[] pickRef = new Runnable[1];
         android.media.session.MediaController.Callback update = new android.media.session.MediaController.Callback() {
-            @Override public void onPlaybackStateChanged(android.media.session.PlaybackState state) { showMedia(current[0], art, note, title, play); }
-            @Override public void onMetadataChanged(android.media.MediaMetadata metadata) { showMedia(current[0], art, note, title, play); }
+            @Override public void onPlaybackStateChanged(android.media.session.PlaybackState state) { showMedia(current[0], art, note, title, play, playGlyph, pauseGlyph); }
+            @Override public void onMetadataChanged(android.media.MediaMetadata metadata) { showMedia(current[0], art, note, title, play, playGlyph, pauseGlyph); }
+            @Override public void onSessionDestroyed() { if (capsule.isAttachedToWindow() && pickRef[0] != null) pickRef[0].run(); }
         };
         Runnable pick = () -> {
             android.media.session.MediaController chosen = null;
-            try {
-                for (android.media.session.MediaController c : sessions.getActiveSessions(null)) {
-                    if (chosen == null) chosen = c;
-                    android.media.session.PlaybackState s = c.getPlaybackState();
-                    if (s != null && s.getState() == android.media.session.PlaybackState.STATE_PLAYING) { chosen = c; break; }
+            if (sessions != null) {
+                try {
+                    List<android.media.session.MediaController> active = sessions.getActiveSessions(null);
+                    if (active != null) {
+                        for (android.media.session.MediaController c : active) {
+                            if (chosen == null) chosen = c;
+                            android.media.session.PlaybackState s = c.getPlaybackState();
+                            if (s != null && s.getState() == android.media.session.PlaybackState.STATE_PLAYING) { chosen = c; break; }
+                        }
+                    }
+                } catch (Throwable t) {
+                    android.util.Log.w("XSecurity", "media sessions unavailable", t);
                 }
-            } catch (Throwable t) {
-                android.util.Log.w("XSecurity", "media sessions unavailable", t);
             }
-            if (current[0] != null) current[0].unregisterCallback(update);
+            if (current[0] != null) try { current[0].unregisterCallback(update); } catch (Throwable ignored) { }
             current[0] = chosen;
-            if (chosen != null) chosen.registerCallback(update, new android.os.Handler(android.os.Looper.getMainLooper()));
-            showMedia(chosen, art, note, title, play);
+            if (chosen != null) try { chosen.registerCallback(update, mainHandler); } catch (Throwable ignored) { }
+            showMedia(chosen, art, note, title, play, playGlyph, pauseGlyph);
         };
-        prev.setOnClickListener(v -> { if (current[0] != null) current[0].getTransportControls().skipToPrevious(); });
-        next.setOnClickListener(v -> { if (current[0] != null) current[0].getTransportControls().skipToNext(); });
+        pickRef[0] = pick;
+        prev.setOnClickListener(v -> {
+            android.media.session.MediaController c = current[0];
+            if (c != null) try { c.getTransportControls().skipToPrevious(); } catch (Throwable ignored) { }
+        });
+        next.setOnClickListener(v -> {
+            android.media.session.MediaController c = current[0];
+            if (c != null) try { c.getTransportControls().skipToNext(); } catch (Throwable ignored) { }
+        });
         play.setOnClickListener(v -> {
             android.media.session.MediaController c = current[0];
             if (c == null) return;
-            android.media.session.PlaybackState s = c.getPlaybackState();
-            if (s != null && s.getState() == android.media.session.PlaybackState.STATE_PLAYING) c.getTransportControls().pause();
-            else c.getTransportControls().play();
+            try {
+                android.media.session.PlaybackState s = c.getPlaybackState();
+                if (s != null && s.getState() == android.media.session.PlaybackState.STATE_PLAYING) c.getTransportControls().pause();
+                else c.getTransportControls().play();
+            } catch (Throwable ignored) { }
         });
         capsule.addOnAttachStateChangeListener(new android.view.View.OnAttachStateChangeListener() {
             @Override public void onViewAttachedToWindow(android.view.View v) { pick.run(); }
             @Override public void onViewDetachedFromWindow(android.view.View v) {
-                if (current[0] != null) current[0].unregisterCallback(update);
+                if (current[0] != null) try { current[0].unregisterCallback(update); } catch (Throwable ignored) { }
                 current[0] = null;
             }
         });
-        if (capsule.isAttachedToWindow()) pick.run(); else showMedia(null, art, note, title, play);
+        if (capsule.isAttachedToWindow()) pick.run(); else showMedia(null, art, note, title, play, playGlyph, pauseGlyph);
     }
 
     /** The scroll view's vertical list inside the toolbox (panel on top, tools under it). */
@@ -468,17 +571,19 @@ final class KashiSecurityHooks {
         return null;
     }
 
-    private static android.widget.ImageButton mediaButton(android.content.Context context, int icon, float dp) {
+    private static android.widget.ImageButton mediaButton(android.content.Context context, int kind, float dp) {
         android.widget.ImageButton button = new android.widget.ImageButton(context);
-        button.setImageResource(icon);
+        button.setImageDrawable(new MediaGlyph(kind, 0xFFFFFFFF));
         button.setBackground(null);
-        button.setColorFilter(0xFFFFFFFF);
+        int pad = (int) (9 * dp);
+        button.setPadding(pad, pad, pad, pad);
         button.setLayoutParams(new android.widget.LinearLayout.LayoutParams((int) (36 * dp), (int) (36 * dp)));
         return button;
     }
 
     private static void showMedia(android.media.session.MediaController controller, android.widget.ImageView art,
-                                  android.view.View note, android.widget.TextView title, android.widget.ImageButton play) {
+                                  android.view.View note, android.widget.TextView title, android.widget.ImageButton play,
+                                  MediaGlyph playGlyph, MediaGlyph pauseGlyph) {
         android.media.MediaMetadata meta = controller == null ? null : controller.getMetadata();
         CharSequence song = meta == null ? null : meta.getText(android.media.MediaMetadata.METADATA_KEY_TITLE);
         CharSequence artist = meta == null ? null : meta.getText(android.media.MediaMetadata.METADATA_KEY_ARTIST);
@@ -488,7 +593,7 @@ final class KashiSecurityHooks {
             title.setTextColor(0xB3FFFFFF);
             art.setVisibility(android.view.View.GONE);
             note.setVisibility(android.view.View.VISIBLE);
-            play.setImageResource(android.R.drawable.ic_media_play);
+            play.setImageDrawable(playGlyph);
             return;
         }
         title.setTextColor(0xFFFFFFFF);
@@ -505,7 +610,74 @@ final class KashiSecurityHooks {
         }
         android.media.session.PlaybackState s = controller.getPlaybackState();
         boolean playing = s != null && s.getState() == android.media.session.PlaybackState.STATE_PLAYING;
-        play.setImageResource(playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play);
+        play.setImageDrawable(playing ? pauseGlyph : playGlyph);
+    }
+
+    /** Crisp custom vector icons for the Game Turbo media bar (note, prev, play, pause, next). */
+    private static final class MediaGlyph extends android.graphics.drawable.Drawable {
+        static final int NOTE = 0, PREV = 1, PLAY = 2, PAUSE = 3, NEXT = 4;
+        private final int kind;
+        private final android.graphics.Paint fill = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Path path = new android.graphics.Path();
+
+        MediaGlyph(int kind, int color) {
+            this.kind = kind;
+            fill.setColor(color);
+            fill.setStyle(android.graphics.Paint.Style.FILL);
+        }
+
+        @Override public void draw(android.graphics.Canvas c) {
+            float w = getBounds().width(), h = getBounds().height();
+            float s = Math.min(w, h);
+            if (s <= 0) return;
+            float l = getBounds().left + (w - s) / 2f, t = getBounds().top + (h - s) / 2f;
+            path.rewind();
+            switch (kind) {
+                case NOTE: {
+                    float stemW = s * 0.11f;
+                    c.drawCircle(l + s * 0.40f, t + s * 0.72f, s * 0.16f, fill);
+                    c.drawRect(l + s * 0.48f, t + s * 0.16f, l + s * 0.48f + stemW, t + s * 0.72f, fill);
+                    path.moveTo(l + s * 0.48f, t + s * 0.16f);
+                    path.lineTo(l + s * 0.80f, t + s * 0.24f);
+                    path.lineTo(l + s * 0.80f, t + s * 0.37f);
+                    path.lineTo(l + s * 0.48f, t + s * 0.29f);
+                    path.close();
+                    c.drawPath(path, fill);
+                    break;
+                }
+                case PREV:
+                    c.drawRoundRect(l + s * 0.16f, t + s * 0.18f, l + s * 0.28f, t + s * 0.82f, s * 0.04f, s * 0.04f, fill);
+                    path.moveTo(l + s * 0.32f, t + s * 0.50f);
+                    path.lineTo(l + s * 0.82f, t + s * 0.18f);
+                    path.lineTo(l + s * 0.82f, t + s * 0.82f);
+                    path.close();
+                    c.drawPath(path, fill);
+                    break;
+                case NEXT:
+                    path.moveTo(l + s * 0.18f, t + s * 0.18f);
+                    path.lineTo(l + s * 0.68f, t + s * 0.50f);
+                    path.lineTo(l + s * 0.18f, t + s * 0.82f);
+                    path.close();
+                    c.drawPath(path, fill);
+                    c.drawRoundRect(l + s * 0.72f, t + s * 0.18f, l + s * 0.84f, t + s * 0.82f, s * 0.04f, s * 0.04f, fill);
+                    break;
+                case PAUSE:
+                    c.drawRoundRect(l + s * 0.20f, t + s * 0.16f, l + s * 0.40f, t + s * 0.84f, s * 0.06f, s * 0.06f, fill);
+                    c.drawRoundRect(l + s * 0.60f, t + s * 0.16f, l + s * 0.80f, t + s * 0.84f, s * 0.06f, s * 0.06f, fill);
+                    break;
+                default: // PLAY
+                    path.moveTo(l + s * 0.24f, t + s * 0.16f);
+                    path.lineTo(l + s * 0.84f, t + s * 0.50f);
+                    path.lineTo(l + s * 0.24f, t + s * 0.84f);
+                    path.close();
+                    c.drawPath(path, fill);
+                    break;
+            }
+        }
+
+        @Override public void setAlpha(int alpha) { fill.setAlpha(alpha); }
+        @Override public void setColorFilter(android.graphics.ColorFilter cf) { fill.setColorFilter(cf); }
+        @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
     }
 
     // --- Game session summary --------------------------------------------------------------------
@@ -545,11 +717,15 @@ final class KashiSecurityHooks {
         sessionPeak = 0;
         sessionWatch = new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context c, android.content.Intent intent) {
+                if (intent == null) return;
                 int temp = intent.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, 0);
                 synchronized (KashiSecurityHooks.class) { if (temp > sessionPeak) sessionPeak = temp; }
             }
         };
-        android.content.Intent sticky = context.registerReceiver(sessionWatch, new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+        android.content.IntentFilter filter = new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED);
+        android.content.Intent sticky = android.os.Build.VERSION.SDK_INT >= 33
+                ? context.registerReceiver(sessionWatch, filter, android.content.Context.RECEIVER_NOT_EXPORTED)
+                : context.registerReceiver(sessionWatch, filter);
         sessionBattery = level(sticky);
     }
 
@@ -565,15 +741,19 @@ final class KashiSecurityHooks {
         if (context == null || sessionStart == 0) return;
         long played = android.os.SystemClock.elapsedRealtime() - sessionStart;
         sessionStart = 0;
-        try { context.unregisterReceiver(sessionWatch); } catch (Throwable ignored) { }
-        sessionWatch = null;
+        if (sessionWatch != null) {
+            try { context.unregisterReceiver(sessionWatch); } catch (Throwable ignored) { }
+            sessionWatch = null;
+        }
         if (played < 60_000) return;
         int now = level(context.registerReceiver(null, new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)));
         int used = sessionBattery >= 0 && now >= 0 ? Math.max(0, sessionBattery - now) : -1;
 
         String game = sessionGame;
         CharSequence label = game;
-        try { label = context.getPackageManager().getApplicationLabel(context.getPackageManager().getApplicationInfo(game, 0)); } catch (Throwable ignored) { }
+        if (game != null) {
+            try { label = context.getPackageManager().getApplicationLabel(context.getPackageManager().getApplicationInfo(game, 0)); } catch (Throwable ignored) { }
+        }
         long minutes = played / 60_000;
         String time = minutes >= 60 ? (minutes / 60) + ":" + String.format(java.util.Locale.ROOT, "%02d", minutes % 60) : minutes + "'";
         String[] words = sessionWords();
@@ -582,6 +762,7 @@ final class KashiSecurityHooks {
         if (sessionPeak > 0) text.append(" · ").append(words[3]).append(' ').append(String.format(java.util.Locale.ROOT, "%.1f °C", sessionPeak / 10f));
 
         android.app.NotificationManager manager = context.getSystemService(android.app.NotificationManager.class);
+        if (manager == null) return;
         String channel = "xsecurity_game_session";
         manager.createNotificationChannel(new android.app.NotificationChannel(channel, words[0], android.app.NotificationManager.IMPORTANCE_LOW));
         android.app.Notification notification = new android.app.Notification.Builder(context, channel)
@@ -640,11 +821,29 @@ final class KashiSecurityHooks {
 
     /**
      * Puts heads-up back if Security died during a video while it was off. Runs at every start
-     * of Security's main process, also when the switch has been turned off since.
+     * of Security's main process, also when the switch has been turned off since. If called during
+     * onPackageReady before Application exists, defers to Application.onCreate().
      */
-    static void restoreHeadsUp() {
+    static void restoreHeadsUp(Hooks hooks) {
         android.content.Context context = app();
-        if (context == null) return;
+        if (context != null) {
+            restoreHeadsUpWithContext(context);
+            return;
+        }
+        if (hooks == null) return;
+        try {
+            final java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
+            hooks.install(android.app.Application.class.getDeclaredMethod("onCreate"), chain -> {
+                Object res = chain.proceed();
+                if (done.compareAndSet(false, true) && chain.getThisObject() instanceof android.content.Context ctx) {
+                    restoreHeadsUpWithContext(ctx);
+                }
+                return res;
+            });
+        } catch (Throwable ignored) { }
+    }
+
+    private static void restoreHeadsUpWithContext(android.content.Context context) {
         try {
             String left = android.provider.Settings.Global.getString(context.getContentResolver(), HEADS_UP_SAVED);
             if (left != null) {

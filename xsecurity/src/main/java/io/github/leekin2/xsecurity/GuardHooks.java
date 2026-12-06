@@ -24,14 +24,25 @@ final class GuardHooks {
                     .usingStrings(List.of("AntiDefraudAppManager", "https://flash.sec.miui.com/detect/app")));
             if (methods.isEmpty()) throw new NoSuchMethodException("App list upload not found");
             for (Method method : methods) {
-                // Void methods return null; others keep their default so callers do not crash.
-                Class<?> type = method.getReturnType();
-                Object value = type == boolean.class ? (Object) Boolean.FALSE : null;
+                // Void methods return null; primitives return their zero/false default so unboxing never throws NPE.
+                Object value = defaultValue(method.getReturnType());
                 hooks.install(method, chain -> value);
             }
             hooks.info("app list upload off ready");
         } catch (Throwable failure) {
             hooks.error("app list upload hook unavailable; stock behaviour kept", failure);
         }
+    }
+
+    private static Object defaultValue(Class<?> type) {
+        if (type == boolean.class) return Boolean.FALSE;
+        if (type == int.class) return 0;
+        if (type == long.class) return 0L;
+        if (type == float.class) return 0f;
+        if (type == double.class) return 0d;
+        if (type == short.class) return (short) 0;
+        if (type == byte.class) return (byte) 0;
+        if (type == char.class) return '\0';
+        return null;
     }
 }

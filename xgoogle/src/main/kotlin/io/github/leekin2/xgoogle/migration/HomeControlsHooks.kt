@@ -4,6 +4,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Handler
+import android.os.Looper
 import io.github.leekin2.xgoogle.FeatureConfig
 import io.github.leekin2.xgoogle.FeaturePolicy
 import io.github.leekin2.xgoogle.migration.compat.ModernHookBridge as XposedBridge
@@ -24,6 +26,7 @@ internal object HomeControlsHooks {
     private const val CONTROLS_PAGE = "com.android.systemui.action.controls.page"
     private val HOME_PANEL = android.content.ComponentName("com.google.android.apps.chromecast.app",
         "com.google.android.apps.chromecast.app.systemcontrol.panel.GoogleHomePanelActivity")
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
     /** system_server: the panel SystemUI opens may show over the lock screen. */
     fun hookSystem(loader: ClassLoader) {
@@ -36,8 +39,9 @@ internal object HomeControlsHooks {
             val method = record.getDeclaredMethod("canShowWhenLocked")
             XposedBridge.hookMethod(method, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    if (param.result == true || component.get(param.thisObject) != HOME_PANEL) return
-                    if (from.get(param.thisObject) != "com.android.systemui") return
+                    val recordObj = param.thisObject ?: return
+                    if (param.result == true || component.get(recordObj) != HOME_PANEL) return
+                    if (from.get(recordObj) != "com.android.systemui") return
                     if (FeatureConfig.enabled(FeaturePolicy.QUICK_ENTRIES)) param.result = true
                 }
             })
@@ -47,12 +51,14 @@ internal object HomeControlsHooks {
 
     /** SystemUI, with the lock screen shortcuts off: give back the user's lock screen controls setting. */
     fun restore() {
-        android.os.Handler(android.os.Looper.getMainLooper()).post {
+        mainHandler.post {
             runCatching {
                 val context = Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null) as Context
                 val resolver = context.contentResolver
                 val saved = android.provider.Settings.Secure.getString(resolver, SAVED) ?: return@runCatching
-                android.provider.Settings.Secure.putInt(resolver, SHOW_CONTROLS, saved.toIntOrNull() ?: 0)
+                if (android.provider.Settings.Secure.getInt(resolver, SHOW_CONTROLS, 0) == 1) {
+                    android.provider.Settings.Secure.putInt(resolver, SHOW_CONTROLS, saved.toIntOrNull() ?: 0)
+                }
                 android.provider.Settings.Secure.putString(resolver, SAVED, null)
                 log("Restored the lock screen device controls setting")
             }.onFailure { log("Lock screen device controls setting not restored", it) }
@@ -63,7 +69,7 @@ internal object HomeControlsHooks {
     fun install() {
         val key = "home-controls:receiver"
         if (!installedHooks.add(key)) return
-        android.os.Handler(android.os.Looper.getMainLooper()).post {
+        mainHandler.post {
             runCatching {
                 val context = Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null) as Context
                 context.registerReceiver(object : BroadcastReceiver() {

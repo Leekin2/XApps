@@ -5,8 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.installedHooks
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.log
+import java.lang.reflect.Method
 
 /**
  * The lock screen Assistant shortcut should open Gemini like a long press of the power key does.
@@ -21,11 +25,23 @@ internal object AssistantShortcutReceiver {
     /** Long enough for the control center to finish closing before the screen is captured. */
     private const val CIRCLE_DELAY_MS = 400L
     private const val SHOW_SOURCE_ASSIST_GESTURE = 4
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val getServiceMethod: Method by lazy {
+        Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
+    }
+    private val asVoiceServiceMethod: Method by lazy {
+        Class.forName("com.android.internal.app.IVoiceInteractionManagerService\$Stub")
+            .getMethod("asInterface", IBinder::class.java)
+    }
+    @Volatile
+    private var showSessionMethod: Method? = null
+    @Volatile
+    private var collapsePanelsMethod: Method? = null
 
     fun install() {
         val key = "assistant-shortcut-receiver"
         if (!installedHooks.add(key)) return
-        android.os.Handler(android.os.Looper.getMainLooper()).post {
+        mainHandler.post {
             runCatching {
                 val context = Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null) as Context
                 context.registerReceiver(object : BroadcastReceiver() {
@@ -40,21 +56,23 @@ internal object AssistantShortcutReceiver {
     private fun circleToSearch(context: Context): Int {
         if (!LspConfig.isAssistantNativeCircleEnabledXposed()) return 0
         runCatching {
-            val statusBar = context.getSystemService("statusbar")
-            statusBar.javaClass.getMethod("collapsePanels").invoke(statusBar)
+            val statusBar = context.getSystemService("statusbar") ?: return@runCatching
+            val collapse = collapsePanelsMethod ?: statusBar.javaClass.getMethod("collapsePanels")
+                .also { collapsePanelsMethod = it }
+            collapse.invoke(statusBar)
         }.onFailure { log("Control center not collapsed", it) }
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+        mainHandler.postDelayed({
             ContextualSearchHooks.triggerCircleToSearch()
         }, CIRCLE_DELAY_MS)
         return 1
     }
 
     private fun showAssistant(): Boolean = runCatching {
-        val binder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
-            .invoke(null, "voiceinteraction") as android.os.IBinder
-        val service = Class.forName("com.android.internal.app.IVoiceInteractionManagerService\$Stub")
-            .getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder)
-        val show = service.javaClass.methods.first { it.name == "showSessionForActiveService" && it.parameterTypes.size == 5 }
+        val binder = getServiceMethod.invoke(null, "voiceinteraction") as? IBinder ?: return@runCatching false
+        val service = asVoiceServiceMethod.invoke(null, binder) ?: return@runCatching false
+        val show = showSessionMethod ?: service.javaClass.methods.first {
+            it.name == "showSessionForActiveService" && it.parameterTypes.size == 5
+        }.also { showSessionMethod = it }
         val args = Bundle().apply { putInt("invocation_type", 1) }
         show.invoke(service, args, SHOW_SOURCE_ASSIST_GESTURE, null, null, null) as? Boolean ?: true
     }.getOrElse { log("Assistant session not shown", it); false }

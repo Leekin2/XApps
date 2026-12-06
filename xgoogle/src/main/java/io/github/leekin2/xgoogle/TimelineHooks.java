@@ -3,6 +3,7 @@ package io.github.leekin2.xgoogle;
 import android.location.Location;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 
 /**
  * Google Maps Timeline (location history) on the China ROM. Google Play services and Maps turn
@@ -22,6 +23,7 @@ final class TimelineHooks {
     private static final ThreadLocal<boolean[]> READING = ThreadLocal.withInitial(() -> new boolean[1]);
     /** GMS and GSF can share a process; the carrier hooks go in once per process. */
     private static boolean carrierDone;
+    private static boolean mapsDone;
 
     static boolean handles(String packageName) {
         return GMS.equals(packageName) || GSF.equals(packageName) || MAPS.equals(packageName);
@@ -34,8 +36,9 @@ final class TimelineHooks {
                 int telephony = spoofTelephony(hooks);
                 hooks.info("TIMELINE " + packageName + ": US carrier reported through " + telephony + " method(s)");
             }
+            if (!MAPS.equals(packageName) || mapsDone) return;
+            mapsDone = true;
         }
-        if (!MAPS.equals(packageName)) return;
         try {
             hooks.install(Location.class.getMethod("getLatitude"), chain -> shifted(chain.proceed(), (Location) chain.getThisObject(), 0));
             hooks.install(Location.class.getMethod("getLongitude"), chain -> shifted(chain.proceed(), (Location) chain.getThisObject(), 1));
@@ -80,7 +83,7 @@ final class TimelineHooks {
         int count = 0;
         for (String name : names) {
             for (Method method : type.getDeclaredMethods()) {
-                if (!method.getName().equals(name)) continue;
+                if (!method.getName().equals(name) || Modifier.isAbstract(method.getModifiers())) continue;
                 Class<?> returns = method.getReturnType();
                 if (!(returns == String.class && value instanceof String) && !(returns == int.class && value instanceof Integer)) continue;
                 hooks.install(method, chain -> value);
@@ -92,29 +95,35 @@ final class TimelineHooks {
 
     /** gsm.operator.numeric, gsm.sim.operator.iso-country and their per-slot forms (".1" or ",1"). */
     static String carrierProperty(String key) {
-        if (key == null) return null;
-        for (String base : new String[]{"gsm.sim.operator.numeric", "gsm.operator.numeric"})
-            if (slotOf(key, base)) return MCC_MNC;
-        for (String base : new String[]{"gsm.sim.operator.iso-country", "gsm.operator.iso-country"})
-            if (slotOf(key, base)) return ISO;
+        if (key == null || !key.startsWith("gsm.")) return null;
+        if (slotOf(key, "gsm.sim.operator.numeric") || slotOf(key, "gsm.operator.numeric")) return MCC_MNC;
+        if (slotOf(key, "gsm.sim.operator.iso-country") || slotOf(key, "gsm.operator.iso-country")) return ISO;
         return null;
     }
 
     private static boolean slotOf(String key, String base) {
         if (!key.startsWith(base)) return false;
-        String rest = key.substring(base.length());
-        return rest.isEmpty() || rest.length() > 1 && (rest.charAt(0) == '.' || rest.charAt(0) == ',')
-                && rest.substring(1).chars().allMatch(Character::isDigit);
+        int baseLen = base.length();
+        int keyLen = key.length();
+        if (keyLen == baseLen) return true;
+        if (keyLen == baseLen + 1) return false;
+        char sep = key.charAt(baseLen);
+        if (sep != '.' && sep != ',') return false;
+        for (int i = baseLen + 1; i < keyLen; i++) {
+            if (!Character.isDigit(key.charAt(i))) return false;
+        }
+        return true;
     }
 
     /** One coordinate of the location, shifted to GCJ-02 on the mainland; the guard stops the getters recursing. */
     private static Object shifted(Object value, Location location, int index) {
         boolean[] reading = READING.get();
-        if (reading[0] || !(value instanceof Double)) return value;
+        if (reading[0] || !(value instanceof Double) || location == null) return value;
         reading[0] = true;
         try {
             double lat = index == 0 ? (Double) value : location.getLatitude();
             double lng = index == 1 ? (Double) value : location.getLongitude();
+            if (!Double.isFinite(lat) || !Double.isFinite(lng) || !Gcj02.applies(lat, lng)) return value;
             return Gcj02.shift(lat, lng)[index];
         } finally {
             reading[0] = false;
@@ -130,8 +139,11 @@ final class TimelineHooks {
                 Class<?>[] types = constructor.getParameterTypes();
                 if (types.length < 2 || types[0] != int.class || types[1] != int.class) continue;
                 hooks.install(constructor, chain -> {
+                    double lat = (Integer) chain.getArg(0) / 1e7;
+                    double lng = (Integer) chain.getArg(1) / 1e7;
+                    if (!Gcj02.applies(lat, lng)) return chain.proceed();
                     Object[] args = chain.getArgs().toArray();
-                    double[] gcj = Gcj02.shift((Integer) args[0] / 1e7, (Integer) args[1] / 1e7);
+                    double[] gcj = Gcj02.shift(lat, lng);
                     args[0] = (int) Math.round(gcj[0] * 1e7);
                     args[1] = (int) Math.round(gcj[1] * 1e7);
                     return chain.proceed(args);

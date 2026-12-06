@@ -13,7 +13,7 @@ import java.lang.reflect.Modifier;
 final class FinalFields {
     private static Object unsafe;
     private static Method getInt, putInt, putBoolean, putObject, objectFieldOffset;
-    private static long offsetOfOffset = -1;
+    private static volatile long offsetOfOffset = -1;
 
     static void set(Field field, Object target, Object value) throws ReflectiveOperationException {
         field.setAccessible(true);
@@ -27,10 +27,12 @@ final class FinalFields {
         // unsafe() fills the Method fields; call it before reading them.
         Object u = unsafe();
         long at = offsetOfOffset();
-        long offset = ((Number) getInt.invoke(u, field, at)).longValue();
-        if (field.getType() == boolean.class) putBoolean.invoke(u, field.getDeclaringClass(), offset, value);
-        else if (field.getType() == int.class) putInt.invoke(u, field.getDeclaringClass(), offset, value);
-        else putObject.invoke(u, field.getDeclaringClass(), offset, value);
+        long offset = Integer.toUnsignedLong(((Number) getInt.invoke(u, field, at)).intValue());
+        Class<?> type = field.getType();
+        if (type == boolean.class) putBoolean.invoke(u, field.getDeclaringClass(), offset, value);
+        else if (type == int.class) putInt.invoke(u, field.getDeclaringClass(), offset, value);
+        else if (!type.isPrimitive()) putObject.invoke(u, field.getDeclaringClass(), offset, value);
+        else throw new UnsupportedOperationException("Unsupported primitive static final type: " + type.getName());
     }
 
     private static synchronized Object unsafe() throws ReflectiveOperationException {
@@ -57,14 +59,21 @@ final class FinalFields {
         } catch (ReflectiveOperationException | RuntimeException hidden) {
             // Hidden from reflection: find the int that holds a known field's offset and check it moves.
         }
-        Field probe = Point.class.getDeclaredField("x");
-        int real = ((Number) objectFieldOffset.invoke(u, probe)).intValue();
+        Field probeX = Point.class.getDeclaredField("x");
+        Field probeY = Point.class.getDeclaredField("y");
+        int realX = ((Number) objectFieldOffset.invoke(u, probeX)).intValue();
+        int realY = ((Number) objectFieldOffset.invoke(u, probeY)).intValue();
         for (long at = 8; at < 256; at += 4) {
-            if ((int) getInt.invoke(u, probe, at) != real) continue;
-            putInt.invoke(u, probe, at, ~real);
-            int seen = ((Number) objectFieldOffset.invoke(u, probe)).intValue();
-            putInt.invoke(u, probe, at, real);
-            if (seen == ~real) return offsetOfOffset = at;
+            if (((Number) getInt.invoke(u, probeX, at)).intValue() != realX
+                    || ((Number) getInt.invoke(u, probeY, at)).intValue() != realY) continue;
+            int seen;
+            putInt.invoke(u, probeX, at, ~realX);
+            try {
+                seen = ((Number) objectFieldOffset.invoke(u, probeX)).intValue();
+            } finally {
+                putInt.invoke(u, probeX, at, realX);
+            }
+            if (seen == ~realX) return offsetOfOffset = at;
         }
         throw new NoSuchFieldException("Field.offset");
     }

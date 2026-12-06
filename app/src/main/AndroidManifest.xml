@@ -5,6 +5,8 @@
         <package android:name="io.github.leekin2.xgoogle" />
         <package android:name="io.github.leekin2.xsecurity" />
         <package android:name="io.github.leekin2.xnotify" />
+        <package android:name="io.github.leekin2.xaod" />
+        <package android:name="io.github.leekin2.xreply" />
     </queries>
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
     <application
@@ -33,5 +35,11 @@
         <!-- LSPosed hands the module its service here: settings and scope requests. -->
         <provider android:name="io.github.libxposed.service.XposedProvider"
             android:authorities="io.github.leekin2.xapps.XposedService" android:exported="true" />
+        <!-- Receives explicit game-sync signals from JoyoseHooks when a new game is installed or launched. -->
+        <receiver android:name=".GameInstallReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="io.github.leekin2.xapps.SYNC_GPP_GAMES" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

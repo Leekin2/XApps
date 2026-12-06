@@ -1,6 +1,9 @@
 package io.github.leekin2.xsecurity;
 
 import android.app.AlarmManager;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.content.ContentUris;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -14,14 +17,19 @@ import android.provider.CalendarContract;
 import android.text.TextUtils;
 import android.text.format.DateFormat;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Glass kits on the always-on display, as in kashi's HyperOS AOD mod: date and the next event,
@@ -29,21 +37,40 @@ import java.util.concurrent.Executors;
  * the main thread once per clock update. Written anew.
  */
 final class AodKits {
-    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
+    private static final IntentFilter BATTERY_FILTER = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "XAod-Kits");
+        t.setDaemon(true);
+        return t;
+    });
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final AtomicInteger GENERATION = new AtomicInteger();
+
+    private static volatile Method btIsConnected;
+    private static volatile Method btGetBatteryLevel;
+    private static volatile boolean btReflectionFailed;
 
     private AodKits() { }
 
     static void refresh(Context context, LinearLayout row) {
+        if (context == null || row == null) return;
+        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        WeakReference<LinearLayout> rowRef = new WeakReference<>(row);
+        int gen = GENERATION.incrementAndGet();
         WORKER.execute(() -> {
+            if (gen != GENERATION.get() || rowRef.get() == null) return;
             List<String> texts = new ArrayList<>();
-            add(texts, date(context));
-            add(texts, alarm(context));
-            add(texts, battery(context));
-            add(texts, weather(context));
-            add(texts, steps(context));
+            add(texts, date(app));
+            add(texts, alarm(app));
+            add(texts, battery(app));
+            add(texts, weather(app));
+            add(texts, steps(app));
             add(texts, buds());
-            MAIN.post(() -> show(context, row, texts));
+            MAIN.post(() -> {
+                LinearLayout target = rowRef.get();
+                if (target == null || !target.isAttachedToWindow() || gen != GENERATION.get()) return;
+                show(target.getContext(), target, texts);
+            });
         });
     }
 
@@ -53,6 +80,10 @@ final class AodKits {
 
     private static void show(Context context, LinearLayout row, List<String> texts) {
         row.removeAllViews();
+        if (texts.isEmpty()) {
+            row.setVisibility(View.GONE);
+            return;
+        }
         float dp = context.getResources().getDisplayMetrics().density;
         LinearLayout column = new LinearLayout(context);
         column.setOrientation(LinearLayout.VERTICAL);
@@ -62,7 +93,7 @@ final class AodKits {
             if (i % 3 == 0) {
                 line = new LinearLayout(context);
                 line.setOrientation(LinearLayout.HORIZONTAL);
-                line.setGravity(android.view.Gravity.CENTER);
+                line.setGravity(Gravity.CENTER);
                 column.addView(line);
             }
             TextView kit = new TextView(context);
@@ -83,7 +114,7 @@ final class AodKits {
             line.addView(kit, lp);
         }
         row.addView(column);
-        row.setVisibility(texts.isEmpty() ? View.GONE : View.VISIBLE);
+        row.setVisibility(View.VISIBLE);
     }
 
     /** "Wed 25 · Meeting 14:00" for an event in the next 12 hours. */
@@ -92,12 +123,12 @@ final class AodKits {
         try {
             long now = System.currentTimeMillis();
             Uri.Builder uri = CalendarContract.Instances.CONTENT_URI.buildUpon();
-            android.content.ContentUris.appendId(uri, now);
-            android.content.ContentUris.appendId(uri, now + 12 * 3_600_000L);
+            ContentUris.appendId(uri, now);
+            ContentUris.appendId(uri, now + 12 * 3_600_000L);
             try (Cursor c = context.getContentResolver().query(uri.build(),
                     new String[] {CalendarContract.Instances.TITLE, CalendarContract.Instances.BEGIN},
-                    CalendarContract.Instances.ALL_DAY + "=0 AND " + CalendarContract.Instances.BEGIN + ">=" + now,
-                    null, CalendarContract.Instances.BEGIN + " ASC")) {
+                    CalendarContract.Instances.ALL_DAY + "=0 AND " + CalendarContract.Instances.BEGIN + ">=?",
+                    new String[] {String.valueOf(now)}, CalendarContract.Instances.BEGIN + " ASC")) {
                 if (c != null && c.moveToFirst() && !TextUtils.isEmpty(c.getString(0))) {
                     return "📅 " + day + " · " + c.getString(0) + " " + DateFormat.getTimeFormat(context).format(c.getLong(1));
                 }
@@ -107,15 +138,30 @@ final class AodKits {
     }
 
     private static String alarm(Context context) {
-        AlarmManager.AlarmClockInfo next = context.getSystemService(AlarmManager.class).getNextAlarmClock();
-        if (next == null || next.getTriggerTime() - System.currentTimeMillis() > 24 * 3_600_000L) return null;
-        return "⏰ " + DateFormat.getTimeFormat(context).format(next.getTriggerTime());
+        try {
+            AlarmManager am = context.getSystemService(AlarmManager.class);
+            if (am == null) return null;
+            AlarmManager.AlarmClockInfo next = am.getNextAlarmClock();
+            if (next == null) return null;
+            long delta = next.getTriggerTime() - System.currentTimeMillis();
+            if (delta < 0 || delta > 24 * 3_600_000L) return null;
+            return "⏰ " + DateFormat.getTimeFormat(context).format(next.getTriggerTime());
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static String battery(Context context) {
-        Intent b = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-        if (b == null || b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0) return null; // the charging line shows it
-        return "🔋 %" + b.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / Math.max(1, b.getIntExtra(BatteryManager.EXTRA_SCALE, 100));
+        try {
+            Intent b = context.registerReceiver(null, BATTERY_FILTER);
+            if (b == null || b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0) return null; // the charging line shows it
+            int rawLevel = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            if (rawLevel < 0) return null;
+            int level = Math.max(0, Math.min(100, rawLevel * 100 / Math.max(1, b.getIntExtra(BatteryManager.EXTRA_SCALE, 100))));
+            return "🔋 " + LockKits.percent(level);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     /** Xiaomi Weather's own provider, which the AOD already reads for sunrise. */
@@ -153,16 +199,31 @@ final class AodKits {
 
     /** Battery of connected earbuds (Android reports it for most Bluetooth headsets). */
     private static String buds() {
+        if (btReflectionFailed) return null;
         try {
-            android.bluetooth.BluetoothAdapter adapter = android.bluetooth.BluetoothAdapter.getDefaultAdapter();
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
             if (adapter == null || !adapter.isEnabled()) return null;
-            java.lang.reflect.Method connected = android.bluetooth.BluetoothDevice.class.getMethod("isConnected");
-            java.lang.reflect.Method level = android.bluetooth.BluetoothDevice.class.getMethod("getBatteryLevel");
-            for (android.bluetooth.BluetoothDevice d : adapter.getBondedDevices()) {
-                if (!(boolean) connected.invoke(d)) continue;
-                int battery = (int) level.invoke(d);
-                if (battery >= 0) return "🎧 %" + battery;
+            Method connected = btIsConnected;
+            Method level = btGetBatteryLevel;
+            if (connected == null || level == null) {
+                connected = BluetoothDevice.class.getMethod("isConnected");
+                level = BluetoothDevice.class.getMethod("getBatteryLevel");
+                connected.setAccessible(true);
+                level.setAccessible(true);
+                btIsConnected = connected;
+                btGetBatteryLevel = level;
             }
+            Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+            if (bonded == null) return null;
+            for (BluetoothDevice d : bonded) {
+                if (d == null || !Boolean.TRUE.equals(connected.invoke(d))) continue;
+                Object batObj = level.invoke(d);
+                if (batObj instanceof Integer && (Integer) batObj >= 0) {
+                    return "🎧 " + LockKits.percent((Integer) batObj);
+                }
+            }
+        } catch (NoSuchMethodException e) {
+            btReflectionFailed = true;
         } catch (Throwable ignored) { }
         return null;
     }

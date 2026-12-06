@@ -40,8 +40,7 @@ internal object ModernHookRegistry {
 
     fun unhookPrefix(prefix: String): Int {
         val keys = handles.keys.filter { it.startsWith(prefix) }
-        keys.forEach(::unhook)
-        return keys.size
+        return keys.count(::unhook)
     }
 }
 

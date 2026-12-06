@@ -7,51 +7,70 @@
 # every boot, because HyperOS resets them.
 STATE=/data/adb/xgoogle_granted
 DIR=${0%/*}
+[ "$DIR" = "$0" ] && DIR=.
 CALENDAR=com.google.android.syncadapters.calendar
 touch "$STATE"
 # International ROMs ship Google's calendar sync adapter, so Google accounts sync into the system
 # calendar. It is installed once: if the user uninstalls it, it stays uninstalled.
-if ! grep -qx "installed $CALENDAR" "$STATE" && [ -f "$DIR/calendar/GoogleCalendarSyncAdapter.apk" ]; then
+if ! grep -Fqx "installed $CALENDAR" "$STATE" && [ -f "$DIR/calendar/GoogleCalendarSyncAdapter.apk" ]; then
     if ! pm path "$CALENDAR" > /dev/null 2>&1; then
-        pm install -S "$(stat -c %s "$DIR/calendar/GoogleCalendarSyncAdapter.apk")" \
-            < "$DIR/calendar/GoogleCalendarSyncAdapter.apk" > /dev/null 2>&1
-        # The sync service lists the new adapter's accounts a moment after the install.
-        sleep 3
+        apk_size=$(stat -c %s "$DIR/calendar/GoogleCalendarSyncAdapter.apk" 2>/dev/null)
+        if [ -n "$apk_size" ] && [ "$apk_size" -gt 0 ]; then
+            pm install -S "$apk_size" < "$DIR/calendar/GoogleCalendarSyncAdapter.apk" > /dev/null 2>&1
+            # The sync service lists the new adapter's accounts a moment after the install.
+            sleep 3
+        fi
     fi
-    pm path "$CALENDAR" > /dev/null 2>&1 && echo "installed $CALENDAR" >> "$STATE"
+    pm path "$CALENDAR" > /dev/null 2>&1 && printf 'installed %s\n' "$CALENDAR" >> "$STATE"
 fi
 for pkg in com.google.android.googlequicksearchbox com.google.android.gms com.google.android.gsf \
         com.android.vending com.google.android.apps.restore com.google.android.apps.bard \
         com.google.android.apps.photos com.google.android.apps.walletnfcrel \
-        com.google.android.projection.gearhead "$CALENDAR"; do
+        com.google.android.projection.gearhead "$CALENDAR" \
+        com.android.hotwordenrollment.xgoogle com.android.hotwordenrollment.okgoogle; do
     pm path "$pkg" > /dev/null 2>&1 || continue
-    info=$(dumpsys package "$pkg")
-    version=$(echo "$info" | grep -m1 -o 'versionCode=[0-9]*')
-    if ! grep -qx "$pkg $version" "$STATE"; then
+    info=$(dumpsys -t 10 package "$pkg" 2>/dev/null)
+    version=$(printf '%s\n' "$info" | grep -m1 -o 'versionCode=[0-9]*')
+    if [ -n "$version" ] && ! grep -Fqx "$pkg $version" "$STATE"; then
         # Fixed, hard-restricted and install-time permissions refuse the grant; that is fine.
-        for perm in $(echo "$info" | grep -o '[a-zA-Z0-9_.]*: granted=false' | cut -d: -f1 | sort -u); do
+        for perm in $(printf '%s\n' "$info" | grep -o '[a-zA-Z0-9_.]*: granted=false' | cut -d: -f1 | sort -u); do
             pm grant --user 0 "$pkg" "$perm" > /dev/null 2>&1
         done
-        grep -v "^$pkg " "$STATE" > "$STATE.tmp"
-        echo "$pkg $version" >> "$STATE.tmp"
-        mv "$STATE.tmp" "$STATE"
+        pkg_re=$(printf '%s' "$pkg" | sed 's/\./\\./g')
+        tmp="$STATE.tmp.$$"
+        grep -v "^$pkg_re " "$STATE" > "$tmp"
+        printf '%s %s\n' "$pkg" "$version" >> "$tmp"
+        mv -f "$tmp" "$STATE" || rm -f "$tmp"
     fi
     for op in $(appops get "$pkg" 2>/dev/null | grep -oE 'MIUIOP\([0-9]+\): (ask|ignore|deny)' | grep -oE '[0-9]+'); do
         appops set "$pkg" "$op" allow > /dev/null 2>&1
     done
+done
+# Keep Google and DSP hotword enrollment out of Doze / battery-saver kills while the screen is off.
+# Record packages we newly added so uninstall.sh can cleanly remove only our additions.
+DOZE_STATE=/data/adb/xapps_doze_added
+cur_wl=$(dumpsys deviceidle whitelist 2>/dev/null)
+for pkg in com.google.android.googlequicksearchbox com.android.hotwordenrollment.xgoogle com.android.hotwordenrollment.okgoogle; do
+    pm path "$pkg" > /dev/null 2>&1 || continue
+    if ! printf '%s\n' "$cur_wl" | grep -Fq ",$pkg,"; then
+        if dumpsys deviceidle whitelist "+$pkg" > /dev/null 2>&1; then
+            grep -Fqx "$pkg" "$DOZE_STATE" 2>/dev/null || printf '%s\n' "$pkg" >> "$DOZE_STATE"
+        fi
+    fi
 done
 # A newly installed app stays stopped until it is opened, and the sync service skips stopped apps.
 # Each Google account added before the adapter was installed gets calendar sync turned on, as
 # when the account is added on an international ROM; a sync the user turned off stays off.
 if pm path "$CALENDAR" > /dev/null 2>&1; then
     pm unstop --user 0 "$CALENDAR" > /dev/null 2>&1
-    accounts=$(dumpsys content | grep -oE '[^ ]+/com\.google u0 \[com\.android\.calendar\]' | cut -d/ -f1 | sort -u)
-    [ -n "$accounts" ] && [ -f "$DIR/calendar/sync-setup.dex" ] &&
-        CLASSPATH="$DIR/calendar/sync-setup.dex" app_process /system/bin SyncSetup com.android.calendar $accounts > /dev/null 2>&1
+    accounts=$(dumpsys -t 10 content 2>/dev/null | grep -oE '[^ ]+/com\.google u0 \[com\.android\.calendar\]' | cut -d/ -f1 | sort -u)
+    if [ -n "$accounts" ] && [ -f "$DIR/calendar/sync-setup.dex" ]; then
+        ( set -f; CLASSPATH="$DIR/calendar/sync-setup.dex" app_process /system/bin SyncSetup com.android.calendar $accounts ) > /dev/null 2>&1
+    fi
 fi
 # Some China ROMs ship with the backup service deactivated; Google backup and restore need it.
 # This only makes the service available: whether Google backs up stays the user's choice.
-bmgr activated 2>/dev/null | grep -q 'currently activated' || bmgr activate true > /dev/null 2>&1
+bmgr activated 2>/dev/null | grep -Fq 'currently activated' || bmgr activate true > /dev/null 2>&1
 # Android Switch records the restore in a secure setting; installed from Play it crashes without this.
 pm path com.google.android.apps.restore > /dev/null 2>&1 &&
     pm grant --user 0 com.google.android.apps.restore android.permission.WRITE_SECURE_SETTINGS > /dev/null 2>&1

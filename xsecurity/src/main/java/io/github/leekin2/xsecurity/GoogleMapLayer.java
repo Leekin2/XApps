@@ -117,6 +117,13 @@ final class GoogleMapLayer {
     private Method mc2ll;
     private Field latitude;
     private Field longitude;
+    private volatile Class<?> baiduEngineClass;
+    private volatile Class<?> baiduBaseMapClass;
+    private volatile Class<?> baiduTileLayerClass;
+    private volatile Method baiduShowLayers;
+    private volatile Method baiduLayerIdByTag;
+    private volatile Method baiduUpdateLayers;
+    private static volatile Method cachedCurrentApplication;
 
     private static final class Job {
         final long key;
@@ -260,10 +267,26 @@ final class GoogleMapLayer {
 
     private void showBaidu(Object map, boolean visible) {
         try {
-            Object engine = fieldOfType(map, loader.loadClass("com.baidu.mapsdkplatform.comapi.map.b"));
-            Object base = fieldOfType(engine, loader.loadClass("com.baidu.platform.comjni.map.basemap.AppBaseMap"));
-            Method show = base.getClass().getMethod("ShowLayers", long.class, boolean.class);
-            Method id = base.getClass().getMethod("getLayerIDByTag", String.class);
+            Class<?> engineCls = baiduEngineClass;
+            Class<?> baseCls = baiduBaseMapClass;
+            if (engineCls == null) {
+                engineCls = loader.loadClass("com.baidu.mapsdkplatform.comapi.map.b");
+                baiduEngineClass = engineCls;
+            }
+            if (baseCls == null) {
+                baseCls = loader.loadClass("com.baidu.platform.comjni.map.basemap.AppBaseMap");
+                baiduBaseMapClass = baseCls;
+            }
+            Object engine = fieldOfType(map, engineCls);
+            Object base = fieldOfType(engine, baseCls);
+            Method show = baiduShowLayers;
+            Method id = baiduLayerIdByTag;
+            if (show == null || id == null) {
+                show = base.getClass().getMethod("ShowLayers", long.class, boolean.class);
+                id = base.getClass().getMethod("getLayerIDByTag", String.class);
+                baiduShowLayers = show;
+                baiduLayerIdByTag = id;
+            }
             for (String tag : new String[] {"basemap", "basepoi", "poiindoormarklayer"}) show.invoke(base, id.invoke(base, tag), visible);
         } catch (Throwable failure) {
             hooks.info("Find Device: Baidu layers unavailable: " + failure.getClass().getSimpleName());
@@ -293,8 +316,10 @@ final class GoogleMapLayer {
     /** Google is unreachable: an empty map would be useless, so Baidu's comes back. */
     private void fallBack() {
         fallback = true;
+        synchronized (fetchQueue) { fetchQueue.clear(); fetchQueue.notifyAll(); }
+        synchronized (queue) { queue.clear(); sharpen.clear(); preload.clear(); queue.notifyAll(); }
         hooks.info("Find Device: Google map unreachable, using Baidu");
-        new Handler(Looper.getMainLooper()).post(() -> {
+        mainHandler.post(() -> {
             synchronized (logos) {
                 for (View logo : logos) logo.setVisibility(View.VISIBLE);
             }
@@ -449,7 +474,7 @@ final class GoogleMapLayer {
     }
 
     private void addLevel(ArrayDeque<int[]> wanted, double[] southWest, double[] northEast, int level, double share, boolean photo)
-            throws ReflectiveOperationException {
+            throws ReflectiveOperationException, IOException {
         if (level < 1 || level > 19) return;
         double world = SIZE * Math.pow(2, level);
         double left = worldX(southWest[1], world) / SIZE;
@@ -479,7 +504,8 @@ final class GoogleMapLayer {
             try {
                 int[] job;
                 synchronized (fetchQueue) {
-                    while (fetchQueue.isEmpty()) fetchQueue.wait();
+                    while (fetchQueue.isEmpty() && !fallback) fetchQueue.wait();
+                    if (fallback) return;
                     job = fetchQueue.removeFirst();
                 }
                 File file = new File(disk(), fileName(job[0], job[1], job[2], job[3] == 1));
@@ -493,10 +519,21 @@ final class GoogleMapLayer {
         }
     }
 
+    private static Context currentApplication() throws ReflectiveOperationException {
+        Method m = cachedCurrentApplication;
+        if (m == null) {
+            m = Class.forName("android.app.ActivityThread").getMethod("currentApplication");
+            cachedCurrentApplication = m;
+        }
+        return (Context) m.invoke(null);
+    }
+
     private static boolean metered() {
         try {
-            Context context = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
-            return ((android.net.ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE)).isActiveNetworkMetered();
+            Context context = currentApplication();
+            android.net.ConnectivityManager cm = context == null ? null
+                    : (android.net.ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            return cm == null || cm.isActiveNetworkMetered();
         } catch (Throwable unknown) {
             return true;
         }
@@ -504,11 +541,12 @@ final class GoogleMapLayer {
 
     private void work() {
         Process.setThreadPriority(WORKER_PRIORITY);
-        while (true) {
+        while (!fallback) {
             Job job;
             try {
                 synchronized (queue) {
-                    while (queue.isEmpty() && sharpen.isEmpty() && preload.isEmpty()) queue.wait();
+                    while (queue.isEmpty() && sharpen.isEmpty() && preload.isEmpty() && !fallback) queue.wait();
+                    if (fallback) return;
                     job = !queue.isEmpty() ? queue.removeFirst() : !sharpen.isEmpty() ? sharpen.removeFirst() : preload.removeFirst();
                 }
             } catch (InterruptedException stopped) {
@@ -601,10 +639,21 @@ final class GoogleMapLayer {
                 try {
                     Object layer = layers.get(map);
                     if (layer != null) clearLayer.invoke(layer);
-                    Object engine = fieldOfType(map, loader.loadClass("com.baidu.mapsdkplatform.comapi.map.b"));
-                    Object base = fieldOfType(engine, loader.loadClass("com.baidu.platform.comjni.map.basemap.AppBaseMap"));
-                    Object tileLayer = fieldOfType(engine, loader.loadClass("com.baidu.mapsdkplatform.comapi.map.x"));
-                    base.getClass().getMethod("UpdateLayers", long.class).invoke(base, layerId(tileLayer));
+                    Class<?> engineCls = baiduEngineClass;
+                    Class<?> baseCls = baiduBaseMapClass;
+                    Class<?> tileCls = baiduTileLayerClass;
+                    if (engineCls == null) { engineCls = loader.loadClass("com.baidu.mapsdkplatform.comapi.map.b"); baiduEngineClass = engineCls; }
+                    if (baseCls == null) { baseCls = loader.loadClass("com.baidu.platform.comjni.map.basemap.AppBaseMap"); baiduBaseMapClass = baseCls; }
+                    if (tileCls == null) { tileCls = loader.loadClass("com.baidu.mapsdkplatform.comapi.map.x"); baiduTileLayerClass = tileCls; }
+                    Object engine = fieldOfType(map, engineCls);
+                    Object base = fieldOfType(engine, baseCls);
+                    Object tileLayer = fieldOfType(engine, tileCls);
+                    Method updateLayers = baiduUpdateLayers;
+                    if (updateLayers == null) {
+                        updateLayers = base.getClass().getMethod("UpdateLayers", long.class);
+                        baiduUpdateLayers = updateLayers;
+                    }
+                    updateLayers.invoke(base, layerId(tileLayer));
                 } catch (Throwable failure) {
                     hooks.info("Find Device: Google map refresh failed: " + failure.getClass().getSimpleName());
                 }
@@ -619,7 +668,7 @@ final class GoogleMapLayer {
         synchronized (mapViews) {
             for (ViewGroup map : mapViews) {
                 try {
-                    if (!map.isShown() || !(map.getParent() instanceof ViewGroup)) continue;
+                    if (!map.isShown() || map.getWidth() < 2 || map.getHeight() < 2 || !(map.getParent() instanceof ViewGroup)) continue;
                     android.view.TextureView texture = null;
                     for (int i = 0; i < map.getChildCount(); i++) {
                         if (map.getChildAt(i) instanceof android.view.TextureView) texture = (android.view.TextureView) map.getChildAt(i);
@@ -633,7 +682,7 @@ final class GoogleMapLayer {
                     parent.addView(cover, parent.indexOfChild(map) + 1, new ViewGroup.LayoutParams(map.getWidth(), map.getHeight()));
                     cover.setX(map.getX());
                     cover.setY(map.getY());
-                    covers.add(cover);
+                    synchronized (covers) { covers.add(cover); }
                     made = cover;
                 } catch (Throwable failure) {
                     hooks.info("Find Device: Google map cover failed: " + failure.getClass().getSimpleName());
@@ -644,10 +693,16 @@ final class GoogleMapLayer {
     }
 
     private void removeCovers() {
-        for (View cover : covers) {
-            if (cover.getParent() instanceof ViewGroup) ((ViewGroup) cover.getParent()).removeView(cover);
+        java.util.List<View> toRemove;
+        synchronized (covers) {
+            if (covers.isEmpty()) return;
+            toRemove = new java.util.ArrayList<>(covers);
+            covers.clear();
         }
-        covers.clear();
+        for (View cover : toRemove) {
+            if (cover.getParent() instanceof ViewGroup) ((ViewGroup) cover.getParent()).removeView(cover);
+            if (cover instanceof ImageView iv) iv.setImageDrawable(null);
+        }
     }
 
     private static long layerId(Object layer) throws IllegalAccessException, NoSuchFieldException {
@@ -678,6 +733,8 @@ final class GoogleMapLayer {
         Canvas canvas = new Canvas(out);
         canvas.drawColor(0, PorterDuff.Mode.CLEAR);
         Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        Rect from = new Rect();
+        RectF to = new RectF();
         double[] bottomLeft = point(west, south);
         double[] topRight = point(west + span, south + span);
         double left = worldX(bottomLeft[1], world);
@@ -699,11 +756,11 @@ final class GoogleMapLayer {
                     double toX = Math.min(right, (gx + 1) * SIZE);
                     double fromY = Math.max(top, gy * SIZE);
                     double toY = Math.min(bottom, (gy + 1) * SIZE);
-                    Rect from = new Rect((int) Math.round((fromX - gx * SIZE) * sourceScale),
+                    from.set((int) Math.round((fromX - gx * SIZE) * sourceScale),
                             (int) Math.round((fromY - gy * SIZE) * sourceScale),
                             (int) Math.round((toX - gx * SIZE) * sourceScale),
                             (int) Math.round((toY - gy * SIZE) * sourceScale));
-                    RectF to = new RectF((float) ((fromX - left) / (right - left) * SIZE),
+                    to.set((float) ((fromX - left) / (right - left) * SIZE),
                             (float) (bandTop + (fromY - top) / (bottom - top) * (bandBottom - bandTop)),
                             (float) ((toX - left) / (right - left) * SIZE),
                             (float) (bandTop + (toY - top) / (bottom - top) * (bandBottom - bandTop)));
@@ -782,7 +839,17 @@ final class GoogleMapLayer {
         HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
         connection.setConnectTimeout(8000);
         connection.setReadTimeout(8000);
-        if (connection.getResponseCode() != 200) throw new IOException("HTTP " + connection.getResponseCode());
+        int code = connection.getResponseCode();
+        if (code != 200) {
+            try (InputStream err = connection.getErrorStream()) {
+                if (err != null) {
+                    byte[] sink = new byte[512];
+                    while (err.read(sink) > 0) { /* drain so keep-alive/socket cleans up */ }
+                }
+            } catch (IOException ignored) { }
+            connection.disconnect();
+            throw new IOException("HTTP " + code);
+        }
         try (InputStream in = connection.getInputStream()) {
             ByteArrayOutputStream data = new ByteArrayOutputStream(32768);
             byte[] buffer = new byte[16384];
@@ -791,9 +858,10 @@ final class GoogleMapLayer {
         }
     }
 
-    private synchronized File disk() throws ReflectiveOperationException {
+    private synchronized File disk() throws ReflectiveOperationException, IOException {
         if (diskCache != null) return diskCache;
-        Context context = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
+        Context context = currentApplication();
+        if (context == null) throw new IOException("Application context unavailable");
         File folder = new File(context.getCacheDir(), "xapps_google_map");
         folder.mkdirs();
         File[] files = folder.listFiles();

@@ -204,7 +204,7 @@ class Texts internal constructor(private val resources: Resources) {
 private val loaded = java.util.concurrent.ConcurrentHashMap<AppLanguage, Texts>()
 
 /** Every screen asks on each recomposition; the strings of a language are read once. */
-fun textsFor(context: Context, language: AppLanguage): Texts = loaded.getOrPut(language) {
+fun textsFor(context: Context, language: AppLanguage): Texts = loaded.computeIfAbsent(language) {
     val app = context.applicationContext ?: context
     val configuration = Configuration(app.resources.configuration).apply {
         setLocale(Locale.forLanguageTag(language.code))

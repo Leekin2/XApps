@@ -45,6 +45,7 @@ final class BatteryLive {
         Method setPersistent = preference.getMethod("setPersistent", boolean.class);
         Method setText = text.getMethod("setText", String.class);
         Method add = group.getMethod("addPreference", preference);
+        Method findPreference = fragment.getMethod("findPreference", CharSequence.class);
         Method screen = fragment.getMethod("getPreferenceScreen");
         Method contextOf = fragment.getMethod("getContext");
         Method added = fragment.getMethod("isAdded");
@@ -54,23 +55,40 @@ final class BatteryLive {
             if (m.getName().equals("setOnPreferenceClickListener") && m.getParameterCount() == 1) setOnClick = m;
         }
         final Method onClick = setOnClick;
+        final Handler main = new Handler(Looper.getMainLooper());
 
-        java.util.WeakHashMap<Object, Runnable> resumeTick = new java.util.WeakHashMap<>();
+        // Values MUST NOT hold strong references to the fragment key (`self`) or its Activity,
+        // otherwise WeakHashMap can never garbage-collect ChargeProtectFragment.
+        java.util.Map<Object, Runnable> resumeTick = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+        java.util.Map<Object, Runnable> pauseTick = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
         try {
             hooks.install(fragment.getMethod("onResume"), chain -> {
                 Object result = chain.proceed();
-                Runnable r = resumeTick.get(chain.getThisObject());
+                Object self = chain.getThisObject();
+                if (!fragment.isInstance(self)) return result;
+                Runnable r = resumeTick.get(self);
                 if (r != null) r.run();
                 return result;
+            });
+        } catch (Throwable ignored) { }
+        try {
+            hooks.install(fragment.getMethod("onPause"), chain -> {
+                Object self = chain.getThisObject();
+                if (fragment.isInstance(self)) {
+                    Runnable r = pauseTick.get(self);
+                    if (r != null) r.run();
+                }
+                return chain.proceed();
             });
         } catch (Throwable ignored) { }
 
         hooks.install(fragment.getMethod("onCreatePreferences", android.os.Bundle.class, String.class), chain -> {
             Object result = chain.proceed();
             Object self = chain.getThisObject();
+            if (!fragment.isInstance(self)) return result;
             Context ctx = (Context) contextOf.invoke(self);
             Object root = screen.invoke(self);
-            if (ctx == null || root == null) return result;
+            if (ctx == null || root == null || findPreference.invoke(self, "xsecurity_battery_live") != null) return result;
             String[] w = words();
             recordToday(ctx);
 
@@ -92,31 +110,47 @@ final class BatteryLive {
             setTitle.invoke(history, w[7]);
             setText.invoke(history, String.valueOf(entries(ctx).size()));
             if (onClick != null && onClick.getParameterTypes()[0].isInterface()) {
+                java.lang.ref.WeakReference<Context> clickCtxRef = new java.lang.ref.WeakReference<>(ctx);
                 Object listener = java.lang.reflect.Proxy.newProxyInstance(loader, new Class<?>[] {onClick.getParameterTypes()[0]}, (proxy, m, args) -> {
                     switch (m.getName()) {
                         case "hashCode": return System.identityHashCode(proxy);
-                        case "equals": return proxy == args[0];
+                        case "equals": return args != null && args.length == 1 && proxy == args[0];
                         case "toString": return "xsecurity_battery_history";
-                        default: showHistory(ctx); return true;
+                        default:
+                            Context c = clickCtxRef.get();
+                            if (c != null) showHistory(c);
+                            return true;
                     }
                 });
                 onClick.invoke(history, listener);
             }
             add.invoke(section, history);
 
-            Handler main = new Handler(Looper.getMainLooper());
+            java.lang.ref.WeakReference<Object> selfRef = new java.lang.ref.WeakReference<>(self);
+            java.lang.ref.WeakReference<Context> ctxRef = new java.lang.ref.WeakReference<>(ctx);
+            @SuppressWarnings("unchecked")
+            java.lang.ref.WeakReference<Object>[] rowRefs = new java.lang.ref.WeakReference[rows.length];
+            for (int i = 0; i < rows.length; i++) rowRefs[i] = new java.lang.ref.WeakReference<>(rows[i]);
             Runnable tick = new Runnable() {
                 @Override public void run() {
                     try {
-                        if (!(Boolean) added.invoke(self) || !(Boolean) resumed.invoke(self)) return;
-                        String[] values = live(ctx, w);
-                        for (int i = 0; i < rows.length; i++) setText.invoke(rows[i], values[i]);
+                        Object f = selfRef.get();
+                        Context c = ctxRef.get();
+                        if (f == null || c == null) return;
+                        if (!(Boolean) added.invoke(f) || !(Boolean) resumed.invoke(f)) return;
+                        String[] values = live(c, w);
+                        for (int i = 0; i < rowRefs.length; i++) {
+                            Object rowObj = rowRefs[i].get();
+                            if (rowObj != null) setText.invoke(rowObj, values[i]);
+                        }
                         main.postDelayed(this, 1000);
                     } catch (Throwable t) {
                         hooks.error("battery live values", t);
                     }
                 }
             };
+            Runnable prevStop = pauseTick.put(self, () -> main.removeCallbacks(tick));
+            if (prevStop != null) prevStop.run();
             resumeTick.put(self, () -> {
                 main.removeCallbacks(tick);
                 main.post(tick);
@@ -140,7 +174,7 @@ final class BatteryLive {
     private static String[] live(Context ctx, String[] w) {
         BatteryManager battery = ctx.getSystemService(BatteryManager.class);
         Intent sticky = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-        long microAmps = battery.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+        long microAmps = battery == null ? 0L : battery.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
         int milliVolts = sticky == null ? 0 : sticky.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
         int status = sticky == null ? 0 : sticky.getIntExtra(BatteryManager.EXTRA_STATUS, 0);
         boolean charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL;
@@ -151,7 +185,7 @@ final class BatteryLive {
         String voltage = String.format(java.util.Locale.getDefault(), "%.3f V", milliVolts / 1000.0);
         String power = String.format(java.util.Locale.getDefault(), "%.2f W", watts);
         String full = "-";
-        if (charging) {
+        if (charging && battery != null) {
             long left = battery.computeChargeTimeRemaining();
             if (left > 0) {
                 long minutes = left / 60_000;
@@ -201,14 +235,18 @@ final class BatteryLive {
     private static void showHistory(Context ctx) {
         List<String[]> list = entries(ctx);
         DateFormat date = DateFormat.getDateInstance(DateFormat.MEDIUM);
-        String[] items = new String[list.size()];
-        for (int i = 0; i < list.size(); i++) {
-            String[] e = list.get(list.size() - 1 - i);
-            long design = Long.parseLong(e[2]);
-            long cap = Long.parseLong(e[1]);
-            String health = design > 0 ? " · %" + Math.round(cap * 100.0 / design) : "";
-            items[i] = date.format(new Date(Long.parseLong(e[0]) * 86_400_000L)) + "\n" + cap + " mAh" + health + " · " + e[3] + " ⟳";
+        List<String> validItems = new ArrayList<>(list.size());
+        for (int i = list.size() - 1; i >= 0; i--) {
+            String[] e = list.get(i);
+            try {
+                long day = Long.parseLong(e[0]);
+                long cap = Long.parseLong(e[1]);
+                long design = Long.parseLong(e[2]);
+                String health = design > 0 ? " · %" + Math.round(cap * 100.0 / design) : "";
+                validItems.add(date.format(new Date(day * 86_400_000L)) + "\n" + cap + " mAh" + health + " · " + e[3] + " ⟳");
+            } catch (NumberFormatException ignored) { }
         }
+        String[] items = validItems.toArray(new String[0]);
         String[] w = words();
         new android.app.AlertDialog.Builder(ctx)
                 .setTitle(w[7])

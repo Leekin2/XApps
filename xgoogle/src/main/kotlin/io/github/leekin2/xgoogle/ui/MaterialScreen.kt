@@ -281,15 +281,16 @@ private fun HomeTab(state: XGoogleState, t: Texts, onSetting: (String, Boolean) 
         is AssistantInfo.App -> t.assistantCurrent(info.label)
     }
     Group(t.groupAssistant) {
-        SettingRow(0, 3, Icons.Rounded.RecordVoiceOver, t.defaultAssistant, assistant, onClick = onAssistant)
-        ToggleRow(t, 1, 3, Icons.Rounded.Mic, t.heyGoogle, if (state.companion == CompanionState.NOT_MOUNTED) t.companionNotMountedHint else t.companion(state.companion),
+        val assistantCount = if (state.googleMountEnabled != null) 4 else 3
+        SettingRow(0, assistantCount, Icons.Rounded.RecordVoiceOver, t.defaultAssistant, assistant, onClick = onAssistant)
+        ToggleRow(t, 1, assistantCount, Icons.Rounded.Mic, t.heyGoogle, if (state.companion == CompanionState.NOT_MOUNTED) t.companionNotMountedHint else t.companion(state.companion),
             checked = state.features[FeaturePolicy.HEY_GOOGLE] == true, enabled = available && !state.busy,
             onChange = { onSetting(FeaturePolicy.HEY_GOOGLE, it) })
-        ToggleRow(t, 2, if (state.googleMountEnabled != null) 4 else 3, Icons.Rounded.PowerSettingsNew, t.powerKey, t.powerKeySummary,
+        ToggleRow(t, 2, assistantCount, Icons.Rounded.PowerSettingsNew, t.powerKey, t.powerKeySummary,
             checked = state.features[FeaturePolicy.POWER_KEY] == true, enabled = available && !state.busy,
             onChange = { onSetting(FeaturePolicy.POWER_KEY, it) })
         state.googleMountEnabled?.let { enabled ->
-            ToggleRow(t, 3, 4, Icons.Rounded.PowerSettingsNew, t.googleMountTitle, t.googleMountSummary,
+            ToggleRow(t, 3, assistantCount, Icons.Rounded.PowerSettingsNew, t.googleMountTitle, t.googleMountSummary,
                 checked = enabled, enabled = !state.googleMountBusy, onChange = onGoogleMount)
         }
     }

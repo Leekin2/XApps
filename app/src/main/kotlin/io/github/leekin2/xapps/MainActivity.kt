@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -27,9 +28,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.HighlightOff
-import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
@@ -70,6 +71,8 @@ import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeController
 import top.yukonga.miuix.kmp.utils.overScrollVertical
+import java.io.OutputStream
+import java.util.concurrent.Executors
 
 /** One XApps part: its switch key, texts, icon and the screen holding its own settings. */
 private class Part(val key: String, val title: Int, val summary: Int, val icon: ImageVector, val color: Color,
@@ -87,58 +90,117 @@ private val PARTS = listOf(
 )
 
 class MainActivity : ComponentActivity() {
+    private companion object {
+        const val TAG = "XApps"
+    }
+
     private var service by mutableStateOf<XposedService?>(null)
     private var switches by mutableStateOf(mapOf<String, Boolean>())
     private var oldInstalled by mutableStateOf(listOf<Part>())
     private var iconHidden by mutableStateOf(false)
+    private var backupBusy by mutableStateOf(false)
+    private var stateGeneration = 0L
+
+    private val worker = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "XApps-main-worker").apply { isDaemon = true }
+    }
 
     // The alias class is under the code namespace.
     private val launcherAlias get() = ComponentName(this, "io.github.leekin2.xapps.Launcher")
 
     private val exportBackup = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri == null) return@registerForActivityResult
-        val current = service ?: return@registerForActivityResult
-        runCatching {
-            val (json, result) = ConfigBackup.exportJson(current)
-            contentResolver.openOutputStream(uri)?.use { out ->
-                out.write(json.toByteArray(Charsets.UTF_8))
-            } ?: error("Cannot open output stream")
-            Toast.makeText(this, getString(R.string.backup_exported, result.entries), Toast.LENGTH_LONG).show()
-        }.onFailure {
-            Toast.makeText(this, getString(R.string.backup_failed), Toast.LENGTH_LONG).show()
+        val current = service
+        if (current == null) {
+            Toast.makeText(this, getString(R.string.not_connected), Toast.LENGTH_SHORT).show()
+            return@registerForActivityResult
+        }
+        if (backupBusy) return@registerForActivityResult
+        backupBusy = true
+        runOnWorker(
+            onRejected = { backupBusy = false }
+        ) {
+            val outcome = runCatching {
+                val (json, result) = ConfigBackup.exportJson(current)
+                openTruncatingOutputStream(uri)?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: error("Cannot open output stream")
+                result
+            }
+            runOnUiThread {
+                if (!isDestroyed) backupBusy = false
+                outcome.onSuccess { result ->
+                    Toast.makeText(applicationContext, getString(R.string.backup_exported, result.entries), Toast.LENGTH_LONG).show()
+                }.onFailure { error ->
+                    Log.w(TAG, "Backup export failed", error)
+                    Toast.makeText(applicationContext, getString(R.string.backup_failed), Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 
     private val importBackup = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@registerForActivityResult
-        val current = service ?: return@registerForActivityResult
-        runCatching {
-            val raw = contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
-                ?: error("Cannot open input stream")
-            val result = ConfigBackup.importJson(current, raw)
-            bind(current)
-            Toast.makeText(this, getString(R.string.backup_restored, result.entries), Toast.LENGTH_LONG).show()
-        }.onFailure {
-            Toast.makeText(this, getString(R.string.backup_invalid), Toast.LENGTH_LONG).show()
+        val current = service
+        if (current == null) {
+            Toast.makeText(this, getString(R.string.not_connected), Toast.LENGTH_SHORT).show()
+            return@registerForActivityResult
+        }
+        if (backupBusy) return@registerForActivityResult
+        backupBusy = true
+        runOnWorker(
+            onRejected = { backupBusy = false }
+        ) {
+            val outcome = runCatching {
+                val raw = contentResolver.openInputStream(uri)?.use { ConfigBackup.readBoundedUtf8(it) }
+                    ?: error("Cannot open input stream")
+                val result = ConfigBackup.importJson(current, raw)
+                result to readSwitches(current)
+            }
+            runOnUiThread {
+                if (!isDestroyed) backupBusy = false
+                outcome.onSuccess { (result, loaded) ->
+                    if (!isDestroyed && service === current) {
+                        stateGeneration++
+                        switches = loaded
+                    }
+                    Toast.makeText(applicationContext, getString(R.string.backup_restored, result.entries), Toast.LENGTH_LONG).show()
+                }.onFailure { error ->
+                    Log.w(TAG, "Backup restore failed", error)
+                    Toast.makeText(applicationContext, getString(R.string.backup_invalid), Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 
     private val listener = object : XposedServiceHelper.OnServiceListener {
-        override fun onServiceBind(value: XposedService) { runOnUiThread { bind(value) } }
-        override fun onServiceDied(value: XposedService) { runOnUiThread { if (service == value) service = null } }
+        override fun onServiceBind(value: XposedService) {
+            runOnUiThread { if (!isDestroyed) bind(value) }
+        }
+        override fun onServiceDied(value: XposedService) {
+            runOnUiThread {
+                if (!isDestroyed && service === value) {
+                    stateGeneration++
+                    service = null
+                }
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        ServiceHub.current()?.let(::bind)
+        // ServiceHub delivers the currently bound service immediately if already connected.
         ServiceHub.register(listener)
         setContent { Theme { Screen() } }
     }
 
     override fun onResume() {
         super.onResume()
-        iconHidden = packageManager.getComponentEnabledSetting(launcherAlias) == PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+        iconHidden = runCatching {
+            packageManager.getComponentEnabledSetting(launcherAlias) == PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+        }.getOrDefault(false)
         // Re-checked on return from an uninstall.
         oldInstalled = PARTS.filter { part ->
             runCatching { packageManager.getPackageInfo(part.oldPackage, 0) }.isSuccess
@@ -152,24 +214,95 @@ class MainActivity : ComponentActivity() {
                 if (hidden) PackageManager.COMPONENT_ENABLED_STATE_DISABLED else PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
                 PackageManager.DONT_KILL_APP)
             iconHidden = hidden
-        }
+        }.onFailure { Log.w(TAG, "Failed to update launcher icon visibility", it) }
     }
 
     override fun onDestroy() {
         ServiceHub.unregister(listener)
+        worker.shutdown()
         super.onDestroy()
     }
 
     private fun bind(value: XposedService) {
         service = value
-        val prefs = runCatching { value.getRemotePreferences(Parts.GROUP) }.getOrNull()
-        switches = PARTS.associate { it.key to (prefs?.getBoolean(it.key, true) ?: true) }
+        val gen = ++stateGeneration
+        runOnWorker {
+            val loaded = readSwitches(value)
+            runOnUiThread {
+                if (!isDestroyed && service === value && stateGeneration == gen) {
+                    switches = loaded
+                }
+            }
+        }
     }
 
     private fun change(key: String, on: Boolean) {
-        val prefs = runCatching { service?.getRemotePreferences(Parts.GROUP) }.getOrNull() ?: return
-        prefs.edit().putBoolean(key, on).apply()
+        val current = service ?: return
+        val previous = switches[key] ?: true
+        val gen = ++stateGeneration
         switches = switches + (key to on)
+        runOnWorker(
+            onRejected = {
+                if (!isDestroyed && stateGeneration == gen) switches = switches + (key to previous)
+            }
+        ) {
+            val saved = runCatching {
+                val prefs: android.content.SharedPreferences? = current.getRemotePreferences(Parts.GROUP)
+                if (prefs == null) return@runCatching false
+                prefs.edit().putBoolean(key, on).commit()
+            }.getOrDefault(false)
+            if (!saved) {
+                runOnUiThread {
+                    if (!isDestroyed && service === current && stateGeneration == gen) {
+                        switches = switches + (key to previous)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun readSwitches(value: XposedService): Map<String, Boolean> {
+        val prefs = runCatching { value.getRemotePreferences(Parts.GROUP) }.getOrNull()
+        return PARTS.associate { part ->
+            val enabled = runCatching { prefs?.getBoolean(part.key, true) ?: true }.getOrDefault(true)
+            part.key to enabled
+        }
+    }
+
+    private fun openTruncatingOutputStream(uri: Uri): OutputStream? =
+        runCatching { contentResolver.openOutputStream(uri, "wt") }
+            .recoverCatching { contentResolver.openOutputStream(uri) }
+            .getOrNull()
+
+    private fun uninstallOldPackage(pkg: String) {
+        val intent = Intent(Intent.ACTION_DELETE, Uri.fromParts("package", pkg, null))
+        runCatching { startActivity(intent) }
+            .onFailure { Log.w(TAG, "Could not launch uninstaller for $pkg", it) }
+    }
+
+    private fun launchExport() {
+        runCatching { exportBackup.launch(ConfigBackup.defaultFileName()) }
+            .onFailure {
+                Log.w(TAG, "Could not launch document creator", it)
+                Toast.makeText(this, getString(R.string.backup_failed), Toast.LENGTH_LONG).show()
+            }
+    }
+
+    private fun launchImport() {
+        runCatching { importBackup.launch(arrayOf("application/json", "*/*")) }
+            .onFailure {
+                Log.w(TAG, "Could not launch document picker", it)
+                Toast.makeText(this, getString(R.string.backup_invalid), Toast.LENGTH_LONG).show()
+            }
+    }
+
+    private fun runOnWorker(onRejected: (() -> Unit)? = null, task: () -> Unit) {
+        try {
+            worker.execute(task)
+        } catch (rejected: Throwable) {
+            Log.w(TAG, "Background task rejected", rejected)
+            onRejected?.invoke()
+        }
     }
 
     @Composable
@@ -189,7 +322,7 @@ class MainActivity : ComponentActivity() {
                         oldInstalled.forEach { part ->
                             ArrowPreference(title = stringResource(part.title), summary = stringResource(R.string.old_summary),
                                 startAction = { Tile(Icons.Rounded.Delete, Color(0xFFE53935)) },
-                                onClick = { startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:" + part.oldPackage))) })
+                                onClick = { uninstallOldPackage(part.oldPackage) })
                         }
                     }
                 }
@@ -203,7 +336,10 @@ class MainActivity : ComponentActivity() {
                                 startAction = { Tile(part.icon, part.color) }, enabled = connected)
                             ArrowPreference(title = stringResource(R.string.open_settings),
                                 startAction = { Tile(Icons.Rounded.Tune, null) }, enabled = on,
-                                onClick = { startActivity(Intent(this@MainActivity, part.settings)) })
+                                onClick = {
+                                    runCatching { startActivity(Intent(this@MainActivity, part.settings)) }
+                                        .onFailure { Log.w(TAG, "Failed opening settings for ${part.key}", it) }
+                                })
                         }
                     }
                 }
@@ -213,13 +349,13 @@ class MainActivity : ComponentActivity() {
                         ArrowPreference(title = stringResource(R.string.backup_export),
                             summary = stringResource(R.string.backup_export_summary),
                             startAction = { Tile(Icons.Rounded.Backup, Color(0xFF00897B)) },
-                            enabled = connected,
-                            onClick = { exportBackup.launch(ConfigBackup.defaultFileName()) })
+                            enabled = connected && !backupBusy,
+                            onClick = ::launchExport)
                         ArrowPreference(title = stringResource(R.string.backup_import),
                             summary = stringResource(R.string.backup_import_summary),
                             startAction = { Tile(Icons.Rounded.Restore, Color(0xFF3949AB)) },
-                            enabled = connected,
-                            onClick = { importBackup.launch(arrayOf("application/json", "*/*")) })
+                            enabled = connected && !backupBusy,
+                            onClick = ::launchImport)
                     }
                 }
                 item(key = "icon") {

@@ -38,7 +38,6 @@ import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PowerSettingsNew
-import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material.icons.rounded.Screenshot
 import androidx.compose.material.icons.rounded.Security
@@ -198,6 +197,7 @@ val SECTIONS = listOf(
         Item(F.FLAG_SECURE, Icons.Rounded.Screenshot),
         Item(F.SCREENSHOT_MAX_QUALITY, Icons.Rounded.Screenshot),
         Item(F.SCREENSHOT_NO_CROP_LIMIT, Icons.Rounded.Crop),
+        Item(F.GALLERY_EDITOR_UNLOCK, Icons.Rounded.Palette),
         Item(F.KASHI_SYSTEM_ALL, Icons.Rounded.Info),
         Item(F.KASHI_ADS_OFF, Icons.Rounded.Block),
         Item(F.APP_INFO, Icons.Rounded.Info),
@@ -293,7 +293,7 @@ data class UiState(
 )
 
 fun featureAvailable(state: UiState, key: String): Boolean =
-    !state.nativeLauncher || key !in setOf(F.HOME_PRESTART, F.HOME_REPORT)
+    !state.nativeLauncher || (key != F.HOME_PRESTART && key != F.HOME_REPORT)
 
 fun featureCanChange(state: UiState, key: String): Boolean =
     state.connected != false && (featureAvailable(state, key) || state.values[key] == true)

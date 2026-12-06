@@ -20,6 +20,9 @@ internal abstract class ModernMethodHook {
         private var resultValue: Any? = null
         private var throwableValue: Throwable? = null
 
+        /** Per-invocation scratch slot shared safely between before and after callbacks. */
+        var extra: Any? = null
+
         internal var returnEarly: Boolean = false
             private set
 

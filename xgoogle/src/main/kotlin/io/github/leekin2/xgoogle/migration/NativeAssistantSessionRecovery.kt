@@ -260,8 +260,8 @@ internal object NativeAssistantSessionRecovery {
         return Proxy.newProxyInstance(callbackClass.classLoader, arrayOf(callbackClass)) { proxy, method, args ->
             when (method.name) {
                 "asBinder" -> binder
-                "onShown" -> onComplete(true)
-                "onFailed" -> onComplete(false)
+                "onShown" -> { onComplete(true); null }
+                "onFailed" -> { onComplete(false); null }
                 "toString" -> "AssistantBridge-NativeAssistantShowCallback"
                 "hashCode" -> System.identityHashCode(proxy)
                 "equals" -> proxy === args?.firstOrNull()

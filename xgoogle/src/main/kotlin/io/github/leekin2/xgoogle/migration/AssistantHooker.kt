@@ -16,6 +16,7 @@ import io.github.leekin2.xgoogle.migration.AssistantRuntime.SETTINGS_PACKAGE
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.log
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.installedHooks
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.systemContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 object AssistantHooker {
     fun hook(packageName: String, classLoader: ClassLoader) {
@@ -33,6 +34,7 @@ object AssistantHooker {
         val key = "$packageName:system-context"
         val cls = XposedHelpers.findClassIfExists("com.android.server.SystemService", classLoader) ?: return
         if (!installedHooks.add(key)) return
+        val captured = AtomicBoolean(false)
         runCatching {
             cls.declaredMethods
                 .filter { method -> method.name == "getContext" }
@@ -42,21 +44,22 @@ object AssistantHooker {
                         handleKey,
                         method,
                         object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        (param.result as? Context)?.let {
-                            systemContext = it
-                            sequenceOf(
-                                param.thisObject?.javaClass?.classLoader,
-                                it.classLoader,
-                                Thread.currentThread().contextClassLoader
-                            ).filterNotNull().distinct().forEach { runtimeClassLoader ->
-                                retrySystemHooks(packageName, runtimeClassLoader)
+                            override fun afterHookedMethod(param: MethodHookParam) {
+                                (param.result as? Context)?.let {
+                                    systemContext = it
+                                    if (!captured.compareAndSet(false, true)) return
+                                    sequenceOf(
+                                        param.thisObject?.javaClass?.classLoader,
+                                        it.classLoader,
+                                        Thread.currentThread().contextClassLoader,
+                                    ).filterNotNull().distinct().forEach { runtimeClassLoader ->
+                                        retrySystemHooks(packageName, runtimeClassLoader)
+                                    }
+                                    // SystemService#getContext is common during boot. It is needed only to
+                                    // capture the first valid context and retry late OEM targets once.
+                                    ModernHookRegistry.unhookPrefix("assistant:system-context:")
+                                }
                             }
-                            // SystemService#getContext is common during boot. It is needed only to
-                            // capture the first valid context and retry late OEM targets once.
-                            ModernHookRegistry.unhookPrefix("assistant:system-context:")
-                        }
-                    }
                         },
                     )
                 }

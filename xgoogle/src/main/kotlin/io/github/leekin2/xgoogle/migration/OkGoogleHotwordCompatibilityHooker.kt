@@ -4,10 +4,14 @@ package io.github.leekin2.xgoogle.migration
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
+import android.os.Process
+import android.os.SystemClock
 import io.github.leekin2.xgoogle.migration.compat.ModernHookRegistry
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook
 import io.github.leekin2.xgoogle.migration.compat.ModernReflect
+import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -24,13 +28,31 @@ internal object OkGoogleHotwordCompatibilityHooker {
         "android.permission.MANAGE_HOTWORD_DETECTION",
     )
 
+    private const val UID_CACHE_TTL_MS = 60_000L
+    private const val MAX_UID_CACHE_SIZE = 512
+
+    private val identityMethods = setOf("getApplicationInfo", "getPackageInfo")
+    private val permissionCheckMethods = setOf("checkPermission", "checkUidPermission")
+
     private val permissionManagerClasses = listOf(
         "com.android.server.pm.permission.PermissionManagerService",
         "com.android.server.pm.permission.PermissionManagerServiceImpl",
         "com.android.server.pm.permission.PermissionManagerService\$PermissionCheckerService",
     )
+    private data class UidEntry(val isGoogle: Boolean, val expiresAtMs: Long)
+    private sealed interface PackageNameAccessor {
+        fun read(value: Any): String?
+        data object None : PackageNameAccessor { override fun read(value: Any): String? = null }
+        class Getter(private val method: Method) : PackageNameAccessor {
+            override fun read(value: Any): String? = runCatching { method.invoke(value) as? String }.getOrNull()
+        }
+        class DirectField(private val field: Field) : PackageNameAccessor {
+            override fun read(value: Any): String? = runCatching { field.get(value) as? String }.getOrNull()
+        }
+    }
     private val installedClasses = ConcurrentHashMap.newKeySet<String>()
-    private val googleUidCache = ConcurrentHashMap<Int, Boolean>()
+    private val googleUidCache = ConcurrentHashMap<Int, UidEntry>()
+    private val packageNameAccessors = ConcurrentHashMap<Class<*>, PackageNameAccessor>()
     private val loggedFirstPackageBypass = AtomicBoolean(false)
     private val loggedFirstUidBypass = AtomicBoolean(false)
     private val loggedIdentityPresentation = AtomicBoolean(false)
@@ -38,10 +60,8 @@ internal object OkGoogleHotwordCompatibilityHooker {
     @Volatile
     private var systemContext: Context? = null
 
-    /** Called in system_server. The preference is intentionally latched until the next reboot. */
+    /** Called in system_server. Installed unconditionally and checked live per hotword permission. */
     fun hookSystemServer(classLoader: ClassLoader?) {
-        if (!isEnabledAtProcessStart()) return
-
         var installedChecks = 0
         permissionManagerClasses.forEach { className ->
             val targetClass = ModernReflect.findClassIfExists(className, classLoader) ?: return@forEach
@@ -69,8 +89,6 @@ internal object OkGoogleHotwordCompatibilityHooker {
 
     /** Google-process view of its own FLAG_SYSTEM bit, without changing package-manager state. */
     fun hookGoogleApp(classLoader: ClassLoader?) {
-        if (!isEnabledAtProcessStart()) return
-
         val packageManagerClass = ModernReflect.findClassIfExists(
             "android.app.ApplicationPackageManager",
             classLoader,
@@ -82,7 +100,8 @@ internal object OkGoogleHotwordCompatibilityHooker {
         packageManagerClass.declaredMethods
             .asSequence()
             .filter { method ->
-                method.name in setOf("getApplicationInfo", "getPackageInfo") &&
+                method.name in identityMethods &&
+                    !Modifier.isAbstract(method.modifiers) &&
                     method.parameterTypes.firstOrNull() == String::class.java &&
                     (ApplicationInfo::class.java.isAssignableFrom(method.returnType) ||
                         PackageInfo::class.java.isAssignableFrom(method.returnType))
@@ -96,6 +115,7 @@ internal object OkGoogleHotwordCompatibilityHooker {
                         callback = object : ModernMethodHook() {
                             override fun afterHookedMethod(param: MethodHookParam) {
                                 if (param.args.firstOrNull() != GOOGLE_APP_PACKAGE) return
+                                if (!isHotwordEnabled()) return
                                 when (val result = param.result) {
                                     is ApplicationInfo -> result.flags = result.flags or ApplicationInfo.FLAG_SYSTEM
                                     is PackageInfo -> result.applicationInfo?.let { info ->
@@ -121,20 +141,22 @@ internal object OkGoogleHotwordCompatibilityHooker {
     }
 
     private fun isPermissionCheckMethod(method: Method): Boolean {
+        if (Modifier.isAbstract(method.modifiers)) return false
         if (method.returnType != Int::class.javaPrimitiveType) return false
-        if (method.name !in setOf("checkPermission", "checkUidPermission")) return false
+        if (method.name !in permissionCheckMethods) return false
         return method.parameterTypes.any { it == String::class.java }
     }
 
     private fun installPermissionCheckHook(classKey: String, method: Method): Boolean {
         val key = "ok-google-permission:$classKey:${method.toGenericString()}"
+        val checkUid = method.name == "checkUidPermission"
         return runCatching {
             ModernHookRegistry.installInterceptor(
                 key = key,
                 executable = method,
                 callback = { chain ->
                     val permission = try {
-                        permissionToBypass(chain.args, chain.thisObject)
+                        permissionToBypass(chain.args, chain.thisObject, checkUid)
                     } catch (error: Throwable) {
                         HookLog.w(TAG, "Hotword permission callback failed", error)
                         null
@@ -148,7 +170,7 @@ internal object OkGoogleHotwordCompatibilityHooker {
         }.getOrDefault(false)
     }
 
-    private fun permissionToBypass(args: List<Any?>, owner: Any?): String? {
+    private fun permissionToBypass(args: List<Any?>, owner: Any?, checkUid: Boolean): String? {
         var permission: String? = null
         for (index in args.indices) {
             val argument = args[index]
@@ -159,6 +181,7 @@ internal object OkGoogleHotwordCompatibilityHooker {
         }
         // Most system permission checks are unrelated; avoid copies and identity lookups.
         if (permission == null) return null
+        if (!isHotwordEnabled()) return null
         rememberSystemContext(owner)
         for (index in args.indices) {
             val argument = args[index]
@@ -175,11 +198,13 @@ internal object OkGoogleHotwordCompatibilityHooker {
                 return permission
             }
         }
-        for (index in args.indices) {
-            val argument = args[index]
-            if (argument is Int && isGoogleUid(argument)) {
-                logFirstUidBypass(permission)
-                return permission
+        if (checkUid) {
+            for (index in args.indices) {
+                val argument = args[index]
+                if (argument is Int && isGoogleUid(argument)) {
+                    logFirstUidBypass(permission)
+                    return permission
+                }
             }
         }
         return null
@@ -213,34 +238,47 @@ internal object OkGoogleHotwordCompatibilityHooker {
     }
 
     private fun isGoogleUid(uid: Int): Boolean {
-        if (uid <= 0) return false
-        // An unavailable boot-time context is unresolved, not a negative package lookup.
-        val context = systemContext ?: return false
-        return googleUidCache.getOrPut(uid) {
-            context.packageManager.getPackagesForUid(uid)?.contains(GOOGLE_APP_PACKAGE) == true
+        if (uid < Process.FIRST_APPLICATION_UID) return false
+        val now = SystemClock.elapsedRealtime()
+        googleUidCache[uid]?.let { entry ->
+            if (now < entry.expiresAtMs) return entry.isGoogle
         }
+        // An unavailable boot-time context or unresolved package list must not be negatively cached.
+        val context = systemContext ?: AssistantRuntime.findSystemContext() ?: return false
+        val packages = runCatching { context.packageManager.getPackagesForUid(uid) }.getOrNull() ?: return false
+        val matches = packages.contains(GOOGLE_APP_PACKAGE)
+        if (googleUidCache.size >= MAX_UID_CACHE_SIZE) googleUidCache.clear()
+        googleUidCache[uid] = UidEntry(matches, now + UID_CACHE_TTL_MS)
+        return matches
     }
 
     private fun hasGooglePackageName(value: Any?): Boolean {
         if (value == null || value is String) return false
-        runCatching {
-            value.javaClass.methods
-                .firstOrNull { it.name == "getPackageName" && it.parameterCount == 0 }
-                ?.invoke(value) as? String
-        }.getOrNull()?.let { return it == GOOGLE_APP_PACKAGE }
-
-        var current: Class<*>? = value.javaClass
-        while (current != null) {
-            val packageName = runCatching {
-                current.getDeclaredField("packageName").also { it.isAccessible = true }.get(value)
-            }.getOrNull() as? String
-            if (packageName != null) return packageName == GOOGLE_APP_PACKAGE
-            current = current.superclass
-        }
-        return false
+        val accessor = packageNameAccessors.computeIfAbsent(value.javaClass, ::resolvePackageNameAccessor)
+        return accessor.read(value) == GOOGLE_APP_PACKAGE
     }
 
-    private fun isEnabledAtProcessStart(): Boolean = runCatching {
+    private fun resolvePackageNameAccessor(cls: Class<*>): PackageNameAccessor {
+        runCatching {
+            cls.methods.firstOrNull { it.name == "getPackageName" && it.parameterCount == 0 }
+        }.getOrNull()?.let { method ->
+            runCatching { method.isAccessible = true }
+            return PackageNameAccessor.Getter(method)
+        }
+        var current: Class<*>? = cls
+        while (current != null) {
+            runCatching { current.getDeclaredField("packageName") }.getOrNull()?.let { field ->
+                if (field.type == String::class.java) {
+                    runCatching { field.isAccessible = true }
+                    return PackageNameAccessor.DirectField(field)
+                }
+            }
+            current = current.superclass
+        }
+        return PackageNameAccessor.None
+    }
+
+    private fun isHotwordEnabled(): Boolean = runCatching {
         LspConfig.isOkGoogleHotwordCompatibilityEnabledXposed()
     }.getOrDefault(false)
 }

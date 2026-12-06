@@ -16,9 +16,14 @@ final class HookInstaller {
 
     HookInstaller(XposedModule module) { this.module = module; }
 
-    int mark() { return handles.size(); }
+    int mark() {
+        synchronized (handles) {
+            return handles.size();
+        }
+    }
 
     XposedInterface.HookHandle untracked(Executable method, XposedInterface.Hooker hooker) {
+        method.setAccessible(true);
         return module.hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(hooker);
     }
 
@@ -37,14 +42,22 @@ final class HookInstaller {
     }
 
     void install(Executable method, XposedInterface.Hooker hooker) {
-        method.setAccessible(true);
-        handles.add(untracked(method, hooker));
+        XposedInterface.HookHandle handle = untracked(method, hooker);
+        synchronized (handles) {
+            handles.add(handle);
+        }
     }
 
     void unhookSince(int firstHandle) {
-        for (int i = handles.size() - 1; i >= firstHandle; i--) {
-            try { handles.get(i).unhook(); } catch (Throwable ignored) { }
-            handles.remove(i);
+        List<XposedInterface.HookHandle> toUnhook = new ArrayList<>();
+        synchronized (handles) {
+            int start = Math.max(0, firstHandle);
+            for (int i = handles.size() - 1; i >= start; i--) {
+                toUnhook.add(handles.remove(i));
+            }
+        }
+        for (XposedInterface.HookHandle handle : toUnhook) {
+            try { handle.unhook(); } catch (Throwable ignored) { }
         }
     }
 

@@ -70,24 +70,22 @@ final class SecurityHooks {
         if (in(here, REMOTE) && Features.enabled(Features.NET_HOTSPOT_KEEP)) run("keep hotspot", () -> new SecurityExtraHooks(hooks, loader).keepHotspot());
         if (in(here, MAIN) && Features.enabled(Features.NET_APP_CONTROLS)) run("per-app network controls", () -> new NetworkControlHooks(hooks, loader).install());
         if (in(here, BOOT) && Features.enabled(Features.SIM_SUCCESS_DIALOG_OFF)) run("SIM verification dialog", this::simSuccessDialog);
-        if (in(here, MAIN | REMOTE) && Features.enabled(Features.POWER_SAVE_BOOT)) {
-            try (DexTargets targets = new DexTargets(loader, apkPath, dataDir)) {
+        boolean needsPowerScan = in(here, MAIN | REMOTE | POWER_PROC)
+                && (Features.enabled(Features.POWER_SAVE_REFRESH) || Features.enabled(Features.POWER_SAVE_BRIGHTNESS));
+        boolean needsBootScan = in(here, MAIN | REMOTE) && Features.enabled(Features.POWER_SAVE_BOOT);
+        boolean needsMainScan = in(here, MAIN | REMOTE | UI);
+        if (!needsPowerScan && !needsBootScan && !needsMainScan) return;
+        // Share one DexTargets instance across all SecurityCenter scans so a cold start opens the 60 MB APK at most once.
+        try (DexTargets targets = new DexTargets(loader, apkPath, dataDir)) {
+            if (needsBootScan) {
                 run("Battery Saver boot preference", () -> new BatterySaverBootHooks(hooks).install(targets));
-            } catch (Throwable failure) {
-                hooks.error("Battery Saver boot scan unavailable; stock behaviour retained", failure);
             }
-        }
-        if (in(here, MAIN | REMOTE | POWER_PROC)) {
-            try (DexTargets targets = new DexTargets(loader, apkPath, dataDir)) {
+            if (needsPowerScan) {
                 SecurityBehaviorHooks behavior = new SecurityBehaviorHooks(hooks);
                 if (Features.enabled(Features.POWER_SAVE_REFRESH)) run("power saver keeps refresh", () -> behavior.keepRefresh(targets));
                 if (Features.enabled(Features.POWER_SAVE_BRIGHTNESS)) run("power saver keeps brightness", () -> behavior.keepBrightness(targets));
-            } catch (Throwable failure) {
-                hooks.error("Power saver scan unavailable; stock behaviour kept", failure);
             }
-        }
-        if (!in(here, MAIN | REMOTE | UI)) return;
-        try (DexTargets targets = new DexTargets(loader, apkPath, dataDir)) {
+            if (!needsMainScan) return;
             if (Features.enabled(Features.GAME_KEEP_ENABLED)) run("Game Turbo stays enabled", () -> new SecurityBehaviorHooks(hooks).keepGameEnabled(targets));
             if (in(here, MAIN | REMOTE) && Features.enabled(Features.CHARGE_PROTECT)) run("charge protection", () -> chargeProtect(targets));
             KashiSecurityHooks kashi = new KashiSecurityHooks(hooks, loader);
@@ -103,11 +101,11 @@ final class SecurityHooks {
             if (in(here, MAIN | REMOTE) && Features.enabled(Features.CHARGE_LIMIT)) run("charge limit " + Features.chargeLimit() + "%", () -> kashi.chargeLimit(targets));
             if (in(here, MAIN) && Features.enabled(Features.FORCE_CN_PERM)) run("China permission editor row", () -> kashi.forceCnPermissions(targets));
             if (Features.enabled(Features.PANEL_GLASS_BLUR)) run("toolbox glass blur", () -> kashi.panelGlassBlur(targets));
-            if (in(here, MAIN | REMOTE) && Features.enabled(Features.DAILY_DATA_LIMIT)) run("daily mobile data limit", () -> DailyDataLimit.hookEnhancedDailyData(hooks, loader));
+            if (in(here, MAIN | REMOTE) && Features.enabled(Features.DAILY_DATA_LIMIT)) run("daily mobile data limit", () -> DailyDataLimit.hookEnhancedDailyData(hooks, loader, in(here, MAIN)));
             if (Features.enabled(Features.GAME_MEDIA)) run("game toolbox media controls", () -> kashi.gameMedia(targets));
             if (Features.enabled(Features.GAME_SESSION_SUMMARY)) run("game session summary", () -> kashi.gameSession(targets));
             if (Features.enabled(Features.GAME_SHADE_BUTTON)) run("game toolbox shade button", () -> kashi.gameShade(targets));
-            if (in(here, MAIN)) KashiSecurityHooks.restoreHeadsUp();
+            if (in(here, MAIN)) KashiSecurityHooks.restoreHeadsUp(hooks);
             if (Features.enabled(Features.VIDEO_NO_HEADSUP)) run("no heads-up during videos", () -> kashi.videoHeadsUp(targets));
             if (in(here, MAIN | UI) && Features.enabled(Features.DOCK)) run("sidebar 50 apps (new)", () -> dockLimitNew(targets));
             if (Features.enabled(Features.GT_HDR)) run("game HDR", () -> alwaysTrue(targets, "gt_hdr", "support_displayfeature_gamemode_HDR"));
@@ -434,27 +432,35 @@ final class SecurityHooks {
      * Shares the APK of any app. The Security app's file provider only reaches /data/app, so the APK
      * is copied under a readable name to its shared cache folder ("security_share") first.
      */
+    private static final android.os.Handler MAIN_HANDLER = new android.os.Handler(android.os.Looper.getMainLooper());
+
     private static void shareApk(android.app.Activity host, String pkg, boolean tr) {
         Context app = host.getApplicationContext();
-        android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
-        android.widget.Toast.makeText(host, tr ? "APK hazırlanıyor…" : "Preparing APK…", android.widget.Toast.LENGTH_SHORT).show();
+        java.lang.ref.WeakReference<android.app.Activity> hostRef = new java.lang.ref.WeakReference<>(host);
+        android.widget.Toast.makeText(app, tr ? "APK hazırlanıyor…" : "Preparing APK…", android.widget.Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             try {
                 android.content.pm.PackageManager pm = app.getPackageManager();
                 android.content.pm.PackageInfo info = pm.getPackageInfo(pkg, 0);
                 String label = String.valueOf(info.applicationInfo.loadLabel(pm)).replaceAll("[^\\p{L}\\p{N}._ -]", "_").trim();
                 if (label.isEmpty()) label = pkg;
-                java.io.File folder = new java.io.File(app.getExternalCacheDir(), "security_share");
+                String ver = info.versionName == null ? "" : info.versionName.replaceAll("[^\\p{L}\\p{N}._ -]", "_").trim();
+                if (ver.isEmpty()) ver = String.valueOf(info.getLongVersionCode());
+                java.io.File extCache = app.getExternalCacheDir();
+                if (extCache == null) throw new java.io.IOException("external cache unavailable");
+                java.io.File folder = new java.io.File(extCache, "security_share");
                 if (!folder.isDirectory() && !folder.mkdirs()) throw new java.io.IOException("no share folder");
                 java.io.File[] old = folder.listFiles();
                 if (old != null) for (java.io.File file : old) if (file.getName().endsWith(".apk")) file.delete();
-                java.io.File copy = new java.io.File(folder, label + "_" + info.versionName + ".apk");
+                java.io.File copy = new java.io.File(folder, label + "_" + ver + ".apk");
                 java.nio.file.Files.copy(new java.io.File(info.applicationInfo.sourceDir).toPath(), copy.toPath(),
                         java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                 android.net.Uri uri = new android.net.Uri.Builder().scheme("content")
                         .authority("com.miui.securitycenter.zman.fileProvider")
                         .encodedPath("/cache/" + android.net.Uri.encode(copy.getName())).build();
-                main.post(() -> {
+                MAIN_HANDLER.post(() -> {
+                    android.app.Activity activity = hostRef.get();
+                    if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
                     try {
                         android.content.Intent send = new android.content.Intent(android.content.Intent.ACTION_SEND);
                         send.setType("application/vnd.android.package-archive");
@@ -463,13 +469,13 @@ final class SecurityHooks {
                         send.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
                         android.content.Intent chooser = android.content.Intent.createChooser(send, null);
                         chooser.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                        host.startActivity(chooser);
+                        activity.startActivity(chooser);
                     } catch (Throwable failure) {
-                        android.widget.Toast.makeText(host, String.valueOf(failure.getMessage()), android.widget.Toast.LENGTH_LONG).show();
+                        android.widget.Toast.makeText(app, String.valueOf(failure.getMessage()), android.widget.Toast.LENGTH_LONG).show();
                     }
                 });
             } catch (Throwable failure) {
-                main.post(() -> android.widget.Toast.makeText(host, (tr ? "Paylaşılamadı: " : "Cannot share: ") + failure.getMessage(),
+                MAIN_HANDLER.post(() -> android.widget.Toast.makeText(app, (tr ? "Paylaşılamadı: " : "Cannot share: ") + failure.getMessage(),
                         android.widget.Toast.LENGTH_LONG).show());
             }
         }, "XSecurity-share").start();
@@ -589,9 +595,9 @@ final class SecurityHooks {
 
     private record HeaderStamp(String packageName, boolean details, boolean buttons) { }
 
-    private final java.util.Map<android.app.Activity, String> headerActions = new java.util.WeakHashMap<>();
-    private final java.util.Map<android.app.Activity, java.lang.ref.WeakReference<Object>> detailFragments = new java.util.WeakHashMap<>();
-    private java.util.function.Consumer<android.app.Activity> refreshDefaultRow = host -> {};
+    private final java.util.Map<android.app.Activity, String> headerActions = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private final java.util.Map<android.app.Activity, java.lang.ref.WeakReference<Object>> detailFragments = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private volatile java.util.function.Consumer<android.app.Activity> refreshDefaultRow = host -> {};
 
     private static void bindAppIcon(android.view.ViewGroup root, android.app.Activity host, String pkg) {
         if (!Features.enabled(Features.APP_ICON_LAUNCH)) return;
@@ -672,8 +678,10 @@ final class SecurityHooks {
                     String path = pm.getApplicationInfo(pkg, 0).sourceDir;
                     dialog(host, tr ? "Uygulama yolu" : "App path", path, tr ? "Kopyala" : "Copy", () -> {
                         android.content.ClipboardManager clip = (android.content.ClipboardManager) host.getSystemService(Context.CLIPBOARD_SERVICE);
-                        clip.setPrimaryClip(android.content.ClipData.newPlainText("path", path));
-                        android.widget.Toast.makeText(host, tr ? "Kopyalandı" : "Copied", android.widget.Toast.LENGTH_SHORT).show();
+                        if (clip != null) {
+                            clip.setPrimaryClip(android.content.ClipData.newPlainText("path", path));
+                            android.widget.Toast.makeText(host, tr ? "Kopyalandı" : "Copied", android.widget.Toast.LENGTH_SHORT).show();
+                        }
                     });
                     break;
                 }
@@ -768,7 +776,7 @@ final class SecurityHooks {
                     try {
                         result = chain.proceed();
                     } finally {
-                        list.addAll(9, rest);
+                        list.addAll(Math.min(9, list.size()), rest);
                     }
                     if (adapterField != null) {
                         Object adapter = adapterField.get(chain.getThisObject());
@@ -927,7 +935,9 @@ final class SecurityHooks {
             module.deoptimize(getValue);
             hooks.install(getValue, chain -> {
                 double value = (double) chain.proceed();
-                while (Math.abs(value) > 50000d) value /= 1000d;
+                if (Double.isFinite(value)) {
+                    while (Math.abs(value) > 50000d) value /= 1000d;
+                }
                 return value;
             });
         } catch (Throwable unavailable) {
@@ -952,15 +962,33 @@ final class SecurityHooks {
         });
     }
 
+    private static volatile Method cachedGetService;
+    private static volatile Method cachedAsInterface;
+    private static volatile Method cachedGetScreenOnTime;
+
     private static long screenOnMillis() {
         try {
-            IBinder binder = (IBinder) Class.forName("android.os.ServiceManager")
-                    .getMethod("getService", String.class).invoke(null, "batterystats");
-            Object stats = Class.forName("com.android.internal.app.IBatteryStats$Stub")
-                    .getMethod("asInterface", IBinder.class).invoke(null, binder);
+            Method getService = cachedGetService;
+            if (getService == null) {
+                getService = Class.forName("android.os.ServiceManager").getMethod("getService", String.class);
+                cachedGetService = getService;
+            }
+            IBinder binder = (IBinder) getService.invoke(null, "batterystats");
+            if (binder == null) return 0;
+            Method asInterface = cachedAsInterface;
+            if (asInterface == null) {
+                asInterface = Class.forName("com.android.internal.app.IBatteryStats$Stub").getMethod("asInterface", IBinder.class);
+                cachedAsInterface = asInterface;
+            }
+            Object stats = asInterface.invoke(null, binder);
+            if (stats == null) return 0;
+            Method getScreenOnTime = cachedGetScreenOnTime;
+            if (getScreenOnTime == null) {
+                getScreenOnTime = stats.getClass().getMethod("getScreenOnTime", long.class, int.class);
+                cachedGetScreenOnTime = getScreenOnTime;
+            }
             // Xiaomi's battery stats service; 0 = since the last full charge. Microseconds.
-            long micros = (long) stats.getClass().getMethod("getScreenOnTime", long.class, int.class)
-                    .invoke(stats, SystemClock.elapsedRealtime() * 1000, 0);
+            long micros = (long) getScreenOnTime.invoke(stats, SystemClock.elapsedRealtime() * 1000, 0);
             return micros / 1000;
         } catch (Throwable unavailable) {
             return 0;
@@ -1012,19 +1040,27 @@ final class SecurityHooks {
             // its rows (health %, temperature, charges today): Cycles, Actual / design capacity.
             Object section = findPreference.invoke(self, "preference_key_category_battery_info");
             if (section == null) {
-                section = newCategory.newInstance(ctx, null);
-                setKey.invoke(section, "xsecurity_battery_health");
-                add.invoke(root, section);
+                section = findPreference.invoke(self, "xsecurity_battery_health");
+                if (section == null) {
+                    section = newCategory.newInstance(ctx, null);
+                    setKey.invoke(section, "xsecurity_battery_health");
+                    add.invoke(root, section);
+                }
             }
             if (cycles >= 0 && findPreference.invoke(self, "reference_cycle_count") == null) {
                 int cyclesTitle = ctx.getResources().getIdentifier("pc_cycle_count_protect_title", "string", ctx.getPackageName());
-                row(ctx, newText, setTitle, setKey, setSelectable, setPersistent, setText, add, section,
-                        cyclesTitle != 0 ? ctx.getString(cyclesTitle) : "Cycles", String.valueOf(cycles));
+                String titleStr = cyclesTitle != 0 ? ctx.getString(cyclesTitle) : "Cycles";
+                if (findPreference.invoke(self, "xsecurity_" + titleStr.hashCode()) == null) {
+                    row(ctx, newText, setTitle, setKey, setSelectable, setPersistent, setText, add, section,
+                            titleStr, String.valueOf(cycles));
+                }
             }
-            if (full > 0) row(ctx, newText, setTitle, setKey, setSelectable, setPersistent, setText, add, section,
-                    "Actual battery capacity", full / 1000 + "mAh");
-            if (design > 0) row(ctx, newText, setTitle, setKey, setSelectable, setPersistent, setText, add, section,
-                    "Battery design capacity", design / 1000 + "mAh");
+            if (full > 0 && findPreference.invoke(self, "xsecurity_" + "Actual battery capacity".hashCode()) == null)
+                row(ctx, newText, setTitle, setKey, setSelectable, setPersistent, setText, add, section,
+                        "Actual battery capacity", full / 1000 + "mAh");
+            if (design > 0 && findPreference.invoke(self, "xsecurity_" + "Battery design capacity".hashCode()) == null)
+                row(ctx, newText, setTitle, setKey, setSelectable, setPersistent, setText, add, section,
+                        "Battery design capacity", design / 1000 + "mAh");
             return result;
         });
     }
@@ -1052,14 +1088,16 @@ final class SecurityHooks {
             Context ctx = (Context) context.invoke(self);
             if (ctx == null) return result;
             Context app = ctx.getApplicationContext();
-            android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+            java.lang.ref.WeakReference<Object> selfRef = new java.lang.ref.WeakReference<>(self);
             new Thread(() -> {
                 int value = batteryHealthValue(app);
                 if (value <= 0 || value > 100) return;
                 Runnable fill = () -> {
+                    Object target = selfRef.get();
+                    if (target == null) return;
                     try {
-                        if (!(Boolean) added.invoke(self)) return;
-                        Object row = findPreference.invoke(self, "reference_battery_health");
+                        if (!(Boolean) added.invoke(target)) return;
+                        Object row = findPreference.invoke(target, "reference_battery_health");
                         if (row == null) return;
                         Object shown = getText.invoke(row);
                         if (shown != null && shown.toString().contains("%")) return;
@@ -1068,8 +1106,8 @@ final class SecurityHooks {
                         hooks.error("battery health percent", failure);
                     }
                 };
-                main.post(fill);
-                main.postDelayed(fill, 1500);
+                MAIN_HANDLER.post(fill);
+                MAIN_HANDLER.postDelayed(fill, 1500);
             }, "XSecurity-health").start();
             return result;
         });
@@ -1136,7 +1174,7 @@ final class SecurityHooks {
         Method getCount = group.getMethod("getPreferenceCount");
         Method getChild = group.getMethod("getPreference", int.class);
         Method activity = fragment.getMethod("getActivity");
-        java.util.Map<Object, Boolean> hidden = new java.util.WeakHashMap<>();
+        java.util.Map<Object, Boolean> hidden = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
         refreshDefaultRow = host -> {
             try {
                 java.lang.ref.WeakReference<Object> reference = detailFragments.get(host);
@@ -1231,12 +1269,72 @@ final class SecurityHooks {
         }
     }
 
-    /** Super resolution / frame insertion (YSRE) and the GPU tuner's support answer. */
-    private void superResolution(DexTargets targets) throws Throwable {
-        alwaysTrue(targets, "gt_ysre", "persist.sys.smartop.support_ysre");
-        for (Method method : targets.named("gt_frame_insert", "isSupportSuperResolutionWithFrameInsert")) {
-            if (method.getReturnType() == boolean.class) hooks.constant(method, true);
+    /** Super resolution / frame insertion (YSRE, FRC, VRS) and Enhanced visuals checks across all Security builds. */
+    private static boolean isSuperResHardwareSupported() {
+        return new java.io.File("/system_ext/bin/gppservice").exists()
+                || new java.io.File("/product/etc/displayconfig/gpp_app_list").exists()
+                || new java.io.File("/system_ext/etc/gpp_app_list").exists()
+                || "true".equals(getSysProp("ro.vendor.display.gppservice.support"))
+                || "true".equals(getSysProp("ro.vendor.gpp.frc.support"))
+                || "true".equals(getSysProp("persist.sys.smartop.support_ysre"))
+                || "true".equals(getSysProp("vendor.display.sr.support"))
+                || !getSysProp("ro.vendor.display.iris").isEmpty()
+                || !getSysProp("ro.vendor.display.d1").isEmpty()
+                || !getSysProp("ro.vendor.display.ic").isEmpty()
+                || !getSysProp("ro.vendor.display.pixelworks").isEmpty()
+                || !getSysProp("persist.vendor.display.memc").isEmpty();
+    }
+
+    private static String getSysProp(String key) {
+        try {
+            Object v = Class.forName("android.os.SystemProperties")
+                    .getMethod("get", String.class, String.class)
+                    .invoke(null, key, "");
+            return v instanceof String ? (String) v : "";
+        } catch (Throwable ignored) {
+            return "";
         }
+    }
+
+    private void superResolution(DexTargets targets) throws Throwable {
+        if (!isSuperResHardwareSupported()) {
+            hooks.info("super resolution skipped: no GPP/SR display hardware detected");
+            return;
+        }
+        int hooked = 0;
+        for (String[] pair : new String[][]{
+                {"gt_ysre", "persist.sys.smartop.support_ysre"},
+                {"gt_frc_feat", "supportFRCFeature"},
+                {"gt_frc_apps", "support_frc_apps"},
+                {"gt_vrs_type", "support_vrs_type"},
+                {"gt_disp_enh", "support_display_enhance"}
+        }) {
+            try { alwaysTrue(targets, pair[0], pair[1]); hooked++; } catch (Throwable ignored) { }
+        }
+        // Only hook SecurityCenter's own feature-check helpers, NEVER Joyose's IGPUTunerInterface
+        // binder methods (isSupportGameEnhancePkg / getPictureEnhanceSupportType /
+        // isSupportSuperResolutionWithFrameInsert / enableSuperResolutionWithFrameInsert /
+        // checkIfSupportFrameInsert): forging those sends unsupported SR/FRC states directly into
+        // the GPU driver, causing games to crash or Joyose to immediately toggle SR back off.
+        for (String name : new String[]{
+                "SupportFrameInsert",
+                "SupportFRC",
+                "SupportFrcApps",
+                "Support_VRS",
+                "SupportVRSAppStatus",
+                "SupportVisionEnhance"
+        }) {
+            try {
+                for (Method method : targets.named("gt_" + name, name)) {
+                    if (method.getReturnType() == boolean.class) {
+                        hooks.constant(method, true);
+                        hooked++;
+                    }
+                }
+            } catch (Throwable ignored) { }
+        }
+        if (hooked == 0) throw new NoSuchMethodException("No super resolution / frame insertion checks found");
+        hooks.info("super resolution / frame insertion hooks: " + hooked);
     }
 
     // --- Privacy and system -------------------------------------------------------------------

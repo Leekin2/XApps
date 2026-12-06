@@ -20,6 +20,7 @@ public final class CompanionInstaller {
      * builds mount module files only through a mount metamodule, and without one nothing shows up.
      */
     private static final String MOUNTED="/proc/1/root/product/etc/permissions/xgoogle-hyperos.xml";
+    private static volatile Integer cachedBundledVersion;
     /**
      * MISSING, DISABLED, PENDING, READY, OUTDATED when the installed one is older than the bundled
      * one, or NOT_MOUNTED when it is installed but its files are not on the system.
@@ -31,16 +32,21 @@ public final class CompanionInstaller {
                 +"if [ -f \"$u/disable\" ] || [ -f \"$u/remove\" ]; then echo DISABLED; else echo PENDING; fi; "
                 +"elif [ ! -f \"$d/module.prop\" ]; then echo $old; "
                 +"elif [ -f \"$d/disable\" ] || [ -f \"$d/remove\" ]; then echo DISABLED; "
-                +"else echo \"READY $(sed -n 's/^versionCode=//p' \"$d/module.prop\") $([ -f "+MOUNTED+" ] && echo mounted)\"; fi",20).trim();
-        String[] last = output.substring(output.lastIndexOf('\n') + 1).trim().split(" ");
+                +"else vc=$(sed -n 's/^versionCode=//p' \"$d/module.prop\" | head -n 1 | tr -d '\\r'); "
+                +"[ -n \"$vc\" ] || vc=unknown; "
+                +"m=$([ -f "+MOUNTED+" ] && echo mounted || echo unmounted); "
+                +"echo \"READY $vc $m\"; fi", 20).trim();
+        String[] last = output.substring(output.lastIndexOf('\n') + 1).trim().split("\\s+");
         String state = last[0];
         if ("OLD".equals(state)) return "OUTDATED";
         if (!java.util.Set.of("MISSING", "DISABLED", "PENDING", "READY").contains(state))
             throw new java.io.IOException("Companion module state unreadable");
-        if ("READY".equals(state) && last.length > 1) {
-            try { if (Integer.parseInt(last[1].trim()) < bundledVersion(context)) return "OUTDATED"; }
-            catch (NumberFormatException unreadable) { /* an unreadable version is not reported as outdated */ }
-            if (last.length < 3) return "NOT_MOUNTED";
+        if ("READY".equals(state)) {
+            if (last.length > 1) {
+                try { if (Integer.parseInt(last[1].trim()) < bundledVersion(context)) return "OUTDATED"; }
+                catch (NumberFormatException unreadable) { /* an unreadable version is not reported as outdated */ }
+            }
+            if (last.length < 3 || !"mounted".equals(last[2])) return "NOT_MOUNTED";
         }
         return state;
     }
@@ -78,24 +84,39 @@ public final class CompanionInstaller {
 
     /** versionCode of the companion module packed into the APK. */
     static int bundledVersion(Context context) throws java.io.IOException {
+        Integer cached = cachedBundledVersion;
+        if (cached != null) return cached;
         try (java.util.zip.ZipInputStream zip = new java.util.zip.ZipInputStream(context.getAssets().open(ASSET))) {
             for (java.util.zip.ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
                 if (!"module.prop".equals(entry.getName())) continue;
-                for (String line : new String(zip.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).split("\n"))
-                    if (line.startsWith("versionCode=")) return Integer.parseInt(line.substring(12).trim());
+                for (String line : new String(zip.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+                    if (line.startsWith("versionCode=")) {
+                        try {
+                            int version = Integer.parseInt(line.substring(12).trim());
+                            cachedBundledVersion = version;
+                            return version;
+                        } catch (NumberFormatException invalid) {
+                            throw new java.io.IOException("Invalid bundled companion version", invalid);
+                        }
+                    }
+                }
             }
         }
         throw new java.io.IOException("Bundled companion version missing");
     }
     public static void install(Context context) throws Exception {
         Path zip=context.getCacheDir().toPath().resolve(ASSET);
-        try (InputStream source=context.getAssets().open(ASSET)) { Files.copy(source,zip,java.nio.file.StandardCopyOption.REPLACE_EXISTING); }
-        String quoted="'"+zip.toString().replace("'","'\\''")+"'";
-        // Some KernelSU-Next / SukiSU builds keep ksud at /data/adb/ksud.
-        run("if [ -x /data/adb/ksu/bin/ksud ]; then /data/adb/ksu/bin/ksud module install "+quoted+"; "
-                +"elif [ -x /data/adb/ksud ]; then /data/adb/ksud module install "+quoted+"; "
-                +"elif [ -x /data/adb/apd ]; then /data/adb/apd module install "+quoted+"; "
-                +"else magisk --install-module "+quoted+"; fi",120);
+        try {
+            try (InputStream source=context.getAssets().open(ASSET)) { Files.copy(source,zip,java.nio.file.StandardCopyOption.REPLACE_EXISTING); }
+            String quoted="'"+zip.toString().replace("'","'\\''")+"'";
+            // Some KernelSU-Next / SukiSU builds keep ksud at /data/adb/ksud.
+            run("if [ -x /data/adb/ksu/bin/ksud ]; then /data/adb/ksu/bin/ksud module install "+quoted+"; "
+                    +"elif [ -x /data/adb/ksud ]; then /data/adb/ksud module install "+quoted+"; "
+                    +"elif [ -x /data/adb/apd ]; then /data/adb/apd module install "+quoted+"; "
+                    +"else magisk --install-module "+quoted+"; fi",120);
+        } finally {
+            try { Files.deleteIfExists(zip); } catch (java.io.IOException ignored) { }
+        }
         // Grant the Google apps their permissions now rather than at the next boot. The module
         // waits in modules_update until then; a failure here must not fail the install.
         try {
@@ -112,11 +133,13 @@ public final class CompanionInstaller {
     public static void applyHyperOsWalletPower(boolean enabled) throws Exception {
         String saved="/data/adb/xgoogle_double_click_power_key";
         if (enabled) run("cur=$(settings get system double_click_power_key); "
-                +"[ \"$cur\" = launch_QAW_wallet ] || echo \"$cur\" > "+saved+" && "
+                +"{ [ \"$cur\" = launch_QAW_wallet ] || printf '%s\\n' \"$cur\" > "+saved+"; } && "
                 +"settings put system double_click_power_key launch_QAW_wallet",20);
-        // Keep the saved choice until it is really back in place.
-        else run("prev=$(cat "+saved+" 2>/dev/null); [ -n \"$prev\" ] && [ \"$prev\" != null ] || prev=none; "
-                +"settings put system double_click_power_key \"$prev\" && rm -f "+saved,20);
+        // Restore only if a backup exists and double-press still points at Wallet, so stock/manual choices stay intact.
+        else run("if [ -f "+saved+" ]; then "
+                +"if [ \"$(settings get system double_click_power_key)\" = launch_QAW_wallet ]; then "
+                +"prev=$(cat "+saved+" 2>/dev/null); [ -n \"$prev\" ] && [ \"$prev\" != null ] || prev=none; "
+                +"settings put system double_click_power_key \"$prev\"; fi; rm -f "+saved+"; fi",20);
     }
     /**
      * HyperOS: the companion routes the nav-handle long press to Google on every boot. While

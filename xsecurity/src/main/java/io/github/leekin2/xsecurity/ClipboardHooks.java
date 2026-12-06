@@ -27,15 +27,22 @@ final class ClipboardHooks {
         Class<?> service = loader.loadClass("com.android.server.clipboard.ClipboardService");
         int hooked = 0;
         for (Method method : service.getDeclaredMethods()) {
-            if (!method.getName().equals("clipboardAccessAllowed")) continue;
+            if (!method.getName().equals("clipboardAccessAllowed") || method.getReturnType() != boolean.class) continue;
+            int pkgIndex = -1;
+            Class<?>[] params = method.getParameterTypes();
+            for (int i = 0; i < params.length; i++) {
+                if (params[i] == String.class) { pkgIndex = i; break; }
+            }
+            if (pkgIndex < 0) continue;
+            final int callingPkgArg = pkgIndex;
             hooks.install(method, chain -> {
                 Object result = chain.proceed();
-                if (Boolean.TRUE.equals(result)) return result;
-                // Arguments: (op, callingPackage, uid, userId, ...); the package is the first String.
-                for (Object arg : chain.getArgs()) {
-                    if (!(arg instanceof String)) continue;
+                if (Boolean.TRUE.equals(result) || !Features.enabled(Features.CLIPBOARD_WHITELIST)) return result;
+                // Arguments: (op, callingPackage, uid, userId, ...); callingPackage is the first String.
+                Object pkg = chain.getArg(callingPkgArg);
+                if (pkg instanceof String name) {
                     Set<String> allowed = Features.stringSet(Features.CLIPBOARD_APPS);
-                    return allowed.contains(arg) ? Boolean.TRUE : result;
+                    if (allowed.contains(name)) return Boolean.TRUE;
                 }
                 return result;
             });

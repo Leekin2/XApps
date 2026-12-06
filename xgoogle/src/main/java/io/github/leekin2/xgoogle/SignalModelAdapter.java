@@ -3,16 +3,17 @@ package io.github.leekin2.xgoogle;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.zip.CRC32;
 
-/** Adapts one verified model without editing the input or persisted data. */
+/**
+ * Adapts a verified TFLite Micro hotword FlatBuffer (TFL3 + trailing CRC32) from legacy
+ * Framer/Window/Pcan custom operator names to Signal* names for ADSP firmwares that expect them.
+ */
 public final class SignalModelAdapter {
     private static byte[] cachedOriginal;
     private static byte[] cachedAdapted;
-    private static final String HASH = "8554a20caff43eb07c93b1162a1c06ee2a9152ef5e86dc39ebd15450e59c71f5";
     private static final Map<String, String> NAMES = Map.of(
         "Framer", "SignalFramer", "Window", "SignalWindow",
         "FftAutoScale", "SignalFftAutoScale", "Rfft", "SignalRfft",
@@ -22,48 +23,78 @@ public final class SignalModelAdapter {
         "Stacker", "SignalStacker", "Pcan", "SignalPCAN");
 
     private static int field(ByteBuffer b, int table, int index) {
+        if (table < 4 || table + 4 > b.limit()) return 0;
         int vt = table - b.getInt(table);
+        if (vt < 0 || vt + 4 + index * 2 + 2 > b.limit()) return 0;
         if (4 + index * 2 >= Short.toUnsignedInt(b.getShort(vt))) return 0;
         int offset = Short.toUnsignedInt(b.getShort(vt + 4 + index * 2));
         return offset == 0 ? 0 : table + offset;
     }
 
     public static synchronized byte[] adapt(byte[] original) throws Exception {
+        if (original == null || original.length < 16) {
+            throw new IllegalArgumentException("Model data is null or too small");
+        }
         // Compare the entire content: length or object identity cannot validate a model.
         if (cachedOriginal != null && Arrays.equals(cachedOriginal, original)) {
             return cachedAdapted.clone();
         }
         original = original.clone();
-        StringBuilder hash = new StringBuilder();
-        for (byte value : MessageDigest.getInstance("SHA-256").digest(original)) {
-            hash.append(Character.forDigit((value & 255) >>> 4, 16));
-            hash.append(Character.forDigit(value & 15, 16));
+        // Verify TFLite FlatBuffer file identifier ("TFL3") and trailing little-endian CRC32.
+        if (original[4] != 'T' || original[5] != 'F' || original[6] != 'L' || original[7] != '3') {
+            throw new IllegalArgumentException("Not a TFL3 FlatBuffer model");
         }
-        if (!HASH.contentEquals(hash)) throw new IllegalArgumentException("Unrecognized model");
         ByteBuffer input = ByteBuffer.wrap(original).order(ByteOrder.LITTLE_ENDIAN);
+        CRC32 verify = new CRC32();
+        verify.update(original, 0, original.length - 4);
+        if ((int) verify.getValue() != input.getInt(original.length - 4)) {
+            throw new IllegalArgumentException("Model CRC32 mismatch");
+        }
+        int root = input.getInt(0);
+        int slot = field(input, root, 1);
+        if (slot == 0 || slot + 4 > original.length) {
+            throw new IllegalArgumentException("Missing operator_codes table");
+        }
+        int vector = slot + input.getInt(slot);
+        if (vector < 0 || vector + 4 > original.length) {
+            throw new IllegalArgumentException("Invalid operator_codes vector");
+        }
+        int count = input.getInt(vector);
+        if (count <= 0 || vector + 4 + (long) count * 4L > original.length) {
+            throw new IllegalArgumentException("Invalid operator_codes count");
+        }
         byte[] copy = Arrays.copyOf(original, original.length + 1024);
         ByteBuffer output = ByteBuffer.wrap(copy).order(ByteOrder.LITTLE_ENDIAN);
-        int slot = field(input, input.getInt(0), 1);
-        int vector = slot + input.getInt(slot);
         int end = original.length;
         int changed = 0;
-        for (int i = 0; i < input.getInt(vector); i++) {
+        for (int i = 0; i < count; i++) {
             int entry = vector + 4 + i * 4;
-            slot = field(input, entry + input.getInt(entry), 1);
-            if (slot == 0) continue;
+            int table = entry + input.getInt(entry);
+            slot = field(input, table, 1);
+            if (slot == 0 || slot + 4 > original.length) continue;
             int string = slot + input.getInt(slot);
-            String name = new String(original, string + 4, input.getInt(string), StandardCharsets.US_ASCII);
+            if (string < 0 || string + 4 > original.length) continue;
+            int strLen = input.getInt(string);
+            if (strLen <= 0 || string + 4 + strLen > original.length) continue;
+            String name = new String(original, string + 4, strLen, StandardCharsets.US_ASCII);
             String replacement = NAMES.get(name);
             if (replacement == null) continue;
             byte[] text = replacement.getBytes(StandardCharsets.US_ASCII);
             end = (end + 3) & ~3;
+            if (end + 4 + text.length + 1 + 8 > copy.length) {
+                copy = Arrays.copyOf(copy, copy.length + 1024);
+                output = ByteBuffer.wrap(copy).order(ByteOrder.LITTLE_ENDIAN);
+            }
             output.putInt(slot, end - slot);
             output.putInt(end, text.length);
             System.arraycopy(text, 0, copy, end + 4, text.length);
             end += 4 + text.length + 1;
             changed++;
         }
-        if (changed != 10) throw new IllegalStateException("Unexpected operator count");
+        if (changed == 0) {
+            // Already uses Signal* operator names or has no legacy signal ops; pass through unchanged.
+            return original;
+        }
         // The DSP checks the final little-endian CRC32 before parsing TFLite.
         // The old trailer is now unreferenced padding inside the FlatBuffer.
         int payloadEnd = (end + 3) & ~3;

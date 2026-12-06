@@ -30,19 +30,24 @@ public final class XSecurityModule extends XposedModule {
         String name = param.getPackageName();
         if (!param.isFirstPackage()) return;
         ApplicationInfo info = param.getApplicationInfo();
+        String sourceDir = info == null ? null : info.sourceDir;
+        String dataDir = info == null ? null : info.dataDir;
+        if (FlagshipAppHooks.handles(name, process)) {
+            new FlagshipAppHooks(hooks, param.getClassLoader()).install(name);
+        }
         if (SECURITY.equals(name)) {
-            new SecurityHooks(hooks, this, param.getClassLoader()).install(info.sourceDir, info.dataDir, process);
+            new SecurityHooks(hooks, this, param.getClassLoader()).install(sourceDir, dataDir, process);
         } else if (POWERKEEPER.equals(name) && (process == null || process.equals(POWERKEEPER))) {
             // Only the main process sets the refresh rate.
             new PowerKeeperHooks(hooks, param.getClassLoader()).install();
         } else if (UPDATER.equals(name) && (process == null || process.equals(UPDATER))) {
-            new UpdaterHooks(hooks, param.getClassLoader()).install(info.sourceDir, info.dataDir);
+            new UpdaterHooks(hooks, param.getClassLoader()).install(sourceDir, dataDir);
         } else if (JOYOSE.equals(name) && (process == null || process.equals(JOYOSE))) {
-            new JoyoseHooks(hooks, param.getClassLoader()).install(info.sourceDir, info.dataDir);
+            new JoyoseHooks(hooks, param.getClassLoader()).install(sourceDir, dataDir);
         } else if (THEMES.equals(name) && (process == null || process.equals(THEMES))) {
-            new ThemeHooks(hooks, param.getClassLoader(), info.sourceDir, info.dataDir).install();
+            new ThemeHooks(hooks, param.getClassLoader(), sourceDir, dataDir).install();
         } else if (GUARD.equals(name) && (process == null || process.equals(GUARD))) {
-            new GuardHooks(hooks, param.getClassLoader()).install(info.sourceDir, info.dataDir);
+            new GuardHooks(hooks, param.getClassLoader()).install(sourceDir, dataDir);
         } else if (SETTINGS.equals(name) && (process == null || process.equals(SETTINGS))) {
             new DarkModeSearchHooks(hooks, param.getClassLoader()).install();
         } else if (SYSTEM_UI.equals(name) && (process == null || process.equals(SYSTEM_UI))) {
@@ -59,11 +64,11 @@ public final class XSecurityModule extends XposedModule {
                 hooks.error("Game Center ad rule unavailable", failure);
             }
         } else if (PrivacyHooks.handles(name)) {
-            new PrivacyHooks(hooks, param.getClassLoader()).install(name, info.sourceDir, info.dataDir);
+            new PrivacyHooks(hooks, param.getClassLoader()).install(name, sourceDir, dataDir);
         } else if ("com.xiaomi.finddevice".equals(name) && (process == null || process.equals(name))) {
-            new FindDeviceHooks(hooks, param.getClassLoader()).install(info.sourceDir, info.dataDir);
+            new FindDeviceHooks(hooks, param.getClassLoader()).install(sourceDir, dataDir);
         } else if ("com.android.mms".equals(name) && (process == null || process.equals(name))) {
-            new MessageHooks(hooks, param.getClassLoader()).install(info.sourceDir, info.dataDir);
+            new MessageHooks(hooks, param.getClassLoader()).install(sourceDir, dataDir);
         } else if ("com.miui.home".equals(name) && (process == null || process.equals(name))) {
             new HomeHooks(hooks, param.getClassLoader()).install();
         } else if ("com.miui.screenshot".equals(name)) {

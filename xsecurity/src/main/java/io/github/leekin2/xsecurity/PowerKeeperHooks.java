@@ -55,9 +55,9 @@ final class PowerKeeperHooks {
             for (Method m : android.provider.Settings.System.class.getDeclaredMethods()) {
                 String n = m.getName();
                 Class<?>[] p = m.getParameterTypes();
-                if ((n.equals("getInt") || n.equals("getIntForUser")) && p.length >= 2 && p[1] == String.class) {
+                if ((n.equals("getInt") || n.equals("getIntForUser")) && m.getReturnType() == int.class && p.length >= 2 && p[1] == String.class) {
                     hooks.install(m, chain -> THERMAL_LIMIT.equals(chain.getArg(1)) ? (Object) 0 : chain.proceed());
-                } else if ((n.equals("putInt") || n.equals("putIntForUser")) && p.length >= 2 && p[1] == String.class) {
+                } else if ((n.equals("putInt") || n.equals("putIntForUser")) && m.getReturnType() == boolean.class && p.length >= 2 && p[1] == String.class) {
                     hooks.install(m, chain -> THERMAL_LIMIT.equals(chain.getArg(1)) ? (Object) true : chain.proceed());
                 }
             }
@@ -121,11 +121,19 @@ final class PowerKeeperHooks {
      */
     private void noRefreshChanges() throws Throwable {
         Class<?> display = Class.forName(DISPLAY, false, loader);
-        hooks.install(display.getDeclaredMethod("setScreenEffect", String.class, int.class, int.class), chain -> null);
-        hooks.install(display.getDeclaredMethod("setScreenEffect", int.class, int.class), chain -> null);
-        hooks.install(display.getDeclaredMethod("setScreenEffectInternal", int.class, int.class, String.class), chain -> null);
-        Class<?> foreground = Class.forName("miui.process.ForegroundInfo", false, loader);
-        hooks.install(Class.forName(DFPS, false, loader).getDeclaredMethod("onForegroundChanged", foreground), chain -> null);
+        int hooked = 0;
+        try { hooks.install(display.getDeclaredMethod("setScreenEffect", String.class, int.class, int.class), chain -> null); hooked++; }
+        catch (NoSuchMethodException ignored) { }
+        try { hooks.install(display.getDeclaredMethod("setScreenEffect", int.class, int.class), chain -> null); hooked++; }
+        catch (NoSuchMethodException ignored) { }
+        try { hooks.install(display.getDeclaredMethod("setScreenEffectInternal", int.class, int.class, String.class), chain -> null); hooked++; }
+        catch (NoSuchMethodException ignored) { }
+        try {
+            Class<?> foreground = Class.forName("miui.process.ForegroundInfo", false, loader);
+            hooks.install(Class.forName(DFPS, false, loader).getDeclaredMethod("onForegroundChanged", foreground), chain -> null);
+            hooked++;
+        } catch (ReflectiveOperationException ignored) { }
+        if (hooked == 0) throw new NoSuchMethodException("No PowerKeeper refresh rate methods found");
     }
 
     /** Dialing *#*#76937#*#* opens PowerKeeper's cloud settings page on stable builds too. */
@@ -134,11 +142,15 @@ final class PowerKeeperHooks {
         hooks.install(receive, chain -> {
             Context context = (Context) chain.getArg(0);
             Intent intent = (Intent) chain.getArg(1);
-            if (intent == null || !"android.provider.Telephony.SECRET_CODE".equals(intent.getAction())
+            if (context == null || intent == null || !"android.provider.Telephony.SECRET_CODE".equals(intent.getAction())
                     || intent.getData() == null || !"76937".equals(intent.getData().getHost())) return chain.proceed();
-            Intent open = new Intent().setClassName(context, CLOUD_INFO)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("caller", "contacts");
-            context.startActivity(open);
+            try {
+                Intent open = new Intent().setClassName(context, CLOUD_INFO)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("caller", "contacts");
+                context.startActivity(open);
+            } catch (Throwable failure) {
+                hooks.error("PowerKeeper hidden menu launch failed", failure);
+            }
             return null;
         });
     }

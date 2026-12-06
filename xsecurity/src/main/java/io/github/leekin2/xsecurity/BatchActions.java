@@ -62,7 +62,8 @@ final class BatchActions {
         // Only apps the user installed: no system app (updated or not), and never the current
         // home screen or keyboard, which would leave the phone without a launcher or a keyboard.
         java.util.Set<String> keep = new java.util.HashSet<>(java.util.Arrays.asList(
-                "android", "com.android.systemui", "com.google.android.gms", "com.android.vending", "com.android.phone"));
+                "android", "com.android.systemui", "com.google.android.gms", "com.android.vending", "com.android.phone",
+                "io.github.leekin2.xapps", "io.github.leekin2.xsecurity"));
         try {
             android.content.pm.ResolveInfo home = pm.resolveActivity(new android.content.Intent(android.content.Intent.ACTION_MAIN)
                     .addCategory(android.content.Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY);
@@ -115,17 +116,42 @@ final class BatchActions {
                 .show();
     }
 
+    private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
+
     private void run(Activity activity, List<String> chosen, int which) {
         Context context = activity.getApplicationContext();
         new Thread(() -> {
             int ok = 0;
+            Object am = which == 0 ? context.getSystemService(Context.ACTIVITY_SERVICE) : null;
+            Method stopMethod = null;
+            Method clearMethod = null;
+            PackageManager pm = context.getPackageManager();
+            try {
+                if (which == 0 && am != null) stopMethod = am.getClass().getMethod("forceStopPackage", String.class);
+                else if (which == 1) {
+                    Class<?> observer = Class.forName("android.content.pm.IPackageDataObserver");
+                    clearMethod = pm.getClass().getMethod("deleteApplicationCacheFiles", String.class, observer);
+                }
+            } catch (Throwable t) {
+                hooks.error("batch action reflection", t);
+            }
             for (String pkg : chosen) {
                 try {
                     switch (which) {
-                        case 0: forceStop(context, pkg); break;
-                        case 1: clearCache(context, pkg); break;
-                        case 2: context.getPackageManager().setApplicationEnabledSetting(pkg, PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER, 0); break;
-                        default: context.getPackageManager().setApplicationEnabledSetting(pkg, PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, 0); break;
+                        case 0:
+                            if (am == null || stopMethod == null) throw new IllegalStateException("ActivityManager unavailable");
+                            stopMethod.invoke(am, pkg);
+                            break;
+                        case 1:
+                            if (clearMethod == null) throw new IllegalStateException("Cache clear unavailable");
+                            clearMethod.invoke(pm, pkg, null);
+                            break;
+                        case 2:
+                            pm.setApplicationEnabledSetting(pkg, PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER, 0);
+                            break;
+                        default:
+                            pm.setApplicationEnabledSetting(pkg, PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, 0);
+                            break;
                     }
                     ok++;
                 } catch (Throwable t) {
@@ -133,20 +159,8 @@ final class BatchActions {
                 }
             }
             int done = ok;
-            activity.runOnUiThread(() -> Toast.makeText(activity, String.format(words()[8], done, chosen.size()), Toast.LENGTH_LONG).show());
-        }).start();
-    }
-
-    private static void forceStop(Context context, String pkg) throws Exception {
-        Object am = context.getSystemService(Context.ACTIVITY_SERVICE);
-        Method stop = am.getClass().getMethod("forceStopPackage", String.class);
-        stop.invoke(am, pkg);
-    }
-
-    private static void clearCache(Context context, String pkg) throws Exception {
-        PackageManager pm = context.getPackageManager();
-        Class<?> observer = Class.forName("android.content.pm.IPackageDataObserver");
-        Method clear = pm.getClass().getMethod("deleteApplicationCacheFiles", String.class, observer);
-        clear.invoke(pm, pkg, null);
+            String message = String.format(words()[8], done, chosen.size());
+            MAIN.post(() -> Toast.makeText(context, message, Toast.LENGTH_LONG).show());
+        }, "XSecurity-batch").start();
     }
 }

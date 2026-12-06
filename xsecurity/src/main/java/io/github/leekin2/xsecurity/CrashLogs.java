@@ -40,6 +40,7 @@ final class CrashLogs {
         Method setSummary = preference.getMethod("setSummary", CharSequence.class);
         Method setKey = preference.getMethod("setKey", String.class);
         Method add = group.getMethod("addPreference", preference);
+        Method findPreference = fragment.getMethod("findPreference", CharSequence.class);
         Method screen = fragment.getMethod("getPreferenceScreen");
         Method contextOf = fragment.getMethod("getContext");
         Method setOnClick = null;
@@ -48,21 +49,23 @@ final class CrashLogs {
         }
         if (setOnClick == null || !setOnClick.getParameterTypes()[0].isInterface()) throw new NoSuchMethodException("Preference click listener");
         final Method onClick = setOnClick;
+        final java.lang.reflect.Constructor<?> newText = text.getConstructor(Context.class);
         hooks.install(fragment.getMethod("onCreatePreferences", android.os.Bundle.class, String.class), chain -> {
             Object result = chain.proceed();
             Object self = chain.getThisObject();
+            if (!fragment.isInstance(self)) return result;
             Context ctx = (Context) contextOf.invoke(self);
             Object root = screen.invoke(self);
-            if (ctx == null || root == null) return result;
+            if (ctx == null || root == null || findPreference.invoke(self, "xsecurity_crash_logs") != null) return result;
             String[] w = words();
-            Object row = text.getConstructor(Context.class).newInstance(ctx);
+            Object row = newText.newInstance(ctx);
             setKey.invoke(row, "xsecurity_crash_logs");
             setTitle.invoke(row, w[0]);
             setSummary.invoke(row, w[1]);
             Object listener = java.lang.reflect.Proxy.newProxyInstance(loader, new Class<?>[] {onClick.getParameterTypes()[0]}, (proxy, m, args) -> {
                 switch (m.getName()) {
                     case "hashCode": return System.identityHashCode(proxy);
-                    case "equals": return proxy == args[0];
+                    case "equals": return args != null && args.length == 1 && proxy == args[0];
                     case "toString": return "xsecurity_crash_logs";
                     default: categories(ctx); return true;
                 }
@@ -103,8 +106,20 @@ final class CrashLogs {
         });
     }
 
+    private static boolean alive(Context ctx) {
+        if (ctx == null) return false;
+        Context c = ctx;
+        while (c instanceof android.content.ContextWrapper) {
+            if (c instanceof android.app.Activity a) return !a.isFinishing() && !a.isDestroyed();
+            c = ((android.content.ContextWrapper) c).getBaseContext();
+        }
+        return true;
+    }
+
     private static void categories(Context ctx) {
         String[] w = words();
+        Context app = ctx.getApplicationContext();
+        java.lang.ref.WeakReference<Context> ctxRef = new java.lang.ref.WeakReference<>(ctx);
         // Reading the system's crash store can take a while: off the main thread.
         new Thread(() -> {
             String[][] tags = {USER, SYSTEM, BOOT};
@@ -112,15 +127,19 @@ final class CrashLogs {
             List<List<Entry>> lists = new ArrayList<>();
             for (int i = 0; i < 3; i++) {
                 List<Entry> list;
-                try { list = read(ctx, tags[i]); } catch (Throwable t) { list = new ArrayList<>(); }
+                try { list = read(app, tags[i]); } catch (Throwable t) { list = new ArrayList<>(); }
                 lists.add(list);
                 items[i] = w[2 + i] + " (" + list.size() + ")";
             }
-            onMain(() -> new AlertDialog.Builder(ctx)
-                    .setTitle(w[0])
-                    .setItems(items, (d, which) -> list(ctx, w[2 + which], lists.get(which)))
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .show());
+            onMain(() -> {
+                Context target = ctxRef.get();
+                if (!alive(target)) return;
+                new AlertDialog.Builder(target)
+                        .setTitle(w[0])
+                        .setItems(items, (d, which) -> list(target, w[2 + which], lists.get(which)))
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show();
+            });
         }, "XSecurity crash logs").start();
     }
 
@@ -208,8 +227,11 @@ final class CrashLogs {
                 .setView(scroll)
                 .setPositiveButton(w[7], (d, x) -> {
                     try {
-                        ctx.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText(entry.tag, text));
-                        Toast.makeText(ctx, "✓", Toast.LENGTH_SHORT).show();
+                        ClipboardManager cm = ctx.getSystemService(ClipboardManager.class);
+                        if (cm != null) {
+                            cm.setPrimaryClip(ClipData.newPlainText(entry.tag, text));
+                            Toast.makeText(ctx, "✓", Toast.LENGTH_SHORT).show();
+                        }
                     } catch (Throwable ignored) {
                     }
                 })

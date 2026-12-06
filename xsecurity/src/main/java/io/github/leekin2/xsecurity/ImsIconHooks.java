@@ -54,17 +54,27 @@ final class ImsIconHooks {
         Method type = policy.getDeclaredMethod("getStatusBarVolteType", int.class);
         type.setAccessible(true);
         Field context = field(policy, "mContext");
+        final Field[] resFields = new Field[2];
         hooks.install(config, chain -> {
             Object result = chain.proceed();
             if (result == null) return null;
+            Context ctx = (Context) context.get(chain.getThisObject());
+            if (ctx == null) return result;
             int slot = (Integer) chain.getArg(0);
             int kind = (Integer) type.invoke(chain.getThisObject(), slot);
-            Context ctx = (Context) context.get(chain.getThisObject());
             int volte = drawable(ctx, volteName(kind));
             int vonr = drawable(ctx, kind == 1 || kind == 2 ? "stat_sys_signal_vonr_no_frame" : "stat_sys_signal_vonr");
             if (volte != 0 && vonr != 0) {
-                field(result.getClass(), "volteResId").setInt(result, volte);
-                field(result.getClass(), "vonrResId").setInt(result, vonr);
+                Field volteField = resFields[0];
+                Field vonrField = resFields[1];
+                if (volteField == null || vonrField == null) {
+                    volteField = field(result.getClass(), "volteResId");
+                    vonrField = field(result.getClass(), "vonrResId");
+                    resFields[0] = volteField;
+                    resFields[1] = vonrField;
+                }
+                volteField.setInt(result, volte);
+                vonrField.setInt(result, vonr);
             }
             return result;
         });
