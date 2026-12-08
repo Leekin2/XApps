@@ -13,6 +13,7 @@ import org.json.JSONObject;
 /** Reads the latest GitHub release of XApps; only runs when the user taps "Check for updates". */
 final class UpdateChecker {
     static final String RELEASES = "https://github.com/Leekin2/XApps/releases/latest";
+    private static final String RELEASE_PATH_PREFIX = "/Leekin2/XApps/releases/";
     private static final String API = "https://api.github.com/repos/Leekin2/XApps/releases/latest";
     private static final int MAX_BODY_BYTES = 256 * 1024;
 
@@ -32,13 +33,37 @@ final class UpdateChecker {
             JSONObject release = new JSONObject(body);
             String tag = release.getString("tag_name").replaceFirst("^[vV]", "");
             String url = release.isNull("html_url") ? RELEASES : release.optString("html_url", RELEASES);
-            if (url == null || !url.startsWith("https://")) url = RELEASES;
+            if (!isValidReleaseUrl(url)) url = RELEASES;
             return new Release(tag, url);
         } catch (org.json.JSONException invalid) {
             throw new IOException(invalid);
         } finally {
             connection.disconnect();
         }
+    }
+
+    static boolean isValidReleaseUrl(String url) {
+        if (url == null) return false;
+        try {
+            URI uri = URI.create(url).normalize();
+            String rawPath = uri.getRawPath();
+            String path = uri.getPath();
+            return "https".equalsIgnoreCase(uri.getScheme())
+                    && "github.com".equalsIgnoreCase(uri.getHost())
+                    && uri.getUserInfo() == null
+                    && uri.getPort() == -1
+                    && rawPath != null
+                    && rawPath.startsWith(RELEASE_PATH_PREFIX)
+                    && path != null
+                    && path.startsWith(RELEASE_PATH_PREFIX)
+                    && !hasDotDotSegment(path);
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    private static boolean hasDotDotSegment(String path) {
+        return "/..".equals(path) || path.endsWith("/..") || path.contains("/../");
     }
 
     private static String readBounded(InputStream input) throws IOException {
@@ -53,19 +78,90 @@ final class UpdateChecker {
         return new String(out.toByteArray(), StandardCharsets.UTF_8);
     }
 
-    /** Compares dotted versions numerically ("1.2.10" is newer than "1.2.9"). */
+    /**
+     * Compares SemVer versions ("1.2.10" > "1.2.9", "1.0.8" > "1.0.8-beta1",
+     * "1.0.8-beta2" > "1.0.8-beta1"). Build metadata after '+' is ignored.
+     */
     static boolean isNewer(String candidate, String current) {
         if (candidate == null || current == null) return false;
-        List<String> a = numericParts(candidate);
-        List<String> b = numericParts(current);
-        int max = Math.max(a.size(), b.size());
+        ParsedVersion a = parseVersion(candidate);
+        ParsedVersion b = parseVersion(current);
+        int max = Math.max(a.core.size(), b.core.size());
         for (int i = 0; i < max; i++) {
-            String x = i < a.size() ? a.get(i) : "0";
-            String y = i < b.size() ? b.get(i) : "0";
+            String x = i < a.core.size() ? a.core.get(i) : "0";
+            String y = i < b.core.size() ? b.core.get(i) : "0";
             int cmp = compareUnsignedDigits(x, y);
             if (cmp != 0) return cmp > 0;
         }
-        return false;
+        if (a.preRelease == null && b.preRelease == null) return false;
+        if (a.preRelease == null) return true;
+        if (b.preRelease == null) return false;
+        return comparePreRelease(a.preRelease, b.preRelease) > 0;
+    }
+
+    private record ParsedVersion(List<String> core, String preRelease) { }
+
+    private static ParsedVersion parseVersion(String raw) {
+        String s = raw.trim();
+        if (!s.isEmpty() && (s.charAt(0) == 'v' || s.charAt(0) == 'V')) {
+            s = s.substring(1);
+        }
+        int plus = s.indexOf('+');
+        if (plus >= 0) s = s.substring(0, plus);
+        int dash = s.indexOf('-');
+        String coreStr = dash >= 0 ? s.substring(0, dash) : s;
+        String pre = (dash >= 0 && dash + 1 < s.length()) ? s.substring(dash + 1) : null;
+        return new ParsedVersion(numericParts(coreStr), pre);
+    }
+
+    private static int comparePreRelease(String a, String b) {
+        String[] partsA = a.split("\\.");
+        String[] partsB = b.split("\\.");
+        int min = Math.min(partsA.length, partsB.length);
+        for (int i = 0; i < min; i++) {
+            int cmp = comparePreIdentifier(partsA[i], partsB[i]);
+            if (cmp != 0) return cmp;
+        }
+        return Integer.compare(partsA.length, partsB.length);
+    }
+
+    private static int comparePreIdentifier(String a, String b) {
+        boolean aNum = isAllAsciiDigits(a);
+        boolean bNum = isAllAsciiDigits(b);
+        if (aNum && bNum) return compareUnsignedDigits(stripLeadingZeros(a), stripLeadingZeros(b));
+        if (aNum) return -1;
+        if (bNum) return 1;
+        // Natural comparison for alphanumeric pre-release identifiers (e.g. beta2 < beta10 < rc1).
+        int i = 0, j = 0;
+        while (i < a.length() && j < b.length()) {
+            char ca = a.charAt(i), cb = b.charAt(j);
+            if (isAsciiDigit(ca) && isAsciiDigit(cb)) {
+                int sa = i, sb = j;
+                while (i < a.length() && isAsciiDigit(a.charAt(i))) i++;
+                while (j < b.length() && isAsciiDigit(b.charAt(j))) j++;
+                int cmp = compareUnsignedDigits(stripLeadingZeros(a.substring(sa, i)), stripLeadingZeros(b.substring(sb, j)));
+                if (cmp != 0) return cmp;
+            } else {
+                if (ca != cb) return Character.compare(ca, cb);
+                i++;
+                j++;
+            }
+        }
+        return Integer.compare(a.length() - i, b.length() - j);
+    }
+
+    private static boolean isAllAsciiDigits(String s) {
+        if (s.isEmpty()) return false;
+        for (int i = 0; i < s.length(); i++) {
+            if (!isAsciiDigit(s.charAt(i))) return false;
+        }
+        return true;
+    }
+
+    private static String stripLeadingZeros(String s) {
+        int i = 0;
+        while (i < s.length() - 1 && s.charAt(i) == '0') i++;
+        return s.substring(i);
     }
 
     private static List<String> numericParts(String version) {
@@ -77,9 +173,7 @@ final class UpdateChecker {
             int start = i;
             while (i < length && isAsciiDigit(version.charAt(i))) i++;
             if (i > start) {
-                int firstNonZero = start;
-                while (firstNonZero < i - 1 && version.charAt(firstNonZero) == '0') firstNonZero++;
-                parts.add(version.substring(firstNonZero, i));
+                parts.add(stripLeadingZeros(version.substring(start, i)));
             }
         }
         return parts;

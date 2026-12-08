@@ -13,6 +13,8 @@
     <string name="assistant_tap">Sistemdeki seçimi görmek için dokunun</string>
     <string name="assistant_current">Geçerli dijital asistan: %1$s</string>
     <string name="hey_google">Hey Google\'ı aç</string>
+    <string name="hey_google_dsp">Ekran kapalı Hey Google (Donanım DSP)</string>
+    <string name="hey_google_dsp_summary">Ekran kapalıyken Qualcomm ADSP ile dinler. Cihazınız tetiklemiyorsa kapatıp yazılımsal (ekran açık) moda geçebilirsiniz</string>
     <string name="lens">Google Lens</string>
     <string name="lens_summary">Lens\'in Çin ROM\'unda eksik kalan özelliklerini açar</string>
     <string name="live_translate">Canlı çeviri</string>
@@ -157,8 +159,8 @@
     <string name="earthquake_summary">Yakında deprem algılanınca uyarır. HyperOS Çin ROM\'unun Ayarlar\'ında bu menü yok</string>
     <string name="err_earthquake">Deprem uyarıları açılamadı. Google Play Hizmetleri\'ni güncelleyip tekrar deneyin.</string>
     <string name="err_restore">Geri yükleme ekranı açılamadı. Android Switch\'i güncelleyip tekrar deneyin.</string>
-    <string name="photos_unlimited">Sınırsız Google Fotoğraflar yedeği</string>
-    <string name="photos_unlimited_summary">Google Fotoğraflar\'a telefon 2016 Pixel gibi görünür; yeni yedeklenen fotoğraf ve videolar depolama alanınızdan düşmez</string>
+    <string name="photos_unlimited">Sınırsız Google Fotoğraflar ve araçlar</string>
+    <string name="photos_unlimited_summary">Sınırsız Orijinal Kalite veya Depolama Tasarrufu yedeği ile Google Fotoğraflar profil menüsünde Kitaplık Yöneticisi (Akıllı Filtre, Kopya Bulucu, Dışa Aktarma, Depolama Kurtarma) ve Tanılama</string>
     <string name="photos_dcim">Kamera klasörü yedeğini seçebilme</string>
     <string name="photos_dcim_summary">Google Fotoğraflar Kamera ve diğer DCIM klasörlerini zorla yedeklemez; her klasörün yedeğini kendiniz açıp kapatırsınız. Yeni kurulumda hiçbir klasör yedeklenmez</string>
     <string name="power_key">Güç tuşu → Google asistanı</string>
@@ -170,4 +172,5 @@
     <string name="google_mount_title">Google sistem uygulaması</string>
     <string name="google_mount_summary">XApps’in yönettiği Google kopyasını sistem uygulaması olarak yükle. Değişiklik yeniden başlatınca uygulanır.</string>
     <string name="google_mount_error">Google sistem uygulaması ayarı değiştirilemedi.</string>
+    <string name="dsp_reboot_hint">Donanım DSP Hey Google için telefonunuzu yeniden başlatın</string>
 </resources>

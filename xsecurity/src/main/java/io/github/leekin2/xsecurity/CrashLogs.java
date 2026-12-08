@@ -2,9 +2,11 @@ package io.github.leekin2.xsecurity;
 
 import android.app.AlertDialog;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.os.DropBoxManager;
+import android.os.PersistableBundle;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.lang.reflect.Method;
@@ -149,12 +151,13 @@ final class CrashLogs {
         if (box == null) return out;
         for (String tag : tags) {
             long time = 0;
-            DropBoxManager.Entry e;
-            while ((e = box.getNextEntry(tag, time)) != null) {
-                time = e.getTimeMillis();
-                String head = e.getText(400);
-                e.close();
-                out.add(new Entry(tag, time, head == null ? "" : head));
+            while (true) {
+                try (DropBoxManager.Entry e = box.getNextEntry(tag, time)) {
+                    if (e == null) break;
+                    time = e.getTimeMillis();
+                    String head = e.getText(400);
+                    out.add(new Entry(tag, time, head == null ? "" : head));
+                }
             }
         }
         out.sort((a, b) -> Long.compare(b.time, a.time));
@@ -196,9 +199,11 @@ final class CrashLogs {
             String body = null;
             try {
                 DropBoxManager box = ctx.getSystemService(DropBoxManager.class);
-                DropBoxManager.Entry e = box == null ? null : box.getNextEntry(entry.tag, entry.time - 1);
-                if (e != null && e.getTimeMillis() == entry.time) body = e.getText(256 * 1024);
-                if (e != null) e.close();
+                if (box != null) {
+                    try (DropBoxManager.Entry e = box.getNextEntry(entry.tag, entry.time - 1)) {
+                        if (e != null && e.getTimeMillis() == entry.time) body = e.getText(256 * 1024);
+                    }
+                }
             } catch (Throwable ignored) {
             }
             String found = body;
@@ -229,7 +234,11 @@ final class CrashLogs {
                     try {
                         ClipboardManager cm = ctx.getSystemService(ClipboardManager.class);
                         if (cm != null) {
-                            cm.setPrimaryClip(ClipData.newPlainText(entry.tag, text));
+                            ClipData clip = ClipData.newPlainText(entry.tag, text);
+                            PersistableBundle extras = new PersistableBundle();
+                            extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+                            clip.getDescription().setExtras(extras);
+                            cm.setPrimaryClip(clip);
                             Toast.makeText(ctx, "✓", Toast.LENGTH_SHORT).show();
                         }
                     } catch (Throwable ignored) {

@@ -23,6 +23,7 @@ final class PowerKeeperHooks {
     private static final String THERMAL_LIMIT = "thermal_limit_refresh_rate";
     /** PowerKeeper's SchedAssi lifts surfaceflinger and system_server scheduling on supported devices. */
     private static final String TASK_BOOST = "persist.sys.schedassi.keytaskboost";
+    private static final ThreadLocal<Boolean> CLEARING_THERMAL_LIMIT = new ThreadLocal<>();
     private final Hooks hooks;
     private final ClassLoader loader;
 
@@ -42,12 +43,22 @@ final class PowerKeeperHooks {
         if (Features.enabled(Features.FPS_THERMAL_OFF)) run("Thermal refresh rate drop off", () -> {
             Method code = Class.forName(THERMAL, false, loader).getDeclaredMethod("getDisplayCtrlCode");
             hooks.constant(code, 0);
-            // Clear a cap written before the switch was on, once, before the hooks below swallow
-            // the write: other apps reading Settings.System then see no cap either.
+            // Clear a cap written before the switch was on, once, so other apps reading
+            // Settings.System see no cap either. If Application is not yet created on cold start,
+            // defer clearing to Application.onCreate().
             try {
                 Context app = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
-                if (app != null && android.provider.Settings.System.getInt(app.getContentResolver(), THERMAL_LIMIT, 0) != 0) {
-                    android.provider.Settings.System.putInt(app.getContentResolver(), THERMAL_LIMIT, 0);
+                if (app != null) {
+                    clearThermalLimit(app);
+                } else {
+                    final java.util.concurrent.atomic.AtomicBoolean cleared = new java.util.concurrent.atomic.AtomicBoolean(false);
+                    hooks.install(android.app.Application.class.getDeclaredMethod("onCreate"), chain -> {
+                        Object res = chain.proceed();
+                        if (cleared.compareAndSet(false, true) && chain.getThisObject() instanceof Context ctx) {
+                            clearThermalLimit(ctx);
+                        }
+                        return res;
+                    });
                 }
             } catch (Throwable ignored) { }
             // A 60 Hz cap PowerKeeper stored before the switch was turned on is never cleared by
@@ -56,9 +67,9 @@ final class PowerKeeperHooks {
                 String n = m.getName();
                 Class<?>[] p = m.getParameterTypes();
                 if ((n.equals("getInt") || n.equals("getIntForUser")) && m.getReturnType() == int.class && p.length >= 2 && p[1] == String.class) {
-                    hooks.install(m, chain -> THERMAL_LIMIT.equals(chain.getArg(1)) ? (Object) 0 : chain.proceed());
+                    hooks.install(m, chain -> !Boolean.TRUE.equals(CLEARING_THERMAL_LIMIT.get()) && THERMAL_LIMIT.equals(chain.getArg(1)) ? (Object) 0 : chain.proceed());
                 } else if ((n.equals("putInt") || n.equals("putIntForUser")) && m.getReturnType() == boolean.class && p.length >= 2 && p[1] == String.class) {
-                    hooks.install(m, chain -> THERMAL_LIMIT.equals(chain.getArg(1)) ? (Object) true : chain.proceed());
+                    hooks.install(m, chain -> !Boolean.TRUE.equals(CLEARING_THERMAL_LIMIT.get()) && THERMAL_LIMIT.equals(chain.getArg(1)) ? (Object) true : chain.proceed());
                 }
             }
         });
@@ -101,6 +112,18 @@ final class PowerKeeperHooks {
             } catch (Throwable failure) {
                 hooks.error("game refresh rate unavailable; stock behaviour kept", failure);
             }
+        }
+    }
+
+    private static void clearThermalLimit(Context app) {
+        CLEARING_THERMAL_LIMIT.set(Boolean.TRUE);
+        try {
+            if (android.provider.Settings.System.getInt(app.getContentResolver(), THERMAL_LIMIT, 0) != 0) {
+                android.provider.Settings.System.putInt(app.getContentResolver(), THERMAL_LIMIT, 0);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            CLEARING_THERMAL_LIMIT.remove();
         }
     }
 

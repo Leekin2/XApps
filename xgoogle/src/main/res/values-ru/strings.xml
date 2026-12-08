@@ -13,6 +13,8 @@
     <string name="assistant_tap">Нажмите, чтобы посмотреть выбор системы</string>
     <string name="assistant_current">Текущий помощник: %1$s</string>
     <string name="hey_google">Включить «Окей, Google»</string>
+    <string name="hey_google_dsp">«Окей, Google» при выключенном экране (DSP)</string>
+    <string name="hey_google_dsp_summary">Использует аппаратный Qualcomm ADSP при выключенном экране. Отключите для программного режима (только при включённом экране), если устройство не срабатывает</string>
     <string name="lens">Google Объектив</string>
     <string name="lens_summary">Включает функции Объектива, которых нет в китайской прошивке</string>
     <string name="live_translate">Перевод в реальном времени</string>
@@ -157,8 +159,8 @@
     <string name="earthquake_summary">Предупреждает о землетрясении поблизости. В настройках HyperOS China нет этого меню</string>
     <string name="err_earthquake">Не удалось открыть оповещения о землетрясениях. Обновите сервисы Google Play и повторите попытку.</string>
     <string name="err_restore">Не удалось открыть экран восстановления. Обновите Android Switch и попробуйте снова.</string>
-    <string name="photos_unlimited">Безлимитная резервная копия Google Фото</string>
-    <string name="photos_unlimited_summary">Google Фото видит Pixel 2016 года: новые фото и видео в резервной копии не занимают место в хранилище</string>
+    <string name="photos_unlimited">Безлимитный Google Фото и инструменты</string>
+    <string name="photos_unlimited_summary">Безлимитное копирование в исходном качестве или с экономией места, а также менеджер библиотеки (Умный фильтр, Дубликаты, Экспорт, Освобождение места) и диагностика в меню профиля Google Фото</string>
     <string name="photos_dcim">Выбор резервного копирования папки камеры</string>
     <string name="photos_dcim_summary">Google Фото больше не копирует принудительно папки Камера и другие папки DCIM; копирование каждой папки включается отдельно. После новой установки ни одна папка не копируется</string>
     <string name="power_key">Кнопка питания → Google Ассистент</string>
@@ -170,4 +172,5 @@
     <string name="google_mount_title">Google как системное приложение</string>
     <string name="google_mount_summary">Подключать копию Google, управляемую XApps. Изменение вступит в силу после перезагрузки.</string>
     <string name="google_mount_error">Не удалось изменить этот параметр.</string>
+    <string name="dsp_reboot_hint">Перезагрузите телефон, чтобы аппаратный DSP «Окей, Google» вступил в силу</string>
 </resources>

@@ -34,7 +34,7 @@ import java.util.concurrent.RejectedExecutionException
 
 class MainActivity : ComponentActivity() {
     private val worker = Executors.newSingleThreadExecutor()
-    private val liveKeys = setOf(FeaturePolicy.CIRCLE_VIBRATE, FeaturePolicy.HEY_GOOGLE,
+    private val liveKeys = setOf(FeaturePolicy.CIRCLE_VIBRATE, FeaturePolicy.HEY_GOOGLE, FeaturePolicy.HEY_GOOGLE_DSP,
         FeaturePolicy.CIRCLE_LONG_PRESS, FeaturePolicy.CIRCLE_SIDE_HOLD, FeaturePolicy.CIRCLE_DOUBLE_TAP,
         FeaturePolicy.POWER_KEY)
     private val savingKeys = mutableSetOf<String>()
@@ -198,21 +198,23 @@ class MainActivity : ComponentActivity() {
         val hyperOs = SystemCompatibility.isHyperOs()
         // HyperOS already has a default-wallet action for double-pressing power, and the
         // companion owns the nav-handle key: change the system first, save only after it worked.
-        val system: ((Boolean) -> Unit)? = when {
+        val system: ((Boolean) -> Boolean)? = when {
             !hyperOs -> null
-            key == FeaturePolicy.WALLET -> { on -> CompanionInstaller.applyHyperOsWalletPower(on) }
-            key == FeaturePolicy.NAVIGATION && state.companion.installed -> { on -> CompanionInstaller.applyHyperOsNavigationKey(on) }
-            key == FeaturePolicy.POWER_KEY && state.companion.installed -> { on -> CompanionInstaller.applyHyperOsPowerKey(on) }
+            key == FeaturePolicy.WALLET -> { on -> CompanionInstaller.applyHyperOsWalletPower(on); false }
+            key == FeaturePolicy.NAVIGATION && state.companion.installed -> { on -> CompanionInstaller.applyHyperOsNavigationKey(on); false }
+            key == FeaturePolicy.POWER_KEY && state.companion.installed -> { on -> CompanionInstaller.applyHyperOsPowerKey(on); false }
+            key == FeaturePolicy.HEY_GOOGLE_DSP && state.companion.installed -> { on -> CompanionInstaller.applyHyperOsHotwordDspResult(on) }
             else -> null
         }
         val appContext = applicationContext
         runAsync(onRejected = { savingKeys.remove(key) }) {
             var paymentChanged = false
+            var dspRebootRequired = false
             val result = runCatching {
                 // The double press opens the default wallet: make sure that is Google before saving.
                 if (key == FeaturePolicy.WALLET && enabled) paymentChanged = WalletPayment(appContext).ensureGoogle()
                 system?.let { apply ->
-                    runCatching { apply(enabled) }.onFailure {
+                    dspRebootRequired = runCatching { apply(enabled) }.getOrElse {
                         throw if (it is RootShell.Failure) it
                         else IOException(if (key == FeaturePolicy.WALLET) t.errWalletPower else t.errSaveGeneric)
                     }
@@ -235,6 +237,7 @@ class MainActivity : ComponentActivity() {
                     // Most hooks are put in place as their app starts (Wallet's too); the vibration
                     // switch is read live, and Hey Google has its own install dialog.
                     if (key !in liveKeys) android.widget.Toast.makeText(this, t.restartHint, android.widget.Toast.LENGTH_LONG).show()
+                    if (dspRebootRequired) android.widget.Toast.makeText(this, t.dspRebootHint, android.widget.Toast.LENGTH_LONG).show()
                     if (paymentChanged) android.widget.Toast.makeText(this, t.walletDefaultSet, android.widget.Toast.LENGTH_LONG).show()
                 }.onFailure { error(failureText(it, t.errSaveGeneric)) }
             }
@@ -405,14 +408,14 @@ class MainActivity : ComponentActivity() {
             missingPackages.any { it == "com.google.android.gms" || it == "com.google.android.gsf" })
     }
 
-    /**
-     * Opens LSPosed, asking for XGoogle's page (enable switch and scope list). LSPosed builds that
-     * ignore outside links (2.2.1 on HyperOS) just open their main screen.
-     */
     private fun usesCompanion() = state.features[FeaturePolicy.HEY_GOOGLE] == true ||
         (SystemCompatibility.isHyperOs() && COMPANION_FEATURES.any { state.features[it] == true })
 
-    /** The status card: an outdated companion is updated from here, everything else is in LSPosed. */
+    /**
+     * Opens LSPosed, asking for XGoogle's page (enable switch and scope list). LSPosed builds that
+     * ignore outside links (2.2.1 on HyperOS) just open their main screen; parasitic LSPosed 2.x
+     * launches via shell's BugreportWarningActivity.
+     */
     private fun openModuleManager() {
         if (state.missingScopes.isEmpty() && state.companion == CompanionState.OUTDATED) {
             showDialog(DialogKind.COMPANION_UPDATE)
@@ -422,9 +425,28 @@ class MainActivity : ComponentActivity() {
         val module = Intent(Intent.ACTION_MAIN).setComponent(ComponentName("org.lsposed.manager", "org.lsposed.manager.ui.activity.MainActivity"))
             .setData(Uri.parse("module://$packageName:$user"))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-        runCatching { startActivity(module) }
-            .recoverCatching { startActivity(packageManager.getLaunchIntentForPackage("org.lsposed.manager")!!) }
-            .onFailure { error(texts.errLsposed) }
+        if (runCatching { startActivity(module) }.isSuccess) return
+        val launch = packageManager.getLaunchIntentForPackage("org.lsposed.manager")
+            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (launch != null && runCatching { startActivity(launch) }.isSuccess) return
+        val parasitic = Intent(Intent.ACTION_MAIN)
+            .addCategory("org.lsposed.manager.LAUNCH_MANAGER")
+            .setComponent(ComponentName("com.android.shell", "com.android.shell.BugreportWarningActivity"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { startActivity(parasitic) }.isSuccess) return
+        val t = texts
+        runAsync {
+            val result = runCatching {
+                val output = RootShell.run(
+                    "am start --user $user -c org.lsposed.manager.LAUNCH_MANAGER com.android.shell/.BugreportWarningActivity",
+                    10,
+                )
+                if ("Error" in output) throw IOException(output)
+            }
+            runOnUiThread {
+                if (!isDestroyed) result.onFailure { error(t.errLsposed) }
+            }
+        }
     }
 
     private fun checkUpdates() {

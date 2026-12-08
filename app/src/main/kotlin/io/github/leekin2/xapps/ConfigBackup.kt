@@ -1,9 +1,11 @@
 package io.github.leekin2.xapps
 
 import android.content.SharedPreferences
+import android.util.Log
 import io.github.leekin2.xgoogle.CompanionInstaller
 import io.github.leekin2.xgoogle.FeaturePolicy
 import io.github.leekin2.xgoogle.SystemCompatibility
+import io.github.leekin2.xsecurity.Features
 import io.github.libxposed.service.XposedService
 import org.json.JSONArray
 import org.json.JSONObject
@@ -20,12 +22,102 @@ import java.time.temporal.ChronoUnit
  * and XNotify) as one lossless, human-readable JSON file.
  */
 internal object ConfigBackup {
+    private const val TAG = "XApps"
     private const val FORMAT = "xapps-backup"
     private const val VERSION = 1
     private const val MAX_BACKUP_BYTES = 4 * 1024 * 1024
+    private const val MAX_ENTRIES_PER_GROUP = 512
+    private const val MAX_TOTAL_ENTRIES = 1024
+    private const val MAX_STRING_LENGTH = 4096
+    private const val MAX_SET_SIZE = 512
+    private const val MAX_SET_ITEM_LENGTH = 256
+    private const val WALLET_PACKAGE = "com.google.android.apps.walletnfcrel"
     private val GROUPS = listOf(Parts.GROUP, "xgoogle", "xsecurity", "settings")
     /** Device-local state keys that must not be exported or overwritten from another device's backup. */
     private val DEVICE_LOCAL_XGOOGLE_KEYS = setOf("companion_ready")
+
+    private enum class ExpectedType { BOOL, INT, STRING, STRING_SET }
+
+    private val XAPPS_SCHEMA: Map<String, ExpectedType> = mapOf(
+        Parts.GOOGLE to ExpectedType.BOOL,
+        Parts.SECURITY to ExpectedType.BOOL,
+        Parts.NOTIFY to ExpectedType.BOOL,
+        Parts.AOD to ExpectedType.BOOL,
+    )
+
+    private val XGOOGLE_SCHEMA: Map<String, ExpectedType> = setOf(
+        FeaturePolicy.NAVIGATION,
+        FeaturePolicy.GMS,
+        FeaturePolicy.GOOGLE_ENTRY,
+        FeaturePolicy.SEARCH_BAR,
+        FeaturePolicy.HEY_GOOGLE,
+        FeaturePolicy.HEY_GOOGLE_DSP,
+        FeaturePolicy.LENS,
+        FeaturePolicy.WALLET,
+        FeaturePolicy.QUICK_ENTRIES,
+        FeaturePolicy.LIVE_TRANSLATE,
+        FeaturePolicy.CIRCLE_VIBRATE,
+        FeaturePolicy.CAMERA_LENS,
+        FeaturePolicy.CIRCLE_LONG_PRESS,
+        FeaturePolicy.CIRCLE_SIDE_HOLD,
+        FeaturePolicy.CIRCLE_DOUBLE_TAP,
+        FeaturePolicy.TIMELINE,
+        FeaturePolicy.PASSKEY,
+        FeaturePolicy.PHOTOS_UNLIMITED,
+        FeaturePolicy.PHOTOS_DCIM,
+        FeaturePolicy.POWER_KEY,
+        FeaturePolicy.LOCATION,
+    ).associateWith { ExpectedType.BOOL }
+
+    private val XSECURITY_SCHEMA: Map<String, ExpectedType> = buildMap {
+        for (key in Features.ALL) put(key, ExpectedType.BOOL)
+        put(Features.AOD_KITS_ON_AOD, ExpectedType.BOOL)
+        put(Features.AOD_KITS_HIDE_NOTIF, ExpectedType.BOOL)
+        put(Features.AOD_KITS_SQUARE, ExpectedType.BOOL)
+        put("defaults_materialized", ExpectedType.BOOL)
+        put(Features.CHARGE_LIMIT_PERCENT, ExpectedType.INT)
+        put(Features.VIDEO_HEADSUP_MODE, ExpectedType.INT)
+        put(Features.AOD_TIMEOUT_SECONDS, ExpectedType.INT)
+        put(Features.AOD_BATTERY_CUTOFF_PERCENT, ExpectedType.INT)
+        put(Features.AOD_GLOW_COLOR, ExpectedType.INT)
+        put(Features.AOD_CHARGING_POS, ExpectedType.INT)
+        put(Features.AOD_PERF_LEVEL, ExpectedType.INT)
+        put(Features.AOD_SCREEN_STATE_VALUE, ExpectedType.INT)
+        put(Features.AOD_NOW_PLAYING_STYLE, ExpectedType.INT)
+        put(Features.AOD_BURNIN_SECONDS, ExpectedType.INT)
+        put(Features.AOD_KITS_Y, ExpectedType.INT)
+        put(Features.AOD_KITS_GRID, ExpectedType.STRING)
+        put(Features.CLIPBOARD_APPS, ExpectedType.STRING_SET)
+        put(Features.AOD_KIT_LIST, ExpectedType.STRING_SET)
+    }
+
+    private val XNOTIFY_SCHEMA: Map<String, ExpectedType> = mapOf(
+        "forward" to ExpectedType.BOOL,
+        "reply" to ExpectedType.BOOL,
+        "music_spectrum" to ExpectedType.BOOL,
+        "charge_island" to ExpectedType.BOOL,
+        "clear_particles" to ExpectedType.BOOL,
+        "round_clear" to ExpectedType.BOOL,
+        "custom_carrier" to ExpectedType.BOOL,
+        "carrier_text" to ExpectedType.STRING,
+    )
+
+    private fun expectedType(group: String, key: String): ExpectedType? = when (group) {
+        Parts.GROUP -> XAPPS_SCHEMA[key]
+        "xgoogle" -> XGOOGLE_SCHEMA[key]
+        "xsecurity" -> XSECURITY_SCHEMA[key]
+        "settings" -> XNOTIFY_SCHEMA[key]
+        else -> null
+    }
+
+    private fun matchesExpected(value: TypedValue, expected: ExpectedType): Boolean = when (expected) {
+        ExpectedType.BOOL -> value is TypedValue.BoolVal
+        ExpectedType.INT -> value is TypedValue.IntVal
+        ExpectedType.STRING -> value is TypedValue.StringVal && value.value.length <= MAX_STRING_LENGTH
+        ExpectedType.STRING_SET -> value is TypedValue.StringSetVal
+            && value.value.size <= MAX_SET_SIZE
+            && value.value.all { it.length <= MAX_SET_ITEM_LENGTH }
+    }
 
     data class Result(val groups: Int, val entries: Int)
 
@@ -90,7 +182,7 @@ internal object ConfigBackup {
     }
 
     fun importJson(service: XposedService, raw: String): Result {
-        // Phase 1: Parse and strictly validate every entry before mutating any preferences.
+        // Phase 1: Parse and validate every entry against known schemas and entry limits.
         val root = JSONObject(raw)
         require(root.optString("format") == FORMAT) { "Invalid backup file" }
         val version = root.opt("version")
@@ -99,17 +191,39 @@ internal object ConfigBackup {
 
         val parsed = LinkedHashMap<String, List<Pair<String, TypedValue>>>()
         var totalEntries = 0
+        var inspectedEntries = 0
         for (name in GROUPS) {
             if (!groupsObj.has(name)) continue
             val groupJson = groupsObj.opt(name) as? JSONObject
                 ?: throw IllegalArgumentException("Invalid group object: $name")
+            require(groupJson.length() <= MAX_ENTRIES_PER_GROUP) {
+                "Backup group '$name' exceeds maximum entry count"
+            }
             val entries = ArrayList<Pair<String, TypedValue>>(groupJson.length())
             val keys = groupJson.keys()
             while (keys.hasNext()) {
+                inspectedEntries++
+                require(inspectedEntries <= MAX_TOTAL_ENTRIES) {
+                    "Backup exceeds maximum entry count"
+                }
                 val key = keys.next()
+                if (name == "xgoogle" && key in DEVICE_LOCAL_XGOOGLE_KEYS) continue
+                val expected = expectedType(name, key)
+                if (expected == null) {
+                    Log.w(TAG, "Skipping unknown backup entry: $name.$key")
+                    continue
+                }
                 val item = groupJson.opt(key) as? JSONObject
-                    ?: throw IllegalArgumentException("Invalid entry object for $name.$key")
-                entries.add(key to parseValue(name, key, item))
+                if (item == null) {
+                    Log.w(TAG, "Skipping malformed backup entry: $name.$key")
+                    continue
+                }
+                val value = runCatching { parseValue(name, key, item) }.getOrNull()
+                if (value == null || !matchesExpected(value, expected)) {
+                    Log.w(TAG, "Skipping wrongly typed backup entry: $name.$key")
+                    continue
+                }
+                entries.add(key to value)
                 totalEntries++
             }
             parsed[name] = entries
@@ -148,14 +262,30 @@ internal object ConfigBackup {
                 }
                 committed.add(name)
             }
-            if (parsed.containsKey("xgoogle") && SystemCompatibility.isHyperOs()) {
+            val xappsPrefs = targets[Parts.GROUP]
+                ?: runCatching { service.getRemotePreferences(Parts.GROUP) }.getOrNull()
+            val googleEnabled = runCatching {
+                xappsPrefs?.getBoolean(Parts.GOOGLE, true) ?: true
+            }.getOrDefault(true)
+            if (parsed.containsKey("xgoogle")) {
                 val xg = targets.getValue("xgoogle")
-                val powerOn = xg.getBoolean(FeaturePolicy.POWER_KEY, FeaturePolicy.defaultValue(FeaturePolicy.POWER_KEY))
-                val navOn = xg.getBoolean(FeaturePolicy.NAVIGATION, FeaturePolicy.defaultValue(FeaturePolicy.NAVIGATION))
                 val walletOn = xg.getBoolean(FeaturePolicy.WALLET, FeaturePolicy.defaultValue(FeaturePolicy.WALLET))
-                runCatching { CompanionInstaller.applyHyperOsPowerKey(powerOn) }
-                runCatching { CompanionInstaller.applyHyperOsNavigationKey(navOn) }
-                runCatching { CompanionInstaller.applyHyperOsWalletPower(walletOn) }
+                if (!googleEnabled || !walletOn) {
+                    runCatching {
+                        if (service.scope.contains(WALLET_PACKAGE)) {
+                            service.removeScope(listOf(WALLET_PACKAGE))
+                        }
+                    }
+                }
+                if (googleEnabled && SystemCompatibility.isHyperOs()) {
+                    val powerOn = xg.getBoolean(FeaturePolicy.POWER_KEY, FeaturePolicy.defaultValue(FeaturePolicy.POWER_KEY))
+                    val navOn = xg.getBoolean(FeaturePolicy.NAVIGATION, FeaturePolicy.defaultValue(FeaturePolicy.NAVIGATION))
+                    val dspOn = xg.getBoolean(FeaturePolicy.HEY_GOOGLE_DSP, FeaturePolicy.defaultValue(FeaturePolicy.HEY_GOOGLE_DSP))
+                    runCatching { CompanionInstaller.applyHyperOsPowerKey(powerOn) }
+                    runCatching { CompanionInstaller.applyHyperOsNavigationKey(navOn) }
+                    runCatching { CompanionInstaller.applyHyperOsWalletPower(walletOn) }
+                    runCatching { CompanionInstaller.applyHyperOsHotwordDsp(dspOn) }
+                }
             }
         } catch (failure: Throwable) {
             for (name in committed) {

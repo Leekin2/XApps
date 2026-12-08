@@ -35,7 +35,7 @@
         <activity android:name=".MainActivity" android:exported="false" android:theme="@style/AppTheme" />
         <!-- Lock screen shortcuts: shows over the lock screen, asks for the lock, opens Google. -->
         <activity android:name=".KeyguardLaunchActivity" android:exported="true"
-            android:showWhenLocked="true" android:excludeFromRecents="true" android:noHistory="true"
+            android:showWhenLocked="true" android:turnScreenOn="true" android:excludeFromRecents="true" android:noHistory="true"
             android:taskAffinity="" android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <!-- HyperOS starts lock screen shortcuts by package, action and data, not by class. -->
             <intent-filter>

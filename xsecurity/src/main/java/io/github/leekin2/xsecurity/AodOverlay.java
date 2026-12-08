@@ -222,6 +222,8 @@ final class AodOverlay {
     static final class Layer extends FrameLayout {
         private static final long MIN_FILL_INTERVAL_MS = 5000L;
         private static final long NEGATIVE_LOOKUP_TTL_MS = 2000L;
+        private static final float[] GLOW_WIDTHS_DP = {18f, 10f, 4.5f};
+        private static final float[] GLOW_ALPHAS = {0.20f, 0.45f, 1.0f};
 
         /** The lock screen's layer (not the AOD plugin's): it carries the lock screen kits. */
         final boolean keyguard;
@@ -303,7 +305,6 @@ final class AodOverlay {
             if (color != lastGlowColor) {
                 lastGlowColor = color;
                 glowPaint.setColor(color);
-                glowPaint.setShadowLayer(14 * dp, 0, 0, color);
             }
         }
 
@@ -1051,10 +1052,9 @@ final class AodOverlay {
                 pulse = null;
             }
             glow = 0f;
-            if (getLayerType() != LAYER_TYPE_NONE) setLayerType(LAYER_TYPE_NONE, null);
         }
 
-        /** Two soft pulses around the screen edge (enables software shadow layer only during the pulse). */
+        /** Two soft hardware-accelerated pulses around the screen edge. */
         void glow() {
             if (Looper.myLooper() != Looper.getMainLooper()) {
                 post(this::glow);
@@ -1063,7 +1063,6 @@ final class AodOverlay {
             if (!isAttachedToWindow() || getWidth() <= 0 || getHeight() <= 0) return;
             cancelGlow();
             updateGlowColor();
-            setLayerType(LAYER_TYPE_SOFTWARE, null);
             ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f, 0.25f, 1f, 0f);
             pulse = animator;
             animator.setDuration(3200);
@@ -1072,13 +1071,11 @@ final class AodOverlay {
                 @Override public void onAnimationEnd(Animator animation) {
                     if (pulse == animation) pulse = null;
                     glow = 0f;
-                    setLayerType(LAYER_TYPE_NONE, null);
                     invalidate();
                 }
                 @Override public void onAnimationCancel(Animator animation) {
                     if (pulse == animation) pulse = null;
                     glow = 0f;
-                    setLayerType(LAYER_TYPE_NONE, null);
                 }
             });
             animator.start();
@@ -1087,11 +1084,17 @@ final class AodOverlay {
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             if (glow <= 0f) return;
-            float inset = glowPaint.getStrokeWidth() / 2f;
-            bounds.set(inset, inset, getWidth() - inset, getHeight() - inset);
+            float w = getWidth(), h = getHeight();
+            if (w <= 0f || h <= 0f) return;
             float radius = 40 * dp;
-            glowPaint.setAlpha((int) (255 * glow));
-            canvas.drawRoundRect(bounds, radius, radius, glowPaint);
+            for (int i = 0; i < GLOW_WIDTHS_DP.length; i++) {
+                float sw = GLOW_WIDTHS_DP[i] * dp;
+                float inset = sw / 2f;
+                bounds.set(inset, inset, w - inset, h - inset);
+                glowPaint.setStrokeWidth(sw);
+                glowPaint.setAlpha(Math.min(255, Math.max(0, (int) (255f * glow * GLOW_ALPHAS[i]))));
+                canvas.drawRoundRect(bounds, radius, radius, glowPaint);
+            }
         }
     }
 

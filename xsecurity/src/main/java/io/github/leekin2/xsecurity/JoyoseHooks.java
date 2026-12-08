@@ -51,6 +51,18 @@ final class JoyoseHooks {
     private static final int STATUS_FI = 1;
     private static final int STATUS_SR = 2;
     private static final int STATUS_FISR = 4;
+    private static final long GAME_CACHE_TTL_MS = 60_000L;
+    private static final java.util.regex.Pattern VALID_PKG =
+            java.util.regex.Pattern.compile("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$");
+
+    private static final class GameCacheEntry {
+        final boolean isGame;
+        final long cachedAtMs;
+        GameCacheEntry(boolean isGame, long cachedAtMs) {
+            this.isGame = isGame;
+            this.cachedAtMs = cachedAtMs;
+        }
+    }
 
     private static volatile Method sysPropGet;
     private static volatile Method sysPropSet;
@@ -64,12 +76,13 @@ final class JoyoseHooks {
 
     private volatile Context appContext;
     private volatile boolean pkgReceiverRegistered;
+    private volatile String currentForegroundPkg;
     private volatile String activeGppPkg;
     private volatile int activeGppStatus = STATUS_OFF;
     private volatile boolean activeFpsCapped;
     private final Set<String> stockSupportedPkgs = ConcurrentHashMap.newKeySet();
     private final Set<String> syncedPkgsThisSession = ConcurrentHashMap.newKeySet();
-    private final ConcurrentHashMap<String, Boolean> installedGameCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, GameCacheEntry> installedGameCache = new ConcurrentHashMap<>();
     private volatile Set<String> cachedGppList = Set.of();
     private volatile String cachedGppListStamp = "";
 
@@ -212,6 +225,7 @@ final class JoyoseHooks {
             String pkg = (String) chain.getArg(0);
             int type = (Integer) chain.getArg(1);
             if (pkg == null || stockSupportedPkgs.contains(pkg)) return chain.proceed();
+            if (!isValidGamePkg(pkg)) return null;
             saveType(ctx, pkg, type);
             if (type == STATUS_OFF) {
                 saveOn(ctx, pkg, false);
@@ -220,7 +234,9 @@ final class JoyoseHooks {
                 }
             } else if (isSavedOn(ctx, pkg)) {
                 ensureInGppWhitelist(ctx, pkg);
-                applyHardwareGpp(ctx, pkg, type);
+                if (isForegroundOrActiveGame(ctx, pkg)) {
+                    applyHardwareGpp(ctx, pkg, type);
+                }
             }
             hooks.info("GPP setType pkg=" + pkg + " type=" + type + " on=" + isSavedOn(ctx, pkg));
             return null;
@@ -231,11 +247,12 @@ final class JoyoseHooks {
             String pkg = (String) chain.getArg(0);
             boolean enable = (Boolean) chain.getArg(1);
             if (pkg == null || stockSupportedPkgs.contains(pkg)) return chain.proceed();
+            if (!isValidGamePkg(pkg)) return null;
             saveOn(ctx, pkg, enable);
             if (enable) {
                 ensureInGppWhitelist(ctx, pkg);
                 int type = savedType(ctx, pkg);
-                if (type != STATUS_OFF) {
+                if (type != STATUS_OFF && isForegroundOrActiveGame(ctx, pkg)) {
                     applyHardwareGpp(ctx, pkg, type);
                 }
             } else {
@@ -278,7 +295,16 @@ final class JoyoseHooks {
         return null;
     }
 
+    private boolean isForegroundOrActiveGame(Context ctx, String pkg) {
+        if (!isValidGamePkg(pkg)) return false;
+        String fore = currentForegroundPkg;
+        if (pkg.equals(activeGppPkg)) return true;
+        if (fore != null) return pkg.equals(fore);
+        return isGameTarget(ctx, pkg);
+    }
+
     private synchronized void onForegroundChanged(String forePkg) {
+        currentForegroundPkg = forePkg;
         Context ctx = resolveContext();
         String active = activeGppPkg;
         boolean wantRestore = forePkg != null && !stockSupportedPkgs.contains(forePkg)
@@ -449,20 +475,22 @@ final class JoyoseHooks {
      * falling back to direct /data/system/mcd/df write if the helper method name changes.
      */
     private void setDynamicRenderFps(Context ctx, String pkg, int fps) {
+        if (pkg != null && !isValidPkgName(pkg)) return;
+        int safeFps = (pkg != null && fps > 0) ? Math.min(fps, 240) : -1;
         try {
             if (ctx != null) {
                 Class<?> dfUtils = Class.forName("com.xiaomi.joyose.utils.w", false, loader);
                 Method write = dfUtils.getDeclaredMethod("i", Context.class, String.class, int.class, int.class);
                 write.setAccessible(true);
-                int reason = (pkg != null && fps > 0) ? 2 : 3;
-                write.invoke(null, ctx, pkg, fps, reason);
+                int reason = (pkg != null && safeFps > 0) ? 2 : 3;
+                write.invoke(null, ctx, pkg, safeFps, reason);
                 return;
             }
         } catch (Throwable ignored) { }
         // Direct fallback for /data/system/mcd/df (system-writable node used by MCD/SurfaceFlinger).
         try (OutputStreamWriter out = new OutputStreamWriter(new FileOutputStream(MCD_DF_FILE, false), StandardCharsets.UTF_8)) {
-            if (pkg != null && fps > 0) {
-                out.write(pkg + " " + fps);
+            if (pkg != null && safeFps > 0) {
+                out.write(pkg + " " + safeFps);
             } else {
                 out.write("");
             }
@@ -528,14 +556,19 @@ final class JoyoseHooks {
             if (pkgReceiverRegistered) return;
             try {
                 IntentFilter filter = new IntentFilter(Intent.ACTION_PACKAGE_ADDED);
+                filter.addAction(Intent.ACTION_PACKAGE_REPLACED);
+                filter.addAction(Intent.ACTION_PACKAGE_REMOVED);
                 filter.addDataScheme("package");
                 BroadcastReceiver receiver = new BroadcastReceiver() {
                     @Override
                     public void onReceive(Context c, Intent intent) {
                         if (intent == null || intent.getData() == null) return;
                         String pkg = intent.getData().getSchemeSpecificPart();
+                        if (pkg != null) installedGameCache.remove(pkg);
+                        if (Intent.ACTION_PACKAGE_REMOVED.equals(intent.getAction())) return;
                         if (!isValidGamePkg(pkg)) return;
                         if (isInstalledGame(c, pkg)) {
+                            installedGameCache.put(pkg, new GameCacheEntry(true, android.os.SystemClock.elapsedRealtime()));
                             hooks.info("New game installed, syncing GPP whitelist: " + pkg);
                             if (requestGppWhitelistSync(c, pkg)) {
                                 syncedPkgsThisSession.add(pkg);
@@ -564,12 +597,17 @@ final class JoyoseHooks {
     }
 
     private boolean isInstalledGameCached(Context ctx, String pkg) {
-        Boolean cached = installedGameCache.get(pkg);
-        if (cached != null) return cached;
-        boolean result = isInstalledGame(ctx, pkg);
-        if (installedGameCache.size() < 256) {
-            installedGameCache.putIfAbsent(pkg, result);
+        long now = android.os.SystemClock.elapsedRealtime();
+        GameCacheEntry cached = installedGameCache.get(pkg);
+        if (cached != null && now - cached.cachedAtMs < GAME_CACHE_TTL_MS) {
+            return cached.isGame;
         }
+        boolean result = isInstalledGame(ctx, pkg);
+        if (installedGameCache.size() >= 256) {
+            installedGameCache.entrySet().removeIf(e -> now - e.getValue().cachedAtMs >= GAME_CACHE_TTL_MS);
+            if (installedGameCache.size() >= 256) installedGameCache.clear();
+        }
+        installedGameCache.put(pkg, new GameCacheEntry(result, now));
         return result;
     }
 
@@ -644,8 +682,12 @@ final class JoyoseHooks {
                 || new File(GPP_SYSEXT_LIST).exists();
     }
 
+    private static boolean isValidPkgName(String pkg) {
+        return pkg != null && pkg.length() <= 255 && VALID_PKG.matcher(pkg).matches();
+    }
+
     private static boolean isValidGamePkg(String pkg) {
-        return pkg != null && pkg.contains(".") && !pkg.startsWith("com.miui.") && !pkg.equals("android");
+        return isValidPkgName(pkg) && !pkg.startsWith("com.miui.") && !pkg.equals("android");
     }
 
     private static SharedPreferences prefs(Context ctx) {

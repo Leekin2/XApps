@@ -74,17 +74,30 @@ fi
 PATCHED_COUNT=0
 ALREADY_TRUE_COUNT=0
 FAILED_COUNT=0
+LABEL_FAILED_COUNT=0
+
+same_file() {
+    [ "$1" = "$2" ] && return 0
+    r1=$(readlink -f "$1" 2>/dev/null)
+    r2=$(readlink -f "$2" 2>/dev/null)
+    [ -n "$r1" ] && [ "$r1" = "$r2" ]
+}
 
 copy_context() {
     ref="$1"
     dst="$2"
-    if [ -n "$BB" ]; then
-        "$BB" chcon --reference="$ref" "$dst" 2>/dev/null && return 0
-    fi
-    chcon --reference="$ref" "$dst" 2>/dev/null
+    ctx=$(/system/bin/ls -dZ "$ref" 2>/dev/null || ls -dZ "$ref" 2>/dev/null)
+    ctx=${ctx%% *}
+    case "$ctx" in
+        u:object_r:*:s0*) ;;
+        *) ctx="u:object_r:vendor_configs_file:s0" ;;
+    esac
+    chown 0:0 "$dst" 2>/dev/null || true
+    chcon "$ctx" "$dst" 2>/dev/null || { [ -n "$BB" ] && "$BB" chcon "$ctx" "$dst" 2>/dev/null; }
 }
 
-for src in $CANDIDATES; do
+process_candidate() {
+    src="$1"
     rel=${src#/}
     target="$MODDIR/system/$rel"
     orig_src="$src"
@@ -106,21 +119,51 @@ for src in $CANDIDATES; do
     fi
 
     # Skip files that do not define HOTWORD_VOICE_UI.
-    grep -Fq "HOTWORD_VOICE_UI" "$orig_src" 2>/dev/null || continue
+    grep -Fq "HOTWORD_VOICE_UI" "$orig_src" 2>/dev/null || return 0
+
+    # Detect devices (e.g. Xiaomi 17 Pro Max / canoe) where mixer_paths left va-mic-mono-lpi
+    # wired to an unpopulated MSM_DMIC while va-mic-dmic uses the real SWR_MIC analog mics.
+    # Read base mixer_paths*.xml first and overlay files last so overrides win cleanly.
+    fix_lpi_dmic=0
+    src_dir=${src%/*}
+    mixer_files=""
+    for mf in "$src_dir"/mixer_paths*.xml; do
+        [ -r "$mf" ] || continue
+        case "${mf##*/}" in
+            mixer_paths_overlay_static.xml|mixer_paths_overlay_dynamic.xml) continue ;;
+        esac
+        mixer_files="$mixer_files $mf"
+    done
+    [ -r "$src_dir/mixer_paths_overlay_static.xml" ] && mixer_files="$mixer_files $src_dir/mixer_paths_overlay_static.xml"
+    [ -r "$src_dir/mixer_paths_overlay_dynamic.xml" ] && mixer_files="$mixer_files $src_dir/mixer_paths_overlay_dynamic.xml"
+    if [ -n "$mixer_files" ]; then
+        # shellcheck disable=SC2086
+        fix_lpi_dmic=$($AWK_BIN '
+            /<path[ \t]+name="va-mic-mono-lpi"[^>]*>/ && !/\/>/ { in_mono=1; mono_dmic=0; mono_swr=0 }
+            in_mono && /MSM_DMIC/ { mono_dmic=1 }
+            in_mono && /SWR_MIC/ { mono_swr=1 }
+            in_mono && /<\/path>/ { in_mono=0 }
+            /<path[ \t]+name="va-mic-dmic"[^>]*>/ && !/\/>/ { in_dmic=1; dmic_swr=0 }
+            in_dmic && /SWR_MIC/ { dmic_swr=1 }
+            in_dmic && /<\/path>/ { in_dmic=0 }
+            END { print (mono_dmic && !mono_swr && dmic_swr) ? 1 : 0 }
+        ' $mixer_files 2>/dev/null)
+        [ "$fix_lpi_dmic" = "1" ] || fix_lpi_dmic=0
+    fi
 
     tmp="$MODDIR/audio-patch.$$.tmp"
-    $AWK_BIN -f "$MODDIR/patch-audio.awk" "$orig_src" > "$tmp" 2>/dev/null
+    $AWK_BIN -v fix_lpi_dmic="$fix_lpi_dmic" -f "$MODDIR/patch-audio.awk" "$orig_src" > "$tmp" 2>/dev/null
     res=$?
     if [ "$res" != "0" ] || [ ! -s "$tmp" ]; then
         rm -f "$tmp"
-        continue
+        return 0
     fi
 
-    # Only create an overlay if patch-audio.awk actually changed get_module_version (false -> true).
+    # Only create an overlay if patch-audio.awk actually changed the XML.
     if cmp -s "$orig_src" "$tmp" 2>/dev/null; then
         rm -f "$tmp"
         ALREADY_TRUE_COUNT=$((ALREADY_TRUE_COUNT + 1))
-        continue
+        return 0
     fi
 
     target_dir=${target%/*}
@@ -129,13 +172,14 @@ for src in $CANDIDATES; do
     if ! mkdir -p "$target_dir" "$orig_dir" "$sha_dir" 2>/dev/null; then
         rm -f "$tmp"
         FAILED_COUNT=$((FAILED_COUNT + 1))
-        continue
+        return 0
     fi
 
-    if ! cp -f "$orig_src" "$MODDIR/audio-originals/$rel" 2>/dev/null || ! mv -f "$tmp" "$target" 2>/dev/null; then
+    orig_dst="$MODDIR/audio-originals/$rel"
+    if { ! same_file "$orig_src" "$orig_dst" && ! cp -f "$orig_src" "$orig_dst" 2>/dev/null; } || ! mv -f "$tmp" "$target" 2>/dev/null; then
         rm -f "$tmp" "$target"
         FAILED_COUNT=$((FAILED_COUNT + 1))
-        continue
+        return 0
     fi
 
     # Set permissions and SELinux contexts on each created directory up to $rel.
@@ -149,17 +193,44 @@ for src in $CANDIDATES; do
     done
     IFS=$old_ifs
     chmod 0644 "$target" 2>/dev/null
-    copy_context "$src" "$target"
+    if ! copy_context "$src" "$target"; then
+        rm -f "$target" "$MODDIR/audio-patched/$rel.sha256"
+        LABEL_FAILED_COUNT=$((LABEL_FAILED_COUNT + 1))
+        FAILED_COUNT=$((FAILED_COUNT + 1))
+        return 0
+    fi
 
     digest=$(sha256sum "$target" 2>/dev/null)
     echo "${digest%% *}" > "$MODDIR/audio-patched/$rel.sha256" 2>/dev/null
     PATCHED_COUNT=$((PATCHED_COUNT + 1))
+}
+
+for src in $CANDIDATES; do
+    process_candidate "$src"
 done
+
+# If the matched sku_* directory had no HOTWORD_VOICE_UI entries, fall back to scanning
+# all remaining sku_* / audio subdirs so multi-SKU or differently named SoCs are covered.
+if [ "$SKU_FOUND" = "1" ] && [ "$PATCHED_COUNT" = "0" ] && [ "$ALREADY_TRUE_COUNT" = "0" ]; then
+    PREV_CANDIDATES="$CANDIDATES"
+    CANDIDATES=""
+    for f in /odm/etc/audio/*/resourcemanager*.xml /vendor/etc/audio/*/resourcemanager*.xml; do
+        case " $PREV_CANDIDATES " in
+            *" $f "*) continue ;;
+        esac
+        add_candidate "$f"
+    done
+    for src in $CANDIDATES; do
+        process_candidate "$src"
+    done
+fi
 
 if [ "$PATCHED_COUNT" -gt 0 ]; then
     echo "prepared:$PATCHED_COUNT" > "$MODDIR/audio-state"
 elif [ "$ALREADY_TRUE_COUNT" -gt 0 ]; then
     echo 'already-enabled' > "$MODDIR/audio-state"
+elif [ "$LABEL_FAILED_COUNT" -gt 0 ]; then
+    echo 'label-failed' > "$MODDIR/audio-state"
 elif [ "$FAILED_COUNT" -gt 0 ]; then
     echo 'io-failed' > "$MODDIR/audio-state"
 else

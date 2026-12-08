@@ -2,6 +2,23 @@ plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.plugin.compose'
 }
+def keystorePropertiesFile = rootProject.file('keystore.properties')
+def keystoreProperties = new Properties()
+def hasReleaseKeystore = false
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+    def storeFilePath = keystoreProperties.getProperty('storeFile')
+    if (storeFilePath) {
+        def resolvedStoreFile = rootProject.file(storeFilePath)
+        if (resolvedStoreFile.exists()
+                && keystoreProperties.getProperty('storePassword')
+                && keystoreProperties.getProperty('keyAlias')
+                && keystoreProperties.getProperty('keyPassword')) {
+            hasReleaseKeystore = true
+        }
+    }
+}
+
 android {
     namespace 'io.github.leekin2.xapps'
     compileSdk { version = release(37) }
@@ -14,8 +31,23 @@ android {
         versionName rootProject.ext.xappsVersionName
         ndk { abiFilters 'arm64-v8a' }
     }
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            release {
+                storeFile rootProject.file(keystoreProperties.getProperty('storeFile'))
+                storePassword keystoreProperties.getProperty('storePassword')
+                keyAlias keystoreProperties.getProperty('keyAlias')
+                keyPassword keystoreProperties.getProperty('keyPassword')
+            }
+        }
+    }
     buildTypes {
-        release { signingConfig signingConfigs.debug; minifyEnabled true; shrinkResources true; proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro' }
+        release {
+            signingConfig hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     buildFeatures { compose true; buildConfig true }

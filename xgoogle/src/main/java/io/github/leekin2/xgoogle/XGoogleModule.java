@@ -42,10 +42,11 @@ public final class XGoogleModule extends XposedModule {
     }
 
     @Override public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
+        if (!param.isFirstPackage()) return;
         String packageName = param.getPackageName();
         if (!SystemCompatibility.isSupported()) return;
-        // Play Integrity (DroidGuard) runs here; any hook in it can cost the integrity verdicts.
-        if (TimelineHooks.INTEGRITY_PROCESS.equals(processName)) return;
+        // Play Integrity (DroidGuard / SafetyNet) runs here; any hook in it can cost integrity verdicts.
+        if (isIntegrityProcess(processName)) return;
         ClassLoader loader = param.getClassLoader();
         android.content.pm.ApplicationInfo appInfo = param.getApplicationInfo();
         String sourceDir = appInfo == null ? null : appInfo.sourceDir;
@@ -58,7 +59,14 @@ public final class XGoogleModule extends XposedModule {
         if (PasskeyHooks.handles(packageName) && FeatureConfig.enabled(FeaturePolicy.PASSKEY))
             runIsolated("PasskeyHooks", () -> PasskeyHooks.install(hooks, loader, packageName, sourceDir));
         if (PhotosUnlimitedHooks.PHOTOS.equals(packageName) && FeatureConfig.enabled(FeaturePolicy.PHOTOS_UNLIMITED))
-            runIsolated("PhotosUnlimitedHooks", () -> PhotosUnlimitedHooks.install(hooks, processName));
+            runIsolated("PhotosEngine", () -> {
+                try {
+                    io.github.leekin2.xgoogle.photos.PhotosEngine.entry(this, param, processName);
+                } catch (Throwable e) {
+                    if (e instanceof RuntimeException) throw (RuntimeException) e;
+                    throw new RuntimeException(e);
+                }
+            });
         if (PhotosUnlimitedHooks.PHOTOS.equals(packageName) && FeatureConfig.enabled(FeaturePolicy.PHOTOS_DCIM))
             runIsolated("PhotosFolderHooks", () -> PhotosFolderHooks.install(hooks, loader, processName, sourceDir, dataDir));
         if ("com.android.camera".equals(packageName) && FeatureConfig.enabled(FeaturePolicy.CAMERA_LENS))
@@ -81,6 +89,14 @@ public final class XGoogleModule extends XposedModule {
                     runIsolated("LiveTranslateHooks", () -> LiveTranslateHooks.install(hooks, loader, sourceDir, dataDir));
             }
         }
+    }
+
+    private static boolean isIntegrityProcess(String process) {
+        if (process == null) return false;
+        return TimelineHooks.INTEGRITY_PROCESS.equals(process)
+                || process.endsWith(".unstable")
+                || process.endsWith(":unstable")
+                || process.endsWith(":snet");
     }
 
     private void runIsolated(String name, Runnable action) {

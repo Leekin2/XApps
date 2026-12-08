@@ -36,6 +36,9 @@ class Texts internal constructor(private val resources: Resources) {
     val assistantTap = resources.getString(R.string.assistant_tap)
     val assistantCurrent: (String) -> String = { resources.getString(R.string.assistant_current, it) }
     val heyGoogle = resources.getString(R.string.hey_google)
+    val heyGoogleDsp = resources.getString(R.string.hey_google_dsp)
+    val heyGoogleDspSummary = resources.getString(R.string.hey_google_dsp_summary)
+    val dspRebootHint = resources.getString(R.string.dsp_reboot_hint)
     val lens = resources.getString(R.string.lens)
     val lensSummary = resources.getString(R.string.lens_summary)
     val liveTranslate = resources.getString(R.string.live_translate)

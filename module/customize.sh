@@ -4,8 +4,9 @@
 PACKAGE=com.google.android.googlequicksearchbox
 APP_DIR=$MODPATH/system/priv-app/GoogleQuickSearchBox
 
-if [ -n "$API" ] && [ "$API" -lt 35 ]; then
-    abort "! Android 15 or newer is required (this device: API $API)"
+SDK=${API:-$(getprop ro.build.version.sdk 2>/dev/null)}
+if [ -n "$SDK" ] && [ "$SDK" -lt 35 ]; then
+    abort "! Android 15 or newer is required (this device: API $SDK)"
 fi
 
 . "$MODPATH/common.sh"
@@ -43,7 +44,12 @@ done
 ui_print "- XGoogle system parts"
 mkdir -p "$APP_DIR"
 find "$APP_DIR" -maxdepth 1 -type f -name '*.apk' -delete 2>/dev/null
-paths=$(pm path "$PACKAGE" 2>/dev/null | sed -n 's/^package://p')
+paths=$(pm path "$PACKAGE" 2>/dev/null | sed -n 's/^package://p' | tr -d '\r')
+base_apk=$(printf '%s\n' "$paths" | grep -F '/base.apk' | head -n 1)
+if [ -n "$base_apk" ]; then
+    apk_dir=${base_apk%/*}
+    paths=$(printf '%s\n' "$paths" | grep -F "$apk_dir/" | sort -u)
+fi
 google=true
 OLD_IFS=$IFS
 IFS='
@@ -76,6 +82,14 @@ if [ -f "$APP_DIR/base.apk" ]; then
     apply_google_mount_choice "$MODPATH" || abort "! Could not apply the Google system app preference"
 fi
 
+# Bundled HotwordEnrollment APKs require API 36 (Android 16+); keep stock enrollment on Android 15.
+api_level=${API:-$(getprop ro.build.version.sdk 2>/dev/null)}
+if [ -n "$api_level" ] && [ "$api_level" -lt 36 ]; then
+    rm -rf "$MODPATH/system/product/priv-app/HotwordEnrollmentXGoogle" \
+           "$MODPATH/system/product/priv-app/HotwordEnrollmentYGoogle"
+    ui_print "  Android 15 (API $api_level): keeping stock hotword enrollment (updated DSP enrollment APKs require Android 16+)"
+fi
+
 # Android Auto: a system stub; the Play Store version installs over it at any time.
 case "$(/system/bin/sh "$MODPATH/systemize-aa.sh" "$MODPATH")" in
     missing) ui_print "  Android Auto stub added" ;;
@@ -98,16 +112,25 @@ for script in post-fs-data.sh boot-completed.sh service.sh setup.sh uninstall.sh
 done
 # Stage the shared hotword util library on /data immediately so it is ready before the first reboot.
 if [ -f "$MODPATH/hotword-util/com.android.hotwordenrollment.common.util.jar" ]; then
+    jar_dst=/data/xapps_fw/com.android.hotwordenrollment.common.util.jar
+    jar_tmp="$jar_dst.$$.tmp"
     mkdir -p /data/xapps_fw
-    cp -f "$MODPATH/hotword-util/com.android.hotwordenrollment.common.util.jar" /data/xapps_fw/com.android.hotwordenrollment.common.util.jar
-    chown 0:0 /data/xapps_fw /data/xapps_fw/com.android.hotwordenrollment.common.util.jar 2>/dev/null || true
+    chown 0:0 /data/xapps_fw 2>/dev/null || true
     chmod 0755 /data/xapps_fw
-    chmod 0644 /data/xapps_fw/com.android.hotwordenrollment.common.util.jar
     chcon u:object_r:system_file:s0 /data/xapps_fw 2>/dev/null || chcon u:object_r:apk_data_file:s0 /data/xapps_fw 2>/dev/null || true
-    chcon u:object_r:system_file:s0 /data/xapps_fw/com.android.hotwordenrollment.common.util.jar 2>/dev/null ||
-        chcon u:object_r:apk_data_file:s0 /data/xapps_fw/com.android.hotwordenrollment.common.util.jar 2>/dev/null || true
+    if cp -f "$MODPATH/hotword-util/com.android.hotwordenrollment.common.util.jar" "$jar_tmp"; then
+        chown 0:0 "$jar_tmp" 2>/dev/null || true
+        chmod 0644 "$jar_tmp"
+        chcon u:object_r:system_file:s0 "$jar_tmp" 2>/dev/null ||
+            chcon u:object_r:apk_data_file:s0 "$jar_tmp" 2>/dev/null || true
+        mv -f "$jar_tmp" "$jar_dst" || rm -f "$jar_tmp"
+    else
+        rm -f "$jar_tmp"
+    fi
 fi
 /system/bin/sh "$MODPATH/prepare-audio.sh"
+# Stage Qualcomm GPP game whitelist inside the module tree now so KSU/Magisk mounts it natively on the first boot.
+XAPPS_MODDIR="$MODPATH" /system/bin/sh "$MODPATH/sync-gpp-games.sh" > /dev/null 2>&1 || true
 
 # Magic-Mount-RS does not mount /product on some versions; XGoogle's system parts live there.
 meta=$(readlink -f /data/adb/metamodule 2>/dev/null)

@@ -112,7 +112,7 @@ final class ClearParticles {
         XposedInterface.Invoker original = xposed.getInvoker(dismissAll).setType(XposedInterface.Invoker.Type.ORIGIN);
 
         xposed.hook(dismissAll).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-            if (running) return chain.proceed();
+            if (running) return null;
             ViewGroup stack = (ViewGroup) chain.getThisObject();
             if (stack == null) return chain.proceed();
             List<View> rows = new ArrayList<>();
@@ -246,8 +246,8 @@ final class ClearParticles {
                 int[] rootAt = new int[2];
                 root.getLocationInWindow(rootAt);
                 long stagger = n <= 1 ? 0 : Math.min(STAGGER_MAX, STAGGER_SPAN / (n - 1));
-                int perCard = Math.max(400, Math.min(PER_CARD, TOTAL / n));
-                int capacity = Math.min(TOTAL, n * perCard);
+                int perCard = Math.max(1, Math.min(PER_CARD, TOTAL / n));
+                int capacity = (int) Math.min(TOTAL, (long) n * perCard);
                 float[] x = new float[capacity], y = new float[capacity], born = new float[capacity], vx = new float[capacity];
                 float[] vy = new float[capacity], life = new float[capacity], alpha = new float[capacity];
                 boolean[] small = new boolean[capacity];

@@ -5,7 +5,6 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
@@ -26,9 +25,16 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.Toast;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.RandomAccessFile;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.channels.FileLock;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import org.json.JSONArray;
@@ -45,9 +51,15 @@ final class SidebarHooks {
     private static final String HEADER = "xsecurity.sidebar.header";
     private static final String CLIPS = "xsecurity_clipboard";
     private static final int MAX = 50;
-    private static final int HEADER_HEIGHT_2X2_DP = 88;
+    private static final int SIDEBAR_WIDTH_2COL_DP = 132;
+    private static final int HEADER_HEIGHT_2X2_DP = 84;
     private static final int HEADER_HEIGHT_SINGLE_DP = 46;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final java.util.WeakHashMap<Object, Boolean> TURBO_PLAIN = new java.util.WeakHashMap<>();
+    private static volatile java.lang.ref.WeakReference<Object> lastTurbo = new java.lang.ref.WeakReference<>(null);
+    private static volatile boolean lastTurboPlain = true;
+    private static volatile Field turboDockWidthField;
+    private static volatile int stockDockWidthPx;
     private static volatile boolean listening;
     private static java.lang.ref.WeakReference<android.app.Dialog> activeHistoryDialog = new java.lang.ref.WeakReference<>(null);
     private static volatile boolean blurMethodsInit;
@@ -61,7 +73,7 @@ final class SidebarHooks {
         this.hooks = hooks;
         this.loader = loader;
         this.clipboard = Features.enabled(Features.SIDEBAR_CLIPBOARD);
-        this.twoColumns = false;
+        this.twoColumns = Features.enabled(Features.SIDEBAR_GRID);
     }
 
     void install(DexTargets targets) throws Throwable {
@@ -73,6 +85,7 @@ final class SidebarHooks {
                 return result;
             });
         }
+        hookTurboMode(targets);
         List<Class<?>> panels = targets.classesUsing("kashi_sidebar_panel", "NewDock updateDockModelList data size: ");
         if (panels.isEmpty()) throw new ClassNotFoundException("Sidebar panel not found");
         for (Class<?> panel : panels) {
@@ -80,17 +93,16 @@ final class SidebarHooks {
                 hooks.install(c, chain -> {
                     Object result = chain.proceed();
                     ViewGroup view = (ViewGroup) chain.getThisObject();
-                    MAIN.post(() -> {
-                        try { decorate(view); } catch (Throwable t) { hooks.error("sidebar tools", t); }
-                    });
+                    attachSync(view);
                     return result;
                 });
             }
         }
-        adjustDockHeight(targets);
+        adjustDockMetrics(targets);
+        hookOs3SwipeGuard();
         if (twoColumns) {
-            widenPanel();
-            fitAllAppsDrawer();
+            fitAllAppsDrawer(targets);
+            hookDockEditForGrid();
         }
     }
 
@@ -142,10 +154,36 @@ final class SidebarHooks {
         long time;
     }
 
-    private static synchronized List<Clip> load(Context context) {
+    private interface ClipMutation { void apply(List<Clip> clips); }
+
+    private static File clipFile(Context context) {
+        Context app = context.getApplicationContext();
+        if (app == null) app = context;
+        return new File(app.getFilesDir(), CLIPS + ".json");
+    }
+
+    private static File clipLockFile(Context context) {
+        Context app = context.getApplicationContext();
+        if (app == null) app = context;
+        return new File(app.getFilesDir(), CLIPS + ".lock");
+    }
+
+    private static List<Clip> readClipsLocked(Context context) {
         List<Clip> out = new ArrayList<>();
         try {
-            JSONArray array = new JSONArray(prefs(context).getString("items", "[]"));
+            File file = clipFile(context);
+            String raw;
+            if (file.isFile() && file.length() < 4 * 1024 * 1024) {
+                raw = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+            } else if (!file.exists()) {
+                // One-time migration from legacy SharedPreferences storage.
+                Context app = context.getApplicationContext();
+                if (app == null) app = context;
+                raw = app.getSharedPreferences(CLIPS, Context.MODE_PRIVATE).getString("items", "[]");
+            } else {
+                raw = "[]";
+            }
+            JSONArray array = new JSONArray(raw);
             for (int i = 0; i < array.length(); i++) {
                 JSONObject o = array.getJSONObject(i);
                 Clip c = new Clip();
@@ -158,35 +196,81 @@ final class SidebarHooks {
         return out;
     }
 
-    private static void save(Context context, List<Clip> clips) {
+    private static void writeClipsLocked(Context context, List<Clip> clips) {
         JSONArray array = new JSONArray();
         try {
             for (Clip c : clips) array.put(new JSONObject().put("t", c.text).put("p", c.pinned).put("d", c.time));
         } catch (Throwable ignored) { }
-        prefs(context).edit().putString("items", array.toString()).apply();
+        File file = clipFile(context);
+        File parent = file.getParentFile();
+        if (parent != null && !parent.isDirectory()) parent.mkdirs();
+        File tmp = new File(parent, CLIPS + "." + android.os.Process.myPid() + "." + Thread.currentThread().getId() + ".tmp");
+        try {
+            byte[] bytes = array.toString().getBytes(StandardCharsets.UTF_8);
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(bytes);
+                fos.getFD().sync();
+            }
+            try {
+                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (Throwable atomicUnsupported) {
+                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Throwable ignored) {
+            tmp.delete();
+        }
     }
 
-    private static SharedPreferences prefs(Context context) {
-        return context.getSharedPreferences(CLIPS, Context.MODE_PRIVATE);
+    /** Reads clipboard history from a private JSON file shared safely across .remote and :ui. */
+    private static synchronized List<Clip> load(Context context) {
+        File lockFile = clipLockFile(context);
+        File parent = lockFile.getParentFile();
+        if (parent != null && !parent.isDirectory()) parent.mkdirs();
+        try (RandomAccessFile raf = new RandomAccessFile(lockFile, "rw");
+             FileLock ignored = raf.getChannel().lock()) {
+            return readClipsLocked(context);
+        } catch (Throwable t) {
+            return readClipsLocked(context);
+        }
     }
 
-    private static synchronized void add(Context context, String text) {
-        List<Clip> clips = load(context);
-        boolean pinned = false;
-        for (int i = clips.size() - 1; i >= 0; i--) {
-            if (clips.get(i).text.equals(text)) { pinned = clips.get(i).pinned; clips.remove(i); }
+    private static synchronized void mutate(Context context, ClipMutation mutation) {
+        File lockFile = clipLockFile(context);
+        File parent = lockFile.getParentFile();
+        if (parent != null && !parent.isDirectory()) parent.mkdirs();
+        boolean applied = false;
+        try (RandomAccessFile raf = new RandomAccessFile(lockFile, "rw");
+             FileLock ignored = raf.getChannel().lock()) {
+            List<Clip> clips = readClipsLocked(context);
+            applied = true;
+            mutation.apply(clips);
+            writeClipsLocked(context, clips);
+        } catch (Throwable t) {
+            if (!applied) {
+                List<Clip> clips = readClipsLocked(context);
+                mutation.apply(clips);
+                writeClipsLocked(context, clips);
+            }
         }
-        Clip c = new Clip();
-        c.text = text;
-        c.pinned = pinned;
-        c.time = System.currentTimeMillis();
-        clips.add(0, c);
-        int unpinned = 0;
-        for (int i = 0; i < clips.size(); i++) {
-            if (clips.get(i).pinned) continue;
-            if (++unpinned > MAX) { clips.remove(i); i--; }
-        }
-        save(context, clips);
+    }
+
+    private static void add(Context context, String text) {
+        mutate(context, clips -> {
+            boolean pinned = false;
+            for (int i = clips.size() - 1; i >= 0; i--) {
+                if (clips.get(i).text.equals(text)) { pinned = clips.get(i).pinned; clips.remove(i); }
+            }
+            Clip c = new Clip();
+            c.text = text;
+            c.pinned = pinned;
+            c.time = System.currentTimeMillis();
+            clips.add(0, c);
+            int unpinned = 0;
+            for (int i = 0; i < clips.size(); i++) {
+                if (clips.get(i).pinned) continue;
+                if (++unpinned > MAX) { clips.remove(i); i--; }
+            }
+        });
     }
 
     /** Title, empty, copied, pin, unpin, delete, clear, clear question, copy. */
@@ -341,11 +425,9 @@ final class SidebarHooks {
                 pinBtn.setPadding(iconPad, iconPad, iconPad, iconPad);
                 pinBtn.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 pinBtn.setOnClickListener(v -> {
-                    synchronized (SidebarHooks.class) {
-                        List<Clip> all = load(context);
+                    mutate(context, all -> {
                         for (Clip c : all) if (c.text.equals(item.text)) { c.pinned = !c.pinned; break; }
-                        save(context, all);
-                    }
+                    });
                     populate[0].run();
                 });
                 actions.addView(pinBtn, new LinearLayout.LayoutParams(iconBox, iconBox));
@@ -355,13 +437,11 @@ final class SidebarHooks {
                 delBtn.setPadding(iconPad, iconPad, iconPad, iconPad);
                 delBtn.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 delBtn.setOnClickListener(v -> {
-                    synchronized (SidebarHooks.class) {
-                        List<Clip> all = load(context);
+                    mutate(context, all -> {
                         for (int k = all.size() - 1; k >= 0; k--) {
                             if (all.get(k).text.equals(item.text)) { all.remove(k); break; }
                         }
-                        save(context, all);
-                    }
+                    });
                     populate[0].run();
                 });
                 LinearLayout.LayoutParams delLp = new LinearLayout.LayoutParams(iconBox, iconBox);
@@ -398,11 +478,7 @@ final class SidebarHooks {
         populate[0].run();
 
         clearBtn.setOnClickListener(v -> confirm(context, () -> {
-            synchronized (SidebarHooks.class) {
-                List<Clip> kept = new ArrayList<>();
-                for (Clip c : load(context)) if (c.pinned) kept.add(c);
-                save(context, kept);
-            }
+            mutate(context, all -> all.removeIf(c -> !c.pinned));
             populate[0].run();
         }));
 
@@ -571,31 +647,276 @@ final class SidebarHooks {
         return false;
     }
 
+    // --- Mode tracking & per-mode panel synchronization ---------------------------------------
+
+    /**
+     * Tracks whether the active TurboLayout is a plain app sidebar (dockType == 4) versus
+     * Game Turbo (1), Video Toolbox (3), or Call Toolbox (5). Two-column layout and quick tool
+     * buttons apply ONLY to the plain sidebar so Game Turbo / Video / Call panels keep exact
+     * stock width, alignment, and 1-column dock spacing.
+     */
+    private void hookTurboMode(DexTargets targets) {
+        try {
+            List<Method> setParams = targets.usingStrings("sidebar_turbo_setparams", "void", "setParams: expandTurbo = ");
+            for (Method m : setParams) {
+                hooks.install(m, chain -> {
+                    Object res = chain.proceed();
+                    try {
+                        Object turbo = chain.getThisObject();
+                        boolean plain = true;
+                        for (Object arg : chain.getArgs()) {
+                            Boolean parsed = parsePlainFromMode(arg);
+                            if (parsed != null) { plain = parsed; break; }
+                        }
+                        synchronized (TURBO_PLAIN) {
+                            TURBO_PLAIN.put(turbo, plain);
+                        }
+                        lastTurbo = new java.lang.ref.WeakReference<>(turbo);
+                        lastTurboPlain = plain;
+                        applyTurboDockWidth(turbo, plain);
+                    } catch (Throwable t) {
+                        hooks.error("sidebar turbo mode", t);
+                    }
+                    return res;
+                });
+            }
+        } catch (Throwable t) {
+            hooks.error("sidebar turbo mode hook", t);
+        }
+    }
+
+    private static Boolean parsePlainFromMode(Object mode) {
+        if (mode == null) return null;
+        String s = mode.toString();
+        if (s == null || !s.contains("DockWindowType{")) return null;
+        int idx = s.indexOf("dockType=");
+        if (idx < 0) return null;
+        int start = idx + 9;
+        int end = start;
+        while (end < s.length() && (Character.isDigit(s.charAt(end)) || s.charAt(end) == '-')) end++;
+        if (end == start) return null;
+        try {
+            int type = Integer.parseInt(s.substring(start, end));
+            // 1 = Game Turbo, 3 = Video Toolbox, 4 = Plain Sidebar, 5 = Call Toolbox
+            return type != 1 && type != 3 && type != 5;
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    private static int stockDockWidth(Context context) {
+        if (stockDockWidthPx > 0) return stockDockWidthPx;
+        if (context == null) return 0;
+        int id = context.getResources().getIdentifier("dock_panel_width", "dimen", "com.miui.securitycenter");
+        if (id == 0) id = context.getResources().getIdentifier("dock_panel_width", "dimen", context.getPackageName());
+        if (id != 0) {
+            int px = context.getResources().getDimensionPixelOffset(id);
+            if (px > 0) stockDockWidthPx = px;
+        }
+        return stockDockWidthPx;
+    }
+
+    private static int twoColWidth(Context context) {
+        return Math.round(SIDEBAR_WIDTH_2COL_DP * context.getResources().getDisplayMetrics().density);
+    }
+
+    private void applyTurboDockWidth(Object turbo, boolean plain) {
+        if (!(turbo instanceof View)) return;
+        Context ctx = ((View) turbo).getContext();
+        int stockW = stockDockWidth(ctx);
+        if (stockW <= 0) return;
+        int wideW = twoColWidth(ctx);
+        int want = (plain && twoColumns) ? wideW : stockW;
+        try {
+            Field f = turboDockWidthField;
+            if (f == null) {
+                for (Field cand : turbo.getClass().getDeclaredFields()) {
+                    if (cand.getType() != int.class) continue;
+                    cand.setAccessible(true);
+                    int v = cand.getInt(turbo);
+                    if (v == stockW || v == wideW) {
+                        f = cand;
+                        turboDockWidthField = cand;
+                        break;
+                    }
+                }
+            }
+            if (f != null) {
+                f.setInt(turbo, want);
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    private static boolean isCurrentTurboPlain() {
+        Object turbo = lastTurbo.get();
+        if (turbo != null) {
+            synchronized (TURBO_PLAIN) {
+                Boolean b = TURBO_PLAIN.get(turbo);
+                if (b != null) return b;
+            }
+            Boolean detected = inspectTurboPlain(turbo);
+            if (detected != null) return detected;
+        }
+        return lastTurboPlain;
+    }
+
+    private static boolean isPlainSidebar(ViewGroup panel) {
+        for (android.view.ViewParent p = panel.getParent(); p instanceof View; p = p.getParent()) {
+            if (p.getClass().getName().endsWith(".TurboLayout")) {
+                synchronized (TURBO_PLAIN) {
+                    Boolean cached = TURBO_PLAIN.get(p);
+                    if (cached != null) return cached;
+                }
+                Boolean detected = inspectTurboPlain(p);
+                if (detected != null) {
+                    synchronized (TURBO_PLAIN) {
+                        TURBO_PLAIN.put(p, detected);
+                    }
+                    lastTurbo = new java.lang.ref.WeakReference<>(p);
+                    lastTurboPlain = detected;
+                    return detected;
+                }
+                break;
+            }
+        }
+        return isCurrentTurboPlain();
+    }
+
+    private static Boolean inspectTurboPlain(Object turbo) {
+        try {
+            for (Field f : turbo.getClass().getDeclaredFields()) {
+                if (f.getType().isPrimitive()) continue;
+                f.setAccessible(true);
+                Boolean parsed = parsePlainFromMode(f.get(turbo));
+                if (parsed != null) return parsed;
+            }
+        } catch (Throwable ignored) { }
+        try {
+            Object box = turbo.getClass().getMethod("getBoxView").invoke(turbo);
+            if (box != null) return false;
+            Object gt = turbo.getClass().getMethod("getGameTurboLayout").invoke(turbo);
+            if (gt != null) return false;
+            Object vt = turbo.getClass().getMethod("getVideoBoxViewAdapter").invoke(turbo);
+            if (vt != null) return false;
+            Object ct = turbo.getClass().getMethod("getConversationViewAdapter").invoke(turbo);
+            if (ct != null) return false;
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
+    private void attachSync(ViewGroup panel) {
+        panel.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) {
+                try { decorate(panel); } catch (Throwable t) { hooks.error("sidebar sync", t); }
+                MAIN.post(() -> {
+                    try { decorate(panel); } catch (Throwable t) { hooks.error("sidebar sync post", t); }
+                });
+            }
+            @Override public void onViewDetachedFromWindow(View v) { }
+        });
+        MAIN.post(() -> {
+            try { decorate(panel); } catch (Throwable t) { hooks.error("sidebar tools", t); }
+        });
+    }
+
     // --- Tools on top of the sidebar ----------------------------------------------------------
 
     private void decorate(ViewGroup panel) {
-        if (panel.findViewWithTag(HEADER) != null) return;
         Context context = panel.getContext();
         float dp = context.getResources().getDisplayMetrics().density;
         boolean dark = (context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
         View list = null;
+        View bottomIcon = null;
         for (int i = 0; i < panel.getChildCount(); i++) {
             View child = panel.getChildAt(i);
-            if (child.getClass().getName().contains("RecyclerView")) list = child;
+            if (child.getClass().getName().contains("RecyclerView")) {
+                list = child;
+            } else if (child.getLayoutParams() instanceof FrameLayout.LayoutParams flp
+                    && (flp.gravity & Gravity.BOTTOM) == Gravity.BOTTOM) {
+                bottomIcon = child;
+            }
         }
         if (list == null) return;
 
+        boolean plain = isPlainSidebar(panel);
+        boolean useGrid = plain && twoColumns;
+        boolean showHeader = useGrid || (plain && clipboard);
+
+        // Keep TurboLayout / p0 width strictly matched to the active mode.
+        int stockW = stockDockWidth(context);
+        int targetW = useGrid ? twoColWidth(context) : stockW;
+        ViewGroup.LayoutParams panelLp = panel.getLayoutParams();
+        if (panelLp != null && targetW > 0 && panelLp.width > 0 && panelLp.width != targetW) {
+            panelLp.width = targetW;
+            panel.setLayoutParams(panelLp);
+        }
+
+        View existingHeader = panel.findViewWithTag(HEADER);
+        int headerHeight = 0;
+        if (showHeader) {
+            headerHeight = useGrid ? Math.round(HEADER_HEIGHT_2X2_DP * dp) : Math.round(44 * dp);
+            if (existingHeader == null) {
+                existingHeader = buildHeader(panel, context, dark, dp, useGrid, headerHeight);
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, headerHeight, Gravity.TOP);
+                lp.topMargin = Math.round(10 * dp);
+                panel.addView(existingHeader, lp);
+            } else {
+                existingHeader.setVisibility(View.VISIBLE);
+            }
+        } else if (existingHeader != null) {
+            existingHeader.setVisibility(View.GONE);
+        }
+
+        if (list.getLayoutParams() instanceof ViewGroup.MarginLayoutParams listParams) {
+            int wantTop = showHeader ? (Math.round(10 * dp) + headerHeight + Math.round(6 * dp)) : 0;
+            int stockBottom = Math.round(60 * dp);
+            int wantBottom = stockBottom;
+            if (showHeader) {
+                wantBottom = Math.round(70 * dp);
+                if (bottomIcon != null && bottomIcon.getLayoutParams() != null) {
+                    int bh = bottomIcon.getLayoutParams().height;
+                    int bm = bottomIcon.getLayoutParams() instanceof ViewGroup.MarginLayoutParams mlp ? mlp.bottomMargin : 0;
+                    if (bh > 0) wantBottom = Math.max(wantBottom, bh + bm + Math.round(10 * dp));
+                }
+            }
+            if (listParams.topMargin != wantTop || listParams.bottomMargin != wantBottom) {
+                listParams.topMargin = wantTop;
+                listParams.bottomMargin = wantBottom;
+                list.setLayoutParams(listParams);
+            }
+        }
+
+        if (useGrid) {
+            int sidePad = Math.round(4 * dp);
+            list.setPadding(sidePad, Math.round(2 * dp), sidePad, Math.round(4 * dp));
+            if (list instanceof ViewGroup vg) vg.setClipToPadding(true);
+            list.setFadingEdgeLength(Math.round(16 * dp));
+            ensureLayoutManager(list, context, true);
+        } else if (showHeader) {
+            list.setPadding(0, Math.round(2 * dp), 0, Math.round(4 * dp));
+            if (list instanceof ViewGroup vg) vg.setClipToPadding(true);
+            list.setFadingEdgeLength(Math.round(16 * dp));
+            ensureLayoutManager(list, context, false);
+        } else {
+            // Exact stock 1-column dock inside Game Turbo, Video Toolbox, and Call Toolbox.
+            list.setPadding(0, 0, 0, Math.round(12 * dp));
+            if (list instanceof ViewGroup vg) vg.setClipToPadding(false);
+            list.setFadingEdgeLength(Math.round(54 * dp));
+            ensureLayoutManager(list, context, false);
+        }
+    }
+
+    private View buildHeader(ViewGroup panel, Context context, boolean dark, float dp, boolean useGrid, int headerHeight) {
         int padH = Math.round(6 * dp);
         int gap = Math.round(6 * dp);
         LinearLayout header = new LinearLayout(context);
         header.setTag(HEADER);
         header.setOrientation(LinearLayout.VERTICAL);
         header.setGravity(Gravity.CENTER_HORIZONTAL);
-        header.setPadding(padH, Math.round(4 * dp), padH, Math.round(4 * dp));
-
-        int headerHeight;
-        if (twoColumns) {
+        if (useGrid) {
+            header.setPadding(padH, Math.round(2 * dp), padH, Math.round(2 * dp));
             int btnH = Math.round(37 * dp);
             LinearLayout row1 = toolRow(context);
             row1.addView(toolButton(context, Glyph.SCREENSHOT, dark, dp, v -> screenshot(panel)), rowCell(btnH, gap / 2));
@@ -603,51 +924,57 @@ final class SidebarHooks {
 
             LinearLayout row2 = toolRow(context);
             if (clipboard) {
-                row2.addView(toolButton(context, Glyph.CLIPBOARD, dark, dp, v -> closeThen(panel, () -> showHistory(context))), rowCell(btnH, gap / 2));
+                row2.addView(toolButton(context, Glyph.CLIPBOARD, dark, dp, v -> showHistory(context, panel)), rowCell(btnH, gap / 2));
+            } else {
+                row2.addView(toolButton(context, Glyph.SCAN, dark, dp, v -> closeThen(panel, () -> scanner(context))), rowCell(btnH, gap / 2));
             }
-            row2.addView(toolButton(context, Glyph.SEARCH, dark, dp, v -> closeThen(panel, () -> circleToSearch(context))), rowCell(btnH, gap / 2));
+            View searchBtn = toolButton(context, Glyph.SEARCH, dark, dp, v -> closeThen(panel, () -> circleToSearch(context)));
+            searchBtn.setOnLongClickListener(v -> {
+                closeThen(panel, () -> scanner(context));
+                return true;
+            });
+            row2.addView(searchBtn, rowCell(btnH, gap / 2));
 
             header.addView(row1, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, btnH));
             LinearLayout.LayoutParams r2p = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, btnH);
             r2p.topMargin = gap;
             header.addView(row2, r2p);
-            headerHeight = Math.round(HEADER_HEIGHT_2X2_DP * dp);
-        } else if (clipboard) {
-            int btnSize = Math.round(44 * dp);
+        } else {
             header.setPadding(padH, 0, padH, 0);
             header.addView(toolButton(context, Glyph.CLIPBOARD, dark, dp, v -> showHistory(context, panel)),
-                    new LinearLayout.LayoutParams(btnSize, btnSize));
-            headerHeight = btnSize;
-        } else {
-            return;
+                    new LinearLayout.LayoutParams(headerHeight, headerHeight));
         }
+        return header;
+    }
 
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, headerHeight, Gravity.TOP);
-        lp.topMargin = Math.round(10 * dp);
-        panel.addView(header, lp);
-
-        if (list.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
-            ViewGroup.MarginLayoutParams listParams = (ViewGroup.MarginLayoutParams) list.getLayoutParams();
-            listParams.topMargin += headerHeight + Math.round(4 * dp);
-            list.setLayoutParams(listParams);
-        }
-
-        if (twoColumns) {
-            int sidePad = Math.round(4 * dp);
-            list.setPadding(sidePad, list.getPaddingTop(), sidePad, list.getPaddingBottom());
-            try {
-                Class<?> grid = Class.forName("androidx.recyclerview.widget.GridLayoutManager", false, list.getClass().getClassLoader());
-                Object manager = grid.getConstructor(Context.class, int.class).newInstance(context, 2);
-                for (Method m : list.getClass().getMethods()) {
-                    if (m.getName().equals("setLayoutManager") && m.getParameterCount() == 1) {
-                        m.invoke(list, manager);
-                        break;
-                    }
+    private void ensureLayoutManager(View list, Context context, boolean grid) {
+        try {
+            Object cur = null;
+            for (Method m : list.getClass().getMethods()) {
+                if (m.getName().equals("getLayoutManager") && m.getParameterCount() == 0) {
+                    cur = m.invoke(list);
+                    break;
                 }
-            } catch (Throwable t) {
-                hooks.error("sidebar two columns", t);
             }
+            boolean isGrid = cur != null && cur.getClass().getName().endsWith("GridLayoutManager");
+            if (grid == isGrid && cur != null) return;
+            ClassLoader rvCl = list.getClass().getClassLoader();
+            Object manager;
+            if (grid) {
+                Class<?> glm = Class.forName("androidx.recyclerview.widget.GridLayoutManager", false, rvCl);
+                manager = glm.getConstructor(Context.class, int.class).newInstance(context, 2);
+            } else {
+                Class<?> llm = Class.forName("androidx.recyclerview.widget.LinearLayoutManager", false, rvCl);
+                manager = llm.getConstructor(Context.class).newInstance(context);
+            }
+            for (Method m : list.getClass().getMethods()) {
+                if (m.getName().equals("setLayoutManager") && m.getParameterCount() == 1) {
+                    m.invoke(list, manager);
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            hooks.error("sidebar layout manager", t);
         }
     }
 
@@ -737,7 +1064,30 @@ final class SidebarHooks {
         }
     }
 
+    private static void scanner(Context context) {
+        try {
+            Intent launch = context.getPackageManager().getLaunchIntentForPackage("com.xiaomi.scanner");
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(launch);
+                return;
+            }
+        } catch (Throwable ignored) { }
+        try {
+            context.startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse("googleapp://lens"))
+                    .setPackage("com.google.android.googlequicksearchbox").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (Throwable ignored) { }
+    }
+
     private static void circleToSearch(Context context) {
+        // Android 15/16 native ContextualSearchManager (works directly from system UID 1000).
+        try {
+            Object csm = context.getSystemService("contextual_search");
+            if (csm != null) {
+                csm.getClass().getMethod("startContextualSearch", int.class).invoke(csm, 2);
+                return;
+            }
+        } catch (Throwable ignored) { }
         Intent ask = new Intent("io.github.leekin2.xgoogle.CIRCLE_TO_SEARCH").setPackage("com.android.systemui");
         context.sendOrderedBroadcast(ask, null, new android.content.BroadcastReceiver() {
             @Override public void onReceive(Context c, Intent intent) {
@@ -745,14 +1095,16 @@ final class SidebarHooks {
                 try {
                     c.startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse("googleapp://lens"))
                             .setPackage("com.google.android.googlequicksearchbox").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                } catch (Throwable ignored) { }
+                } catch (Throwable ignored) {
+                    scanner(c);
+                }
             }
         }, null, 0, null, null);
     }
 
     /** Crisp vector icons drawn in theme-adaptive color so every tool button is sharp and visible. */
     private static final class Glyph extends Drawable {
-        static final int CLIPBOARD = 0, SEARCH = 1, SCREENSHOT = 2, RECORD = 3;
+        static final int CLIPBOARD = 0, SEARCH = 1, SCREENSHOT = 2, RECORD = 3, SCAN = 4;
         private final int kind;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -797,6 +1149,19 @@ final class SidebarHooks {
                     canvas.drawCircle(l + s * 0.5f, t + s * 0.5f, s * 0.36f, paint);
                     canvas.drawCircle(l + s * 0.5f, t + s * 0.5f, s * 0.18f, fill);
                     break;
+                case SCAN: {
+                    float a = s * 0.18f, b = s * 0.36f, c = s * 0.64f, d = s * 0.82f;
+                    canvas.drawLine(l + a, t + b, l + a, t + a, paint);
+                    canvas.drawLine(l + a, t + a, l + b, t + a, paint);
+                    canvas.drawLine(l + c, t + a, l + d, t + a, paint);
+                    canvas.drawLine(l + d, t + a, l + d, t + b, paint);
+                    canvas.drawLine(l + a, t + c, l + a, t + d, paint);
+                    canvas.drawLine(l + a, t + d, l + b, t + d, paint);
+                    canvas.drawLine(l + c, t + d, l + d, t + d, paint);
+                    canvas.drawLine(l + d, t + c, l + d, t + d, paint);
+                    canvas.drawLine(l + a, t + s * 0.50f, l + d, t + s * 0.50f, paint);
+                    break;
+                }
                 default: {
                     // Exact 24x24 filled Material clipboard glyph with clip ring cutout + 3 text lines.
                     float u = s / 24f;
@@ -832,10 +1197,13 @@ final class SidebarHooks {
         @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
     }
 
-    // --- Dynamic height & width sizing ------------------------------------------------------
+    // --- Dynamic height & width sizing (plain sidebar only) ---------------------------------
 
-    /** Adds header height to TurboUtils.getNewDockHeight (y2.c) and clamps cleanly to max dock height. */
-    private void adjustDockHeight(DexTargets targets) {
+    /**
+     * Adjusts TurboUtils dock height (y2.c) and animation width (y2.g) ONLY for the plain
+     * sidebar. Game Turbo, Video Toolbox, and Call Toolbox keep exact stock metrics.
+     */
+    private void adjustDockMetrics(DexTargets targets) {
         try {
             List<Method> methods = targets.usingStrings("kashi_sidebar_height", "int", "getNewDockHeight dockModelList: ");
             if (methods.isEmpty()) return;
@@ -852,75 +1220,113 @@ final class SidebarHooks {
             Method maxMethod = maxHeightMethod;
             hooks.install(getHeight, chain -> {
                 Object result = chain.proceed();
-                if (!(result instanceof Integer)) return result;
+                if (!(result instanceof Integer) || !isCurrentTurboPlain()) return result;
+                if (!twoColumns && !clipboard) return result;
                 try {
                     int h = (Integer) result;
                     Context app = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
                     if (app == null) return result;
                     float dp = app.getResources().getDisplayMetrics().density;
-                    int extra = Math.round((twoColumns ? HEADER_HEIGHT_2X2_DP + 18 : HEADER_HEIGHT_SINGLE_DP + 18) * dp);
-                    int out = h + extra;
-                    if (maxMethod != null) {
-                        int maxH = (Integer) maxMethod.invoke(null);
-                        if (maxH > 0) out = Math.min(out, maxH);
+                    int maxH = maxMethod != null ? (Integer) maxMethod.invoke(null) : 0;
+                    int out;
+                    if (twoColumns) {
+                        if (maxH > 0 && h >= maxH) {
+                            out = maxH;
+                        } else {
+                            int approxItems = Math.max(1, Math.round((h - 72f * dp) / (60f * dp)));
+                            int rows = (approxItems + 1) / 2;
+                            out = Math.round((100f + rows * 60f + 72f) * dp);
+                        }
+                    } else {
+                        out = h + Math.round((HEADER_HEIGHT_SINGLE_DP + 14) * dp);
                     }
+                    if (maxH > 0) out = Math.min(out, maxH);
                     return out;
                 } catch (Throwable ignored) {
                     return result;
                 }
             });
+
+            // Hook TurboUtils.getNewDockWidth (y2.g) for smooth open/close animations in plain 2-col mode.
+            if (twoColumns) {
+                List<Method> widthCands = targets.matching("sidebar_dock_width_util", () ->
+                        org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                                .declaredClass(util.getName())
+                                .returnType("int")
+                                .paramCount(0)
+                                .addInvoke(org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                                        .declaredClass("android.content.res.Resources")
+                                        .name("getDimensionPixelOffset")));
+                for (Method m : widthCands) {
+                    if (m.equals(getHeight)) continue;
+                    hooks.install(m, chain -> {
+                        Object result = chain.proceed();
+                        if (!(result instanceof Integer) || !isCurrentTurboPlain()) return result;
+                        try {
+                            Context app = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
+                            if (app == null) return result;
+                            int stockW = stockDockWidth(app);
+                            if (stockW > 0 && (Integer) result == stockW) {
+                                return twoColWidth(app);
+                            }
+                        } catch (Throwable ignored) { }
+                        return result;
+                    });
+                }
+            }
+
+            // Tighten excessive landscape edge padding (y2.h, ~45dp stock) down to 12dp to match top/bottom spacing.
+            try {
+                Class<?> turboCls = Class.forName("com.miui.gamebooster.windowmanager.newbox.TurboLayout", false, loader);
+                Method getBoxW = turboCls.getDeclaredMethod("getBoxViewWidth");
+                for (Method m : targets.invokedBy("sidebar_horiz_pad_invokes", getBoxW)) {
+                    if (m.getDeclaringClass().equals(util) && m.getParameterCount() == 0 && m.getReturnType() == int.class) {
+                        hooks.install(m, chain -> {
+                            Object result = chain.proceed();
+                            if (!(result instanceof Integer)) return result;
+                            try {
+                                Context app = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
+                                if (app == null) return result;
+                                int cap = Math.round(12f * app.getResources().getDisplayMetrics().density);
+                                int cur = (Integer) result;
+                                return cur > cap ? cap : cur;
+                            } catch (Throwable ignored) {
+                                return result;
+                            }
+                        });
+                        break;
+                    }
+                }
+            } catch (Throwable t) {
+                hooks.error("sidebar horizontal padding", t);
+            }
         } catch (Throwable t) {
-            hooks.error("sidebar dock height", t);
+            hooks.error("sidebar dock metrics", t);
         }
     }
 
-    /** Doubles dock_panel_width for two columns of icons + 2x2 tool grid. */
-    private void widenPanel() throws Throwable {
-        Method offset = android.content.res.Resources.class.getDeclaredMethod("getDimensionPixelOffset", int.class);
-        Method size = android.content.res.Resources.class.getDeclaredMethod("getDimensionPixelSize", int.class);
-        int[] id = {0};
-        XposedFriendly hook = chain -> {
-            Object value = chain.proceed();
-            if (id[0] == 0) {
-                // Looked up in the Security app's own resources. The first caller can be the
-                // system's resources, where the name does not exist: that answer is not kept,
-                // so the lookup is tried again until the app's resources are ready.
-                try {
-                    Context app = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
-                    if (app != null) {
-                        int found = app.getResources().getIdentifier("dock_panel_width", "dimen", app.getPackageName());
-                        // The app's own answer is final: -1 means this version has no such size.
-                        id[0] = found != 0 ? found : -1;
-                    }
-                } catch (Throwable ignored) { }
-            }
-            if (id[0] != 0 && (int) chain.getArg(0) == id[0] && value instanceof Integer) {
-                float dp = ((android.content.res.Resources) chain.getThisObject()).getDisplayMetrics().density;
-                return (Integer) value * 2 - Math.round(8 * dp);
-            }
-            return value;
-        };
-        hooks.install(offset, hook::intercept);
-        hooks.install(size, hook::intercept);
-    }
-
-    /** Shrinks the All-Apps drawer width when opened beside a 2-column sidebar so it never clips off-screen. */
-    private void fitAllAppsDrawer() {
+    /** Shrinks the All-Apps drawer width when opened beside a 2-column plain sidebar so it never clips off-screen. */
+    private void fitAllAppsDrawer(DexTargets targets) {
         try {
-            Class<?> helper = Class.forName("com.miui.dock.allapps.x", false, loader);
+            Class<?> helper = null;
+            try { helper = Class.forName("com.miui.dock.allapps.x", false, loader); } catch (ClassNotFoundException ignored) { }
+            if (helper == null) {
+                helper = targets.classUsing("sidebar_allapps_helper", "dock_all_apps_grid_margin");
+            }
+            if (helper == null) return;
             for (Method m : helper.getDeclaredMethods()) {
-                if (!m.getName().equals("c") || m.getParameterCount() != 2) continue;
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length != 2 || p[0] != Context.class || m.getReturnType().isPrimitive()
+                        || m.getReturnType() == void.class) continue;
                 hooks.install(m, chain -> {
                     Object res = chain.proceed();
-                    if (res == null || !(chain.getArg(0) instanceof Context)) return res;
+                    if (res == null || !(chain.getArg(0) instanceof Context) || !isCurrentTurboPlain()) return res;
                     try {
                         Context ctx = (Context) chain.getArg(0);
                         int screenW = ctx.getResources().getDisplayMetrics().widthPixels;
                         float dp = ctx.getResources().getDisplayMetrics().density;
-                        int dockId = ctx.getResources().getIdentifier("dock_panel_width", "dimen", "com.miui.securitycenter");
-                        int dockW = dockId != 0 ? ctx.getResources().getDimensionPixelOffset(dockId) : Math.round(120 * dp);
+                        int dockW = twoColWidth(ctx);
                         int maxDrawerW = Math.max(Math.round(180 * dp), screenW - dockW - Math.round(32 * dp));
-                        // Result object y(columns, width): clamp its int width field if wider than available space.
                         for (Field f : res.getClass().getDeclaredFields()) {
                             if (f.getType() == int.class) {
                                 f.setAccessible(true);
@@ -937,7 +1343,73 @@ final class SidebarHooks {
         }
     }
 
-    private interface XposedFriendly {
-        Object intercept(io.github.libxposed.api.XposedInterface.Chain chain) throws Throwable;
+    /** Updates the sidebar app editor to show a 2-column grid with 20 slots when 2-column mode is on. */
+    private void hookDockEditForGrid() {
+        final java.util.concurrent.atomic.AtomicBoolean adapterHooked = new java.util.concurrent.atomic.AtomicBoolean(false);
+        try {
+            Class<?> editAct = Class.forName("com.miui.dock.edit.DockAppEditActivity", false, loader);
+            Method initView = editAct.getDeclaredMethod("initView");
+            hooks.install(initView, chain -> {
+                Object res = chain.proceed();
+                try {
+                    android.app.Activity act = (android.app.Activity) chain.getThisObject();
+                    int rvId = act.getResources().getIdentifier("rv_frequently_apps", "id", act.getPackageName());
+                    View rv = rvId != 0 ? act.findViewById(rvId) : null;
+                    if (rv != null) {
+                        Class<?> grid = Class.forName("androidx.recyclerview.widget.GridLayoutManager", false, rv.getClass().getClassLoader());
+                        Object lm = grid.getConstructor(Context.class, int.class).newInstance(act, 2);
+                        for (Method m : rv.getClass().getMethods()) {
+                            if (m.getName().equals("setLayoutManager") && m.getParameterCount() == 1) {
+                                m.invoke(rv, lm);
+                                break;
+                            }
+                        }
+                        if (adapterHooked.compareAndSet(false, true)) {
+                            Object adapter = rv.getClass().getMethod("getAdapter").invoke(rv);
+                            if (adapter != null) {
+                                Method count = adapter.getClass().getDeclaredMethod("getItemCount");
+                                hooks.install(count, c2 -> {
+                                    Object r2 = c2.proceed();
+                                    if (r2 instanceof Integer n && n == 10) return 20;
+                                    return r2;
+                                });
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) { }
+                return res;
+            });
+        } catch (Throwable ignored) { }
     }
+
+    /** Clears broken long-swipe sidebar gesture state on HyperOS 3+ where the OS gesture conflicts. */
+    private void hookOs3SwipeGuard() {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            String osCode = (String) sp.getMethod("get", String.class, String.class).invoke(null, "ro.mi.os.version.code", "0");
+            if (Integer.parseInt(osCode.trim()) < 3) return;
+        } catch (Throwable ignored) {
+            return;
+        }
+        try {
+            Class<?> pref = Class.forName("com.miui.dock.settings.DockDescPreference", false, loader);
+            for (Method m : pref.getDeclaredMethods()) {
+                if (m.getReturnType() == void.class && m.getParameterCount() == 0 && m.getName().equals("r")) {
+                    hooks.install(m, chain -> {
+                        try {
+                            Context ctx = (Context) pref.getMethod("getContext").invoke(chain.getThisObject());
+                            if (ctx != null) {
+                                int cur = android.provider.Settings.Secure.getInt(ctx.getContentResolver(), "gb_siderbar_long_swipe", 0);
+                                if (cur != 0) {
+                                    android.provider.Settings.Secure.putInt(ctx.getContentResolver(), "gb_siderbar_long_swipe", 0);
+                                }
+                            }
+                        } catch (Throwable ignored) { }
+                        return chain.proceed();
+                    });
+                }
+            }
+        } catch (Throwable ignored) { }
+    }
+
 }

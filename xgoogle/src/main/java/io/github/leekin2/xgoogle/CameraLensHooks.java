@@ -181,6 +181,14 @@ final class CameraLensHooks {
                         // task (the camera's task closes when the lock screen comes back).
                         intent.setData(Uri.parse("googleapp://lens")).putExtra(LensHooks.KEYGUARD_EXTRA, true)
                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        if (android.os.Build.VERSION.SDK_INT >= 34) {
+                            Bundle existing = (Bundle) chain.getArg(2);
+                            Bundle merged = existing != null ? new Bundle(existing) : new Bundle();
+                            merged.putAll(android.app.ActivityOptions.makeBasic().setShareIdentityEnabled(true).toBundle());
+                            Object[] args = chain.getArgs().toArray();
+                            args[2] = merged;
+                            return chain.proceed(args);
+                        }
                     }
                 }
                 return chain.proceed();

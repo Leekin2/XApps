@@ -64,6 +64,8 @@ final class GoogleMapLayer {
     private static final long DISK_AGE_MS = 60L * 24 * 60 * 60 * 1000;
     private static final int MAX_PLAN = 600;
     private static final int MISSES_PER_SLEEP = 16;
+    private static final int MAX_TILE_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_ERR_DRAIN_BYTES = 64 * 1024;
 
     private final Hooks hooks;
     private final ClassLoader loader;
@@ -844,16 +846,30 @@ final class GoogleMapLayer {
             try (InputStream err = connection.getErrorStream()) {
                 if (err != null) {
                     byte[] sink = new byte[512];
-                    while (err.read(sink) > 0) { /* drain so keep-alive/socket cleans up */ }
+                    int drained = 0;
+                    for (int n; drained < MAX_ERR_DRAIN_BYTES && (n = err.read(sink)) > 0; ) drained += n;
                 }
             } catch (IOException ignored) { }
             connection.disconnect();
             throw new IOException("HTTP " + code);
         }
+        long contentLength = connection.getContentLengthLong();
+        if (contentLength > MAX_TILE_BYTES) {
+            connection.disconnect();
+            throw new IOException("Tile too large: " + contentLength);
+        }
         try (InputStream in = connection.getInputStream()) {
             ByteArrayOutputStream data = new ByteArrayOutputStream(32768);
             byte[] buffer = new byte[16384];
-            for (int read; (read = in.read(buffer)) > 0; ) data.write(buffer, 0, read);
+            int total = 0;
+            for (int read; (read = in.read(buffer)) > 0; ) {
+                total += read;
+                if (total > MAX_TILE_BYTES) {
+                    connection.disconnect();
+                    throw new IOException("Tile response exceeds size limit");
+                }
+                data.write(buffer, 0, read);
+            }
             return data.toByteArray();
         }
     }

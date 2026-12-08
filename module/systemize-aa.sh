@@ -50,7 +50,13 @@ perms=$( {
 } | tr -d '\r' | grep -E '^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$' | sort -u)
 [ -n "$perms" ] || exit 1
 
-mkdir -p "${XML%/*}"
+xml_dir=${XML%/*}
+if [ ! -d "$xml_dir" ]; then
+    mkdir -p "$xml_dir" || exit 1
+    chown 0:0 "$xml_dir" 2>/dev/null || true
+    chmod 0755 "$xml_dir" 2>/dev/null || true
+    chcon u:object_r:system_file:s0 "$xml_dir" 2>/dev/null || true
+fi
 tmp="$XML.$$.tmp"
 {
     printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>'
@@ -64,7 +70,9 @@ tmp="$XML.$$.tmp"
 } > "$tmp" || { rm -f "$tmp"; exit 1; }
 
 if [ ! -f "$XML" ] || ! cmp -s "$tmp" "$XML"; then
+    chown 0:0 "$tmp" 2>/dev/null || true
     chmod 0644 "$tmp"
+    chcon u:object_r:system_file:s0 "$tmp" 2>/dev/null || true
     mv -f "$tmp" "$XML" || { rm -f "$tmp"; exit 1; }
 else
     rm -f "$tmp"

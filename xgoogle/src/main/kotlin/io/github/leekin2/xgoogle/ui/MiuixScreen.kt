@@ -201,6 +201,11 @@ fun MiuixScreen(
                         Toggle(Icons.Rounded.Mic, t.heyGoogle, if (state.companion == CompanionState.NOT_MOUNTED) t.companionNotMountedHint else t.companion(state.companion),
                             state.features[FeaturePolicy.HEY_GOOGLE] == true, available && !state.busy,
                         ) { onSetting(FeaturePolicy.HEY_GOOGLE, it) }
+                        if (state.features[FeaturePolicy.HEY_GOOGLE] == true && state.companion.installed) {
+                            Toggle(Icons.Rounded.Sensors, t.heyGoogleDsp, t.heyGoogleDspSummary,
+                                state.features[FeaturePolicy.HEY_GOOGLE_DSP] != false, available && !state.busy
+                            ) { onSetting(FeaturePolicy.HEY_GOOGLE_DSP, it) }
+                        }
                         Toggle(Icons.Rounded.PowerSettingsNew, t.powerKey, t.powerKeySummary,
                             state.features[FeaturePolicy.POWER_KEY] == true, available && !state.busy
                         ) { onSetting(FeaturePolicy.POWER_KEY, it) }

@@ -13,6 +13,7 @@ public final class IconServerTest {
         try {
             testIpv4Parsing();
             testServeFetchAndSecurity();
+            testSingleUseTokenConsumption();
             testMultiTokenAndEviction();
             testOversizedRequestLineRejected();
             testOversizedResponseRejected();
@@ -63,6 +64,21 @@ public final class IconServerTest {
         check(IconServer.fetch(wrongAddr, true) == null);
     }
 
+    private static void testSingleUseTokenConsumption() {
+        String sample = "com.example.once\tT05DRQ==\n";
+        String addr1 = IconServer.serveOn("127.0.0.1", sample);
+        String addr2 = IconServer.serveOn("127.0.0.1", sample);
+        check(addr1 != null && addr2 != null);
+
+        // First fetch consumes addr1; immediate replay with the exact same token must fail.
+        check(sample.equals(IconServer.fetch(addr1, true)));
+        check(IconServer.fetch(addr1, true) == null);
+
+        // Second distinct token remains valid once, then is also consumed.
+        check(sample.equals(IconServer.fetch(addr2, true)));
+        check(IconServer.fetch(addr2, true) == null);
+    }
+
     private static void testMultiTokenAndEviction() {
         String a1 = IconServer.serveOn("127.0.0.1", "com.a\tQQ==\n");
         String a2 = IconServer.serveOn("127.0.0.1", "com.b\tQg==\n");
@@ -71,12 +87,14 @@ public final class IconServerTest {
         check("com.b\tQg==\n".equals(IconServer.fetch(a1, true)));
         check("com.b\tQg==\n".equals(IconServer.fetch(a2, true)));
 
-        // Issuing 4 more tokens evicts a1 (ring size = 4).
+        // Issuing 4 more tokens evicts an unused earlier token (ring size = 4).
+        String evicted = IconServer.serveOn("127.0.0.1", "com.evict\tRVY=\n");
+        check(evicted != null);
         String latest = null;
         for (int i = 0; i < 4; i++) {
             latest = IconServer.serveOn("127.0.0.1", "com.n" + i + "\tTg==\n");
         }
-        check(IconServer.fetch(a1, true) == null);
+        check(IconServer.fetch(evicted, true) == null);
         check("com.n3\tTg==\n".equals(IconServer.fetch(latest, true)));
     }
 
@@ -131,10 +149,11 @@ public final class IconServerTest {
 
     private static void testShutdownReleasesServer() {
         String addr = IconServer.serveOn("127.0.0.1", "com.example.bye\tQlk=\n");
-        check(addr != null);
+        String unused = IconServer.serveOn("127.0.0.1", "com.example.bye\tQlk=\n");
+        check(addr != null && unused != null);
         check("com.example.bye\tQlk=\n".equals(IconServer.fetch(addr, true)));
         IconServer.shutdown();
-        check(IconServer.fetch(addr, true) == null);
+        check(IconServer.fetch(unused, true) == null);
     }
 
     private static void check(boolean value) {

@@ -65,7 +65,10 @@ if [ -n "$CUR_FP" ] && [ -f "$MODDIR/audio-fp" ]; then
     if [ "$AUDIO_FP" != "$CUR_FP" ]; then
         rm -rf "$MODDIR/system/vendor/etc/audio" "$MODDIR/system/odm/etc/audio" \
                "$MODDIR/system/odm/etc/resourcemanager"*.xml "$MODDIR/system/vendor/etc/resourcemanager"*.xml \
-               "$MODDIR/audio-originals" "$MODDIR/audio-patched" 2>/dev/null
+               "$MODDIR/audio-originals" "$MODDIR/audio-patched" \
+               "$MODDIR/system/product/etc/displayconfig/gpp_app_list" \
+               "$MODDIR/system/system_ext/etc/gpp_app_list" \
+               /data/adb/xapps_gpp_stock_fp 2>/dev/null
         [ -x "$MODDIR/prepare-audio.sh" ] && /system/bin/sh "$MODDIR/prepare-audio.sh" > /dev/null 2>&1
     fi
 fi
@@ -76,10 +79,12 @@ ADSP_CACHED=""
 if [ -n "$CUR_FP" ] && [ -r "$ADSP_CACHE" ]; then
     cached_line=$(cat "$ADSP_CACHE" 2>/dev/null)
     case "$cached_line" in
-        "$CUR_FP|"*) ADSP_CACHED=${cached_line#"$CUR_FP|"} ;;
+        "$CUR_FP|1") ADSP_CACHED=1 ;;
+        "$CUR_FP|0") ADSP_CACHED=0 ;;
+        "$CUR_FP|none|boot") ADSP_CACHED=none ;;
     esac
 fi
-if [ "$ADSP_CACHED" = "0" ] || [ "$ADSP_CACHED" = "1" ]; then
+if [ "$ADSP_CACHED" = "0" ] || [ "$ADSP_CACHED" = "1" ] || [ "$ADSP_CACHED" = "none" ]; then
     set_prop ro.xapps.hotword_signal_ops "$ADSP_CACHED"
 else
     ADSP_HAS_SIGNAL=0
@@ -98,11 +103,16 @@ else
             ADSP_HAS_NATIVE=1
         fi
     done
+    # Only cache positive detections here; boot-completed.sh handles 'none' after firmware_mnt mounts.
     if [ "$ADSP_HAS_SIGNAL" = "1" ]; then
         set_prop ro.xapps.hotword_signal_ops 1
-        [ -n "$CUR_FP" ] && printf '%s|1\n' "$CUR_FP" > "$ADSP_CACHE" 2>/dev/null
+        if [ -n "$CUR_FP" ] && printf '%s|1\n' "$CUR_FP" > "$ADSP_CACHE.tmp.$$" 2>/dev/null; then
+            mv -f "$ADSP_CACHE.tmp.$$" "$ADSP_CACHE" 2>/dev/null || rm -f "$ADSP_CACHE.tmp.$$"
+        fi
     elif [ "$ADSP_HAS_NATIVE" = "1" ]; then
         set_prop ro.xapps.hotword_signal_ops 0
-        [ -n "$CUR_FP" ] && printf '%s|0\n' "$CUR_FP" > "$ADSP_CACHE" 2>/dev/null
+        if [ -n "$CUR_FP" ] && printf '%s|0\n' "$CUR_FP" > "$ADSP_CACHE.tmp.$$" 2>/dev/null; then
+            mv -f "$ADSP_CACHE.tmp.$$" "$ADSP_CACHE" 2>/dev/null || rm -f "$ADSP_CACHE.tmp.$$"
+        fi
     fi
 fi

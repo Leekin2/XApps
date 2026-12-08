@@ -22,7 +22,7 @@ import org.luckypray.dexkit.wrap.DexMethod;
 /** One lazy bridge per package initialization; persistent descriptors avoid repeated scans.
  * API reference: https://luckypray.org/DexKit/en/guide/example.html
  */
-final class AppDexTargets implements AutoCloseable {
+public final class AppDexTargets implements AutoCloseable {
     private static final int CACHE_SCHEMA = 2;
     private static volatile boolean nativeLoaded;
     private final String apkPath;
@@ -163,7 +163,7 @@ final class AppDexTargets implements AutoCloseable {
         return result;
     }
 
-    static void loadNative() {
+    public static void loadNative() {
         if (nativeLoaded) return;
         synchronized (AppDexTargets.class) {
             if (!nativeLoaded) { System.loadLibrary("dexkit"); nativeLoaded = true; }

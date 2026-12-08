@@ -56,6 +56,8 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.text.DateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -94,6 +96,7 @@ public final class XNotifyModule extends XposedModule {
 
     /** Never forwarded: system chrome and the sync stack itself. */
     private static final Set<String> EXCLUDED = Set.of("android", "com.android.systemui", MILINK,
+            AppCatalog.SELF, AppCatalog.LEGACY_SELF,
             "com.xiaomi.mi_connect_service", "com.xiaomi.mirror", "com.android.providers.downloads",
             "com.xiaomi.xmsf", "com.miui.securitycenter", "com.android.phone", "com.android.server.telecom");
     /** Ongoing or system-style notifications that would only spam the other device. */
@@ -126,6 +129,9 @@ public final class XNotifyModule extends XposedModule {
         @Override protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) { return size() > 32; }
     };
 
+    private static final AtomicBoolean HOOKED_SETTINGS = new AtomicBoolean();
+    private static final AtomicBoolean HOOKED_SYSTEMUI = new AtomicBoolean();
+    private static final AtomicBoolean HOOKED_MILINK = new AtomicBoolean();
     private static final AtomicBoolean WATCHING_PACKAGES = new AtomicBoolean();
     private static final AtomicBoolean FETCHING_ICONS = new AtomicBoolean();
 
@@ -237,12 +243,16 @@ public final class XNotifyModule extends XposedModule {
 
     @Override
     public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
-        if ("com.android.settings".equals(param.getPackageName()) && param.isFirstPackage()) {
+        if (!param.isFirstPackage()) return;
+        String pkgName = param.getPackageName();
+        if ("com.android.settings".equals(pkgName)) {
+            if (!HOOKED_SETTINGS.compareAndSet(false, true)) return;
             try { SettingsEntry.install(this, param.getClassLoader()); info("HyperOS Settings: notification and AOD rows"); }
             catch (Throwable t) { error("HyperOS Settings rows unavailable", t); }
             return;
         }
-        if (SYSTEMUI.equals(param.getPackageName())) {
+        if (SYSTEMUI.equals(pkgName)) {
+            if (!HOOKED_SYSTEMUI.compareAndSet(false, true)) return;
             if (setting(SettingsActivity.FORWARD)) {
                 try { hookHeadsUp(param.getClassLoader()); } catch (Throwable t) { error("Pop-up hook unavailable", t); }
             }
@@ -273,7 +283,8 @@ public final class XNotifyModule extends XposedModule {
             }
             return;
         }
-        if (!MILINK.equals(param.getPackageName()) || !setting(SettingsActivity.FORWARD)) return;
+        if (!MILINK.equals(pkgName) || !setting(SettingsActivity.FORWARD)) return;
+        if (!HOOKED_MILINK.compareAndSet(false, true)) return;
         ClassLoader loader = param.getClassLoader();
         try { hookSender(loader); } catch (Throwable t) { error("Sender hook unavailable", t); }
         try { hookReceiver(loader); } catch (Throwable t) { error("Receiver hook unavailable", t); }
@@ -693,7 +704,7 @@ public final class XNotifyModule extends XposedModule {
                 if (pkg != null) {
                     @SuppressWarnings("unchecked")
                     List<String> listed = (List<String>) miPackages.invoke(null, context);
-                    String label = AppCatalog.SELF.equals(pkg) || (listed != null && listed.contains(pkg)) ? null : label(context, pkg);
+                    String label = AppCatalog.isSelfPackage(pkg) || (listed != null && listed.contains(pkg)) ? null : label(context, pkg);
                     CharSequence title = n.extras.getCharSequence(Notification.EXTRA_TITLE);
                     if (label != null && title != null && !title.toString().startsWith(label + ": "))
                         n.extras.putCharSequence(Notification.EXTRA_TITLE, label + ": " + title);
@@ -764,10 +775,10 @@ public final class XNotifyModule extends XposedModule {
         }
         // Icons are too big for this link; serve them on Wi-Fi and announce where in the list.
         // Only when the tablet asks, or for a list whose icons were never offered to it.
-        String hash = Integer.toHexString(currentCatalog.hashCode());
+        String catalogHash = sha256Prefix(currentCatalog);
         String address = null;
         Map<String, String> parsed = AppCatalog.parse(currentCatalog);
-        if (offerIcons || !hash.equals(AppCatalog.load(context, "iconsfor_" + deviceId))) {
+        if (offerIcons || !catalogHash.equals(AppCatalog.load(context, "iconsfor_" + deviceId))) {
             String currentIcons = icons;
             if (currentIcons == null || !currentCatalog.equals(iconsFor)) {
                 currentIcons = AppCatalog.buildIcons(context, parsed.keySet());
@@ -775,15 +786,30 @@ public final class XNotifyModule extends XposedModule {
                 iconsFor = currentCatalog;
             }
             address = IconServer.serve(currentIcons);
-            if (address != null) AppCatalog.save(context, "iconsfor_" + deviceId, hash);
+            if (address != null) AppCatalog.save(context, "iconsfor_" + deviceId, catalogHash);
         }
         String payload = (address != null ? AppCatalog.ICON_LINE + "\t" + address + "\n" : "") + currentCatalog;
-        // A stable id lets the tablet keep parts across rounds and fill in any that were dropped.
-        // The id comes from the list alone (not the one-time icon key), so parts dropped in one
-        // round are completed by the next one.
-        sendParts(handlerObject, device, send, ctor, context, AppCatalog.MARKER, payload, hash, now);
+        // Derive the batch id from the full payload (including any #icons header) so chunk
+        // boundaries can never collide across rounds with different headers.
+        String batchId = sha256Prefix(payload);
+        sendParts(handlerObject, device, send, ctor, context, AppCatalog.MARKER, payload, batchId, now);
         markCatalogSent(deviceId, currentCatalog);
         info("Sent the app list (" + parsed.size() + " apps" + (address != null ? ", icons offered" : "") + ") to " + deviceId);
+    }
+
+    private static String sha256Prefix(String text) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) {
+                int b = digest[i] & 0xff;
+                hex.append(Character.forDigit(b >>> 4, 16));
+                hex.append(Character.forDigit(b & 0x0f, 16));
+            }
+            return hex.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(text.hashCode());
+        }
     }
 
     /**
@@ -1024,7 +1050,7 @@ public final class XNotifyModule extends XposedModule {
             Object data = chain.getArg(0);
             Context context = context(chain.getThisObject());
             String pkg = data == null ? null : (String) call(data, "appIdentifier");
-            Object pkgId = (context != null && pkg != null && !AppCatalog.SELF.equals(pkg))
+            Object pkgId = (context != null && pkg != null && !AppCatalog.isSelfPackage(pkg))
                     ? fromPackage.invoke(null, context, pkg) : null;
             boolean unlisted = pkgId instanceof Enum<?> e && "UNKNOWN".equals(e.name());
             if (!unlisted) return chain.proceed();
@@ -1082,13 +1108,14 @@ public final class XNotifyModule extends XposedModule {
             Object data = chain.getArg(0);
             if (data == null || !AppCatalog.SELF.equals(call(data, "appIdentifier"))) return chain.proceed();
             Object title = call(data, "title");
-            if (title instanceof String t && t.startsWith(AppCatalog.MARKER + "|")) {
+            AppCatalog.PartHeader header = title instanceof String t ? AppCatalog.parsePartHeader(t) : null;
+            if (header != null && AppCatalog.MARKER.equals(header.kind)) {
                 Context context = context(chain.getThisObject());
                 Object source = call(data, "sourceDeviceInfo");
                 String deviceId = source == null ? null : (String) call(source, "deviceId");
                 String payload = (String) call(data, "message");
                 if (context != null && deviceId != null && payload != null) {
-                    String full = AppCatalog.receivePart(context, deviceId, t, payload);
+                    String full = AppCatalog.receivePart(context, deviceId, (String) title, payload);
                     String address = AppCatalog.iconAddress(full);
                     if (full != null) {
                         Map<String, String> parsed = AppCatalog.parse(full);
@@ -1099,8 +1126,8 @@ public final class XNotifyModule extends XposedModule {
                                 try {
                                     String fetched = IconServer.fetch(address);
                                     if (fetched == null) { info("Icons not fetched from the phone"); return; }
-                                    AppCatalog.saveIcons(safeContext, fetched);
-                                    info("Fetched " + AppCatalog.parse(fetched).size() + " icons over Wi-Fi");
+                                    int saved = AppCatalog.saveIcons(safeContext, fetched, parsed.keySet());
+                                    info("Fetched " + saved + " icons over Wi-Fi");
                                 } catch (Throwable err) {
                                     error("Icon fetch failed", err);
                                 } finally {

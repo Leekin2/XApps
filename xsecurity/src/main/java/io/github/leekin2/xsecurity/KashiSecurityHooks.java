@@ -121,53 +121,29 @@ final class KashiSecurityHooks {
         } catch (Throwable ignored) { }
     }
 
-    // --- Hidden features turned on, as in kashi's mod --------------------------------------------
+    // --- Hidden features turned on (version-independent via DexKit) -----------------------------
 
-    /** Answers every feature check of one group the way kashi's mod does. */
-    void flags(String group) throws Throwable {
-        // The map names R8-shortened classes of one Security build. Found first, hooked after:
-        // when most of a group is missing, this is another build and none of it is touched,
-        // so a short name that now means something else is never forced.
-        List<Method[]> found = new ArrayList<>();
-        java.util.Map<Method, String> answers = new java.util.HashMap<>();
-        int total = 0, missing = 0;
-        for (String[] f : KashiFlags.FLAGS) {
-            if (!f[0].equals(group)) continue;
-            total++;
-            Method target = null;
-            try {
-                Class<?> owner = Class.forName(f[1], false, loader);
-                int count = Integer.parseInt(f[3]);
-                for (Method m : owner.getDeclaredMethods()) {
-                    if (!m.getName().equals(f[2]) || m.getParameterCount() != count) continue;
-                    if (!fits(m.getReturnType(), f[4])) continue;
-                    target = m;
-                    break;
-                }
-            } catch (Throwable ignored) { }
-            if (target == null) { missing++; continue; }
-            found.add(new Method[] {target});
-            answers.put(target, f[4]);
-        }
-        if (found.isEmpty()) throw new NoSuchMethodException("No " + group + " feature checks found");
-        if (found.size() * 10 < total * 7) {
-            throw new NoSuchMethodException(group + " map does not match this Security build (" + found.size() + " of " + total + ")");
-        }
+    /** Answers every feature check of one group across Security 13.6-13.9+ via DexKit. */
+    void flags(String group, DexTargets targets) throws Throwable {
+        java.util.Map<Method, Object> resolved = KashiFlags.resolveGroup(group, targets, loader);
+        if (resolved.isEmpty()) throw new NoSuchMethodException("No " + group + " feature checks found");
         int hooked = 0;
-        for (Method[] m : found) {
-            hooks.constant(m[0], answer(m[0].getReturnType(), answers.get(m[0])));
+        for (java.util.Map.Entry<Method, Object> entry : resolved.entrySet()) {
+            hooks.constant(entry.getKey(), entry.getValue());
             hooked++;
         }
         if ("ADS".equals(group)) {
-            hooked += disableTelemetryAndAdsNops();
+            hooked += disableTelemetryAndAdsNops(targets);
         } else if ("GAME".equals(group)) {
-            keepGameToolboxOpenOnSubpanels();
+            keepGameToolboxOpenOnSubpanels(targets);
+        } else if ("CALL".equals(group)) {
+            clearStaleCallCamProps();
         }
-        hooks.info(group + " features: " + hooked + " on" + (missing > 0 ? ", " + missing + " not in this build" : ""));
+        hooks.info(group + " features: " + hooked + " on");
     }
 
-    /** Stops SecurityCenter's built-in analytics/ad trackers and MiSafetyDetect background upload. */
-    private int disableTelemetryAndAdsNops() {
+    /** Stops SecurityCenter's built-in analytics/ad trackers, monthly report opt-in, and MiSafetyDetect upload. */
+    private int disableTelemetryAndAdsNops(DexTargets targets) {
         String[][] nops = {
                 {"com.miui.analytics.StatManager", "adTrack", "3"},
                 {"com.miui.analytics.StatManager", "setAccessNetworkEnable", "1"},
@@ -178,9 +154,6 @@ final class KashiSecurityHooks {
                 {"com.miui.analytics.StatManager", "trackPluginEvent", "4"},
                 {"com.miui.analytics.StatManager", "trackV2", "1"},
                 {"com.miui.analytics.StatManager", "trackV2", "2"},
-                {"com.miui.appmanager.i", "j", "1"},
-                {"com.miui.appmanager.i", "q", "1"},
-                {"com.xiaomi.security.xsof.MiSafetyDetectService", "n", "1"},
         };
         int count = 0;
         for (String[] entry : nops) {
@@ -196,48 +169,83 @@ final class KashiSecurityHooks {
                 }
             } catch (Throwable ignored) { }
         }
+        // Version-independent void setters for appmanager ads, update notify, and monthly report opt-in.
+        for (String[] spec : new String[][] {
+                {"kf_nop_am_ads", "am_ads_enable"},
+                {"kf_nop_am_upd", "am_update_app_notify"},
+                {"kf_nop_month_rep", "key_month_report_enabled"},
+        }) {
+            try {
+                for (Method m : targets.usingStrings(spec[0], "void", spec[1])) {
+                    if (m.getParameterCount() == 1 && m.getParameterTypes()[0] == boolean.class) {
+                        hooks.install(m, chain -> null);
+                        count++;
+                    }
+                }
+            } catch (Throwable ignored) { }
+        }
+        try {
+            Class<?> safety = Class.forName("com.xiaomi.security.xsof.MiSafetyDetectService", false, loader);
+            for (Method m : safety.getDeclaredMethods()) {
+                if (m.getReturnType() == void.class && m.getParameterCount() == 1
+                        && m.getParameterTypes()[0] == android.content.Intent.class) {
+                    hooks.install(m, chain -> null);
+                    count++;
+                }
+            }
+        } catch (Throwable ignored) { }
         return count;
+    }
+
+    /** Clears stale video-call camera props left stuck on devices without hardware face-tracking/gesture support. */
+    private static void clearStaleCallCamProps() {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Method get = sp.getMethod("get", String.class, String.class);
+            Method set = sp.getMethod("set", String.class, String.class);
+            String[][] groups = {
+                    {"persist.vendor.camera.facetracker.support", "persist.vendor.camera.facetracker.active", "persist.vendor.camera.facetracker.enable"},
+                    {"persist.vendor.camera.gesture.emoji.support", "persist.vendor.camera.gesture.emoji.active", "persist.vendor.camera.gesture.emoji.enable"},
+            };
+            for (String[] g : groups) {
+                String supported = (String) get.invoke(null, g[0], "");
+                if ("true".equalsIgnoreCase(supported) || "1".equals(supported)) continue;
+                for (int i = 1; i < g.length; i++) {
+                    String v = (String) get.invoke(null, g[i], "");
+                    if ("true".equalsIgnoreCase(v) || "1".equals(v)) {
+                        try { set.invoke(null, g[i], "false"); } catch (Throwable ignored) { }
+                    }
+                }
+            }
+        } catch (Throwable ignored) { }
     }
 
     /**
      * Prevents Game Turbo from auto-closing its side panel when opening Enhanced Visuals,
      * Performance Config, Smotion, or AI Net Accelerate across both CN and Global builds.
      */
-    private void keepGameToolboxOpenOnSubpanels() {
+    private void keepGameToolboxOpenOnSubpanels(DexTargets targets) {
         try {
-            Class<?> k1 = Class.forName("com.miui.gamebooster.utils.k1", true, loader);
-            Class<?> itemEnum = Class.forName("g9.c", false, loader);
-            Method closeCheck = k1.getDeclaredMethod("a", android.content.Context.class, itemEnum);
-            hooks.install(closeCheck, chain -> {
-                Object item = chain.getArg(1);
-                if (item != null) {
-                    String name = item.toString();
-                    if ("PERFORMANCE_CONFIG".equals(name) || "GAME_DISPLAY_ENHANCE".equals(name)
-                            || "SMOTION".equals(name) || "AI_NET_ACCELERATE".equals(name)) {
-                        return null;
+            Class<?> itemEnum = targets.classUsing("kf_gb_func_enum",
+                    "PERFORMANCE_CONFIG", "GAME_DISPLAY_ENHANCE", "SMOTION", "AI_NET_ACCELERATE");
+            if (itemEnum == null) return;
+            List<Method> closers = targets.matching("kf_gb_subpanel_close", () -> org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                    .returnType("void").paramTypes("android.content.Context", itemEnum.getName()));
+            for (Method closeCheck : closers) {
+                if (!java.lang.reflect.Modifier.isStatic(closeCheck.getModifiers())) continue;
+                hooks.install(closeCheck, chain -> {
+                    Object item = chain.getArg(1);
+                    if (item != null) {
+                        String name = item.toString();
+                        if ("PERFORMANCE_CONFIG".equals(name) || "GAME_DISPLAY_ENHANCE".equals(name)
+                                || "SMOTION".equals(name) || "AI_NET_ACCELERATE".equals(name)) {
+                            return null;
+                        }
                     }
-                }
-                return chain.proceed();
-            });
+                    return chain.proceed();
+                });
+            }
         } catch (Throwable ignored) { }
-    }
-
-    private static boolean fits(Class<?> type, String value) {
-        switch (value) {
-            case "true": case "false": return type == boolean.class;
-            // Only the Intent getter is answered with null (its callers expect null there).
-            case "null": return type == android.content.Intent.class;
-            default: return type == int.class || type == long.class;
-        }
-    }
-
-    private static Object answer(Class<?> type, String value) {
-        switch (value) {
-            case "true": return true;
-            case "false": return false;
-            case "null": return null;
-            default: return type == long.class ? (Object) Long.parseLong(value) : (Object) Integer.parseInt(value);
-        }
     }
 
     // --- App info: MIUI permission editor ------------------------------------------------------
@@ -274,21 +282,29 @@ final class KashiSecurityHooks {
      * in games" setting, and applies it to the running game at once.
      */
     void gameShade(DexTargets targets) throws Throwable {
-        Class<?> item = Class.forName("com.miui.gamebooster.model.n", false, loader);
         // The toolbox list: (Context, String, int) -> List, with Game Turbo's own item ids.
         List<Method> lists = targets.matching("kashi_toolbox_list", () -> org.luckypray.dexkit.query.matchers.MethodMatcher.create()
                 .returnType("java.util.List").paramTypes("android.content.Context", "java.lang.String", "int").usingNumbers(10020200));
         if (lists.isEmpty()) throw new NoSuchMethodException("Toolbox list not found");
+        Class<?> item = resolveToolboxItemClass(targets, lists.get(0));
         java.lang.reflect.Constructor<?> make = item.getDeclaredConstructor(int.class, String.class, int.class);
         make.setAccessible(true);
-        Method id = item.getDeclaredMethod("e");
-        id.setAccessible(true);
+        final String itemName = item.getName();
+        // Tapping the button: (String, int, item, Context, View) -> boolean handles toolbox taps.
+        List<Method> clicks = targets.matching("kashi_toolbox_click", () -> org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                .returnType("boolean").paramTypes("java.lang.String", "int", itemName, "android.content.Context", "android.view.View"));
+        if (clicks.isEmpty()) throw new NoSuchMethodException("Toolbox click not found");
+        // Resolve the 0-arg int id getter statically from clicks' call graph (NEVER instantiate item
+        // during onPackageReady, because item.<init> triggers GameBooster static initializers before Application exists).
+        final Method[] idRef = { resolveToolboxItemIdGetterStatic(targets, item, clicks) };
         for (Method m : lists) hooks.install(m, chain -> {
             Object result = chain.proceed();
             if (result instanceof List) {
                 android.content.Context context = (android.content.Context) chain.getArg(0);
                 if (context == null) return result;
                 @SuppressWarnings("unchecked") List<Object> list = (List<Object>) result;
+                Method id = ensureToolboxItemIdGetter(idRef, item, make);
+                if (id == null) return result;
                 for (Object existing : list) {
                     if (existing != null && item.isInstance(existing) && (int) id.invoke(existing) == SHADE_ITEM) return result;
                 }
@@ -300,11 +316,13 @@ final class KashiSecurityHooks {
             return result;
         });
 
-        // Game Turbo keeps the setting in its own settings provider; use its getter and setter.
+        // Game Turbo keeps the setting in its own settings provider; use its static getter and setter.
         for (Method m : targets.usingStrings("kashi_shade_get", "boolean", SHADE_PREF))
-            if (m.getParameterCount() == 1 && m.getParameterTypes()[0] == boolean.class) shadeGet = m;
+            if (java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                    && m.getParameterCount() == 1 && m.getParameterTypes()[0] == boolean.class) shadeGet = m;
         for (Method m : targets.usingStrings("kashi_shade_set", "void", SHADE_PREF))
-            if (m.getParameterCount() == 1 && m.getParameterTypes()[0] == boolean.class) shadeSet = m;
+            if (java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                    && m.getParameterCount() == 1 && m.getParameterTypes()[0] == boolean.class) shadeSet = m;
         if (shadeGet == null || shadeSet == null) throw new NoSuchMethodException("Game shade setting not found");
         shadeGet.setAccessible(true); shadeSet.setAccessible(true);
 
@@ -314,22 +332,70 @@ final class KashiSecurityHooks {
         if (start.isEmpty() || stop.isEmpty()) throw new NoSuchMethodException("Game shade service not found");
         shadeStart = start.get(0);
         shadeStop = stop.get(0);
-        for (Method m : shadeStart.getDeclaringClass().getDeclaredMethods()) {
-            if (m.getReturnType() == void.class && m.getParameterCount() == 0 && java.lang.reflect.Modifier.isPublic(m.getModifiers())
-                    && !m.equals(shadeStart) && !m.equals(shadeStop)) shadeRead = m;
+        // Locate the exact settings-reader method on the shade service class (invokes shadeGet or references SHADE_PREF).
+        Class<?> shadeOwner = shadeStart.getDeclaringClass();
+        String shadeGetDesc = new org.luckypray.dexkit.wrap.DexMethod(shadeGet).serialize();
+        List<Method> readers = targets.matching("kashi_shade_read", () -> org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                .declaredClass(shadeOwner.getName())
+                .returnType("void").paramCount(0)
+                .addInvoke(org.luckypray.dexkit.query.matchers.MethodMatcher.create().descriptor(shadeGetDesc)));
+        for (Method m : readers) {
+            if (!m.equals(shadeStart) && !m.equals(shadeStop)) { shadeRead = m; break; }
+        }
+        if (shadeRead == null) {
+            List<Method> prefReaders = targets.matching("kashi_shade_read_pref", () -> org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                    .declaredClass(shadeOwner.getName())
+                    .returnType("void").paramCount(0)
+                    .usingStrings(List.of(SHADE_PREF)));
+            for (Method m : prefReaders) {
+                if (!m.equals(shadeStart) && !m.equals(shadeStop)) { shadeRead = m; break; }
+            }
+        }
+        if (shadeRead == null) {
+            // Safe fallback only when there is a single unambiguous public void () candidate.
+            List<Method> fallback = new ArrayList<>();
+            for (Method m : shadeOwner.getDeclaredMethods()) {
+                int mod = m.getModifiers();
+                if (m.getReturnType() == void.class && m.getParameterCount() == 0
+                        && java.lang.reflect.Modifier.isPublic(mod) && !java.lang.reflect.Modifier.isStatic(mod)
+                        && !m.equals(shadeStart) && !m.equals(shadeStop)) {
+                    fallback.add(m);
+                }
+            }
+            if (fallback.size() == 1) shadeRead = fallback.get(0);
         }
         if (shadeRead == null) throw new NoSuchMethodException("Game shade settings reader not found");
         shadeStart.setAccessible(true); shadeStop.setAccessible(true); shadeRead.setAccessible(true);
-        hooks.install(shadeStart, chain -> { shadeService = chain.getThisObject(); return chain.proceed(); });
-        hooks.install(shadeStop, chain -> { Object r = chain.proceed(); shadeService = null; return r; });
+        hooks.install(shadeStart, chain -> {
+            shadeService = chain.getThisObject();
+            android.content.Context ctx = app();
+            String pkg = currentGamePkg(ctx);
+            activeGamePkg = pkg;
+            if (ctx != null && pkg != null) {
+                try {
+                    android.content.SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(SHADE_PREFS, android.content.Context.MODE_PRIVATE);
+                    if (sp.contains("g_" + pkg)) {
+                        boolean want = sp.getBoolean("g_" + pkg, false);
+                        shadeSet.invoke(null, want);
+                        shadeRead.invoke(shadeService);
+                        applyStatusBarShade(ctx, want);
+                    }
+                } catch (Throwable ignored) { }
+            }
+            return chain.proceed();
+        });
+        hooks.install(shadeStop, chain -> {
+            Object r = chain.proceed();
+            applyStatusBarShade(app(), false);
+            activeGamePkg = null;
+            shadeService = null;
+            return r;
+        });
 
-        // Tapping the button: (String, int, item, Context, View) -> boolean handles toolbox taps.
-        List<Method> clicks = targets.matching("kashi_toolbox_click", () -> org.luckypray.dexkit.query.matchers.MethodMatcher.create()
-                .returnType("boolean").paramTypes("java.lang.String", "int", "com.miui.gamebooster.model.n", "android.content.Context", "android.view.View"));
-        if (clicks.isEmpty()) throw new NoSuchMethodException("Toolbox click not found");
         for (Method m : clicks) hooks.install(m, chain -> {
             Object tapped = chain.getArg(2);
-            if (tapped == null || (int) id.invoke(tapped) != SHADE_ITEM) return chain.proceed();
+            Method id = ensureToolboxItemIdGetter(idRef, item, make);
+            if (tapped == null || id == null || (int) id.invoke(tapped) != SHADE_ITEM) return chain.proceed();
             android.content.Context context = (android.content.Context) chain.getArg(3);
             boolean on = !shadeBlocked(context);
             setShadeBlocked(context, on);
@@ -347,7 +413,8 @@ final class KashiSecurityHooks {
                 hooks.install(m, chain -> {
                     Object[] args = chain.getArgs().toArray();
                     Object tapped = args[args.length - 1];
-                    if (tapped == null || (int) id.invoke(tapped) != SHADE_ITEM) return chain.proceed();
+                    Method id = ensureToolboxItemIdGetter(idRef, item, make);
+                    if (tapped == null || id == null || (int) id.invoke(tapped) != SHADE_ITEM) return chain.proceed();
                     android.content.Context context = ((android.view.View) chain.getThisObject()).getContext();
                     boolean on = !shadeBlocked(context);
                     setShadeBlocked(context, on);
@@ -361,19 +428,86 @@ final class KashiSecurityHooks {
 
         // Showing the button selected while the shade is blocked: (item, holder) binds a toolbox cell.
         List<Method> binds = targets.matching("kashi_toolbox_bind", () -> org.luckypray.dexkit.query.matchers.MethodMatcher.create()
-                .returnType("void").paramCount(2).paramTypes("com.miui.gamebooster.model.n", null));
+                .returnType("void").paramCount(2).paramTypes(itemName, null));
         for (Method m : binds) {
             if (m.getParameterTypes()[1].getSuperclass() == null || !m.getParameterTypes()[1].getSuperclass().getName().contains("RecyclerView")) continue;
             hooks.install(m, chain -> {
                 Object result = chain.proceed();
                 Object bound = chain.getArg(0);
-                if (bound != null && (int) id.invoke(bound) == SHADE_ITEM) {
+                Method id = ensureToolboxItemIdGetter(idRef, item, make);
+                if (bound != null && id != null && (int) id.invoke(bound) == SHADE_ITEM) {
                     Object holder = chain.getArg(1);
                     android.view.View view = (android.view.View) holder.getClass().getField("itemView").get(holder);
                     showShade(view, shadeBlocked(view.getContext()));
                 }
                 return result;
             });
+        }
+    }
+
+    /** Finds the Game Turbo toolbox item model class version-independently via GameToolboxMainView or fallback. */
+    private Class<?> resolveToolboxItemClass(DexTargets targets, Method listMethod) throws ClassNotFoundException {
+        try {
+            Class<?> main = Class.forName("com.miui.gamebooster.windowmanager.newbox.GameToolboxMainView", false, loader);
+            for (Method m : main.getDeclaredMethods()) {
+                Class<?>[] types = m.getParameterTypes();
+                if (m.getReturnType() != void.class || types.length < 3) continue;
+                Class<?> cand = types[types.length - 1];
+                if (cand.getName().startsWith("com.miui.gamebooster.model.")) {
+                    try {
+                        cand.getDeclaredConstructor(int.class, String.class, int.class);
+                        return cand;
+                    } catch (NoSuchMethodException ignored) { }
+                }
+            }
+        } catch (Throwable ignored) { }
+        return Class.forName("com.miui.gamebooster.model.n", false, loader);
+    }
+
+    /** Statically finds the 0-arg int id getter invoked by toolbox click handlers without instantiating item. */
+    private static Method resolveToolboxItemIdGetterStatic(DexTargets targets, Class<?> item, List<Method> clicks) {
+        try {
+            for (int i = 0; i < clicks.size(); i++) {
+                for (Method called : targets.invokedBy("kashi_toolbox_id_getter_" + i, clicks.get(i))) {
+                    if (called.getDeclaringClass() == item && called.getReturnType() == int.class
+                            && called.getParameterCount() == 0
+                            && !java.lang.reflect.Modifier.isStatic(called.getModifiers())) {
+                        called.setAccessible(true);
+                        return called;
+                    }
+                }
+            }
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
+    /** Lazily resolves the 0-arg int id getter at runtime (after Application exists) if static lookup missed. */
+    private static Method ensureToolboxItemIdGetter(Method[] idRef, Class<?> item, java.lang.reflect.Constructor<?> make) {
+        Method m = idRef[0];
+        if (m != null) return m;
+        synchronized (idRef) {
+            if (idRef[0] != null) return idRef[0];
+            try {
+                Object probe = make.newInstance(SHADE_ITEM, "", 0);
+                for (Method cand : item.getDeclaredMethods()) {
+                    if (cand.getReturnType() == int.class && cand.getParameterCount() == 0
+                            && !java.lang.reflect.Modifier.isStatic(cand.getModifiers())) {
+                        cand.setAccessible(true);
+                        if ((int) cand.invoke(probe) == SHADE_ITEM) {
+                            idRef[0] = cand;
+                            return cand;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) { }
+            try {
+                Method fallback = item.getDeclaredMethod("e");
+                fallback.setAccessible(true);
+                idRef[0] = fallback;
+                return fallback;
+            } catch (NoSuchMethodException ignored) {
+                return null;
+            }
         }
     }
 
@@ -387,12 +521,42 @@ final class KashiSecurityHooks {
         }
     }
 
+    private static final String SHADE_PREFS = "xsecurity_game_shade";
+    private static volatile String activeGamePkg;
+
+    private static String currentGamePkg(android.content.Context context) {
+        String p = activeGamePkg;
+        if (p != null && !p.isEmpty()) return p;
+        if (context != null) {
+            try {
+                p = android.provider.Settings.Secure.getString(context.getContentResolver(), "gb_boosting_pkg_name");
+                if (p != null && !p.isEmpty()) return p;
+            } catch (Throwable ignored) { }
+        }
+        return null;
+    }
+
     private static boolean shadeBlocked(android.content.Context context) {
+        String pkg = currentGamePkg(context);
+        if (context != null && pkg != null) {
+            try {
+                android.content.SharedPreferences sp = context.getApplicationContext().getSharedPreferences(SHADE_PREFS, android.content.Context.MODE_PRIVATE);
+                if (sp.contains("g_" + pkg)) return sp.getBoolean("g_" + pkg, false);
+            } catch (Throwable ignored) { }
+        }
         try { return (boolean) shadeGet.invoke(null, false); } catch (Throwable t) { return false; }
     }
 
     private static void setShadeBlocked(android.content.Context context, boolean on) {
+        String pkg = currentGamePkg(context);
+        if (context != null && pkg != null) {
+            try {
+                context.getApplicationContext().getSharedPreferences(SHADE_PREFS, android.content.Context.MODE_PRIVATE)
+                        .edit().putBoolean("g_" + pkg, on).apply();
+            } catch (Throwable ignored) { }
+        }
         try { shadeSet.invoke(null, on); } catch (Throwable t) { android.util.Log.w("XSecurity", "game shade setting not saved", t); return; }
+        applyStatusBarShade(context, on);
         Object service = shadeService;
         if (service == null) return;
         // Restart the running game's shield with the new setting: stop, read settings, start.
@@ -403,6 +567,18 @@ final class KashiSecurityHooks {
         } catch (Throwable t) {
             android.util.Log.w("XSecurity", "game shade could not be applied now", t);
         }
+    }
+
+    /** Enforces or clears StatusBarManager DISABLE_EXPAND directly as backup to Game Turbo's service. */
+    private static void applyStatusBarShade(android.content.Context context, boolean block) {
+        if (context == null) return;
+        try {
+            Object sbm = context.getSystemService("statusbar");
+            if (sbm == null) return;
+            Method disable = sbm.getClass().getMethod("disable", int.class);
+            // StatusBarManager.DISABLE_EXPAND = 0x00010000; DISABLE_NONE = 0
+            disable.invoke(sbm, block ? 0x00010000 : 0);
+        } catch (Throwable ignored) { }
     }
 
     /** Selected look for a toolbox cell: icon selected and the text in Game Turbo's accent colour. */
@@ -786,18 +962,92 @@ final class KashiSecurityHooks {
         }
     }
 
-    // --- No heads-up during videos ------------------------------------------------------------
+    // --- No heads-up during videos (Off / Landscape / Always + Video Toolbox quick button) ----
 
     private static final String HEADS_UP = "heads_up_notifications_enabled";
     /** Kept in Settings too, so heads-up comes back even if Security is killed mid-video. */
     private static final String HEADS_UP_SAVED = "xsecurity_saved_heads_up";
+    /** Cross-process runtime override formatted as "<featuresBase>:<overrideMode>" so XApps settings stay authoritative when changed. */
+    private static final String HEADS_UP_RUNTIME_OVERRIDE = "xsecurity_video_headsup_override";
+    /** Mode constants: 0 = Off, 1 = Landscape only (default), 2 = Always in video apps. */
+    static final int MODE_OFF = 0, MODE_LANDSCAPE = 1, MODE_ALWAYS = 2;
     private static volatile boolean videoOn;
     /** Heads-up value saved when we turned it off, or null when we did not. */
     private static volatile Integer savedHeadsUp;
     private static android.content.ComponentCallbacks rotation;
+    private static android.hardware.display.DisplayManager.DisplayListener displayListener;
+    private static android.database.ContentObserver modeObserver;
+
+    private static int clampHeadsUpMode(int v) {
+        return Math.max(MODE_OFF, Math.min(MODE_ALWAYS, v));
+    }
+
+    static int videoHeadsUpMode(android.content.Context context) {
+        int base = clampHeadsUpMode(Features.intValue(Features.VIDEO_HEADSUP_MODE, MODE_LANDSCAPE));
+        if (context != null) {
+            try {
+                String raw = android.provider.Settings.Global.getString(context.getContentResolver(), HEADS_UP_RUNTIME_OVERRIDE);
+                if (raw != null && !raw.isEmpty()) {
+                    int sep = raw.indexOf(':');
+                    if (sep > 0 && sep < raw.length() - 1) {
+                        int savedBase = Integer.parseInt(raw.substring(0, sep));
+                        int overrideMode = Integer.parseInt(raw.substring(sep + 1));
+                        if (savedBase == base && overrideMode >= MODE_OFF && overrideMode <= MODE_ALWAYS) {
+                            return overrideMode;
+                        }
+                    }
+                    // Features setting changed (or value malformed): drop stale runtime override.
+                    try {
+                        android.provider.Settings.Global.putString(context.getContentResolver(), HEADS_UP_RUNTIME_OVERRIDE, null);
+                    } catch (Throwable ignored) { }
+                }
+            } catch (Throwable ignored) { }
+        }
+        return base;
+    }
+
+    static int cycleVideoHeadsUpMode(android.content.Context context) {
+        int base = clampHeadsUpMode(Features.intValue(Features.VIDEO_HEADSUP_MODE, MODE_LANDSCAPE));
+        int next = (videoHeadsUpMode(context) + 1) % 3;
+        if (context != null) {
+            try {
+                String val = (next == base) ? null : (base + ":" + next);
+                android.provider.Settings.Global.putString(context.getContentResolver(), HEADS_UP_RUNTIME_OVERRIDE, val);
+            } catch (Throwable ignored) { }
+            applyHeadsUp(context, context.getResources().getConfiguration());
+        }
+        return next;
+    }
+
+    static String videoHeadsUpModeLabel(int mode) {
+        String lang = java.util.Locale.getDefault().getLanguage();
+        return switch (mode) {
+            case MODE_OFF -> switch (lang) {
+                case "tr" -> "Uyarı engeli: Kapalı";
+                case "ru" -> "Всплывающие: вкл";
+                case "es" -> "Banners: activados";
+                case "zh" -> "悬浮通知：正常";
+                default -> "No heads-up: Off";
+            };
+            case MODE_ALWAYS -> switch (lang) {
+                case "tr" -> "Uyarı engeli: Her zaman";
+                case "ru" -> "Без баннеров: всегда";
+                case "es" -> "Sin banners: siempre";
+                case "zh" -> "屏蔽悬浮通知：始终";
+                default -> "No heads-up: Always";
+            };
+            default -> switch (lang) {
+                case "tr" -> "Uyarı engeli: Yatay";
+                case "ru" -> "Без баннеров: альбом";
+                case "es" -> "Sin banners: horizontal";
+                case "zh" -> "屏蔽悬浮通知：横屏";
+                default -> "No heads-up: Landscape";
+            };
+        };
+    }
 
     /**
-     * While the video toolbox is active and the screen is in landscape (a full-screen video), new
+     * While the video toolbox is active (in landscape or always, depending on mode), new
      * notifications do not pop up over the video. They still arrive in the shade.
      */
     void videoHeadsUp(DexTargets targets) throws Throwable {
@@ -843,13 +1093,37 @@ final class KashiSecurityHooks {
         } catch (Throwable ignored) { }
     }
 
-    private static void restoreHeadsUpWithContext(android.content.Context context) {
+    private static int bootCount(android.content.Context context) {
+        try {
+            return android.provider.Settings.Global.getInt(context.getContentResolver(),
+                    android.provider.Settings.Global.BOOT_COUNT, 0);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static synchronized void restoreHeadsUpWithContext(android.content.Context context) {
+        if (videoOn) return;
         try {
             String left = android.provider.Settings.Global.getString(context.getContentResolver(), HEADS_UP_SAVED);
-            if (left != null) {
-                android.provider.Settings.Global.putInt(context.getContentResolver(), HEADS_UP, Integer.parseInt(left));
-                android.provider.Settings.Global.putString(context.getContentResolver(), HEADS_UP_SAVED, null);
+            if (left == null || left.isEmpty()) return;
+            String[] parts = left.split(":");
+            int savedVal;
+            if (parts.length == 3) {
+                int savedBoot = Integer.parseInt(parts[0]);
+                int savedPid = Integer.parseInt(parts[1]);
+                savedVal = Integer.parseInt(parts[2]);
+                int currentBoot = bootCount(context);
+                // If another sibling process in this same boot still owns an active video session, do not interfere.
+                if (savedBoot == currentBoot && savedPid != android.os.Process.myPid()
+                        && new java.io.File("/proc/" + savedPid).exists()) {
+                    return;
+                }
+            } else {
+                savedVal = Integer.parseInt(left);
             }
+            android.provider.Settings.Global.putInt(context.getContentResolver(), HEADS_UP, savedVal);
+            android.provider.Settings.Global.putString(context.getContentResolver(), HEADS_UP_SAVED, null);
         } catch (Throwable ignored) { }
     }
 
@@ -870,6 +1144,30 @@ final class KashiSecurityHooks {
             @Override public void onLowMemory() { }
         };
         context.registerComponentCallbacks(rotation);
+        try {
+            android.hardware.display.DisplayManager dm = context.getSystemService(android.hardware.display.DisplayManager.class);
+            if (dm != null) {
+                displayListener = new android.hardware.display.DisplayManager.DisplayListener() {
+                    @Override public void onDisplayAdded(int id) { }
+                    @Override public void onDisplayRemoved(int id) { }
+                    @Override public void onDisplayChanged(int id) {
+                        if (id == android.view.Display.DEFAULT_DISPLAY && videoOn) {
+                            applyHeadsUp(context, context.getResources().getConfiguration());
+                        }
+                    }
+                };
+                dm.registerDisplayListener(displayListener, new android.os.Handler(android.os.Looper.getMainLooper()));
+            }
+        } catch (Throwable ignored) { }
+        try {
+            modeObserver = new android.database.ContentObserver(new android.os.Handler(android.os.Looper.getMainLooper())) {
+                @Override public void onChange(boolean selfChange) {
+                    if (videoOn) applyHeadsUp(context, context.getResources().getConfiguration());
+                }
+            };
+            context.getContentResolver().registerContentObserver(
+                    android.provider.Settings.Global.getUriFor(HEADS_UP_RUNTIME_OVERRIDE), false, modeObserver);
+        } catch (Throwable ignored) { }
         applyHeadsUp(context, context.getResources().getConfiguration());
     }
 
@@ -877,18 +1175,34 @@ final class KashiSecurityHooks {
         android.content.Context context = app();
         if (context == null || !videoOn) return;
         videoOn = false;
-        if (rotation != null) context.unregisterComponentCallbacks(rotation);
-        rotation = null;
+        if (rotation != null) {
+            try { context.unregisterComponentCallbacks(rotation); } catch (Throwable ignored) { }
+            rotation = null;
+        }
+        if (displayListener != null) {
+            try {
+                android.hardware.display.DisplayManager dm = context.getSystemService(android.hardware.display.DisplayManager.class);
+                if (dm != null) dm.unregisterDisplayListener(displayListener);
+            } catch (Throwable ignored) { }
+            displayListener = null;
+        }
+        if (modeObserver != null) {
+            try { context.getContentResolver().unregisterContentObserver(modeObserver); } catch (Throwable ignored) { }
+            modeObserver = null;
+        }
         restoreHeadsUp(context);
     }
 
     private static synchronized void applyHeadsUp(android.content.Context context, android.content.res.Configuration config) {
+        int mode = videoHeadsUpMode(context);
         boolean landscape = config.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
-        if (videoOn && landscape) {
+        boolean shouldBlock = videoOn && (mode == MODE_ALWAYS || (mode == MODE_LANDSCAPE && landscape));
+        if (shouldBlock) {
             if (savedHeadsUp != null) return;
             try {
                 savedHeadsUp = android.provider.Settings.Global.getInt(context.getContentResolver(), HEADS_UP, 1);
-                android.provider.Settings.Global.putString(context.getContentResolver(), HEADS_UP_SAVED, String.valueOf(savedHeadsUp));
+                String marker = bootCount(context) + ":" + android.os.Process.myPid() + ":" + savedHeadsUp;
+                android.provider.Settings.Global.putString(context.getContentResolver(), HEADS_UP_SAVED, marker);
                 android.provider.Settings.Global.putInt(context.getContentResolver(), HEADS_UP, 0);
             } catch (Throwable t) {
                 savedHeadsUp = null;
@@ -912,21 +1226,74 @@ final class KashiSecurityHooks {
     }
 
     /**
-     * Battery protection and smart charging stop at the chosen level instead of 80%. Night
-     * charging keeps its own 80% (it is set elsewhere, as in kashi's mod).
+     * Battery protection and smart charging stop at the chosen level instead of 80%. Also rewrites
+     * the Charge Protection summary text ("80%") to show the chosen stop percentage.
      */
     void chargeLimit(DexTargets targets) throws Throwable {
-        int limit = Features.chargeLimit();
         List<Method> open = targets.usingStrings("kashi_charge_open", "void", "openCommonProtectMode:");
         if (open.isEmpty()) throw new NoSuchMethodException("Charge protection mode not found");
         for (Method m : open) {
             if (m.getParameterCount() != 1 || m.getParameterTypes()[0] != int.class) continue;
             hooks.install(m, chain -> {
-                if ((int) chain.getArg(0) != 80) return chain.proceed();
+                int limit = Features.chargeLimit();
+                if (limit == 80 || (int) chain.getArg(0) != 80) return chain.proceed();
                 Object[] args = chain.getArgs().toArray();
                 args[0] = limit;
                 return chain.proceed(args);
             });
         }
+        // Rewrite ChargeProtectFragment summary and charge-protection notification strings that
+        // format 80% so the UI and notifications show the chosen stop level. Resolve entry names
+        // lazily on first call because Application/Resources are not yet created during onPackageReady.
+        try {
+            Method getString = android.content.res.Resources.class.getDeclaredMethod("getString", int.class, Object[].class);
+            final java.util.Set<Integer> matchedIds = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+            final java.util.Set<Integer> skippedIds = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+            hooks.install(getString, chain -> {
+                int limit = Features.chargeLimit();
+                if (limit == 80) return chain.proceed();
+                int resId = (int) chain.getArg(0);
+                if (resId == 0 || skippedIds.contains(resId)) return chain.proceed();
+                boolean match = matchedIds.contains(resId);
+                if (!match && chain.getThisObject() instanceof android.content.res.Resources res) {
+                    try {
+                        String entry = res.getResourceEntryName(resId);
+                        if (entry != null && (entry.contains("charge_protect")
+                                || entry.contains("smart_charge")
+                                || entry.contains("night_charge")
+                                || entry.contains("long_time_charge"))) {
+                            matchedIds.add(resId);
+                            match = true;
+                        } else {
+                            if (skippedIds.size() < 4096) skippedIds.add(resId);
+                        }
+                    } catch (Throwable ignored) {
+                        if (skippedIds.size() < 4096) skippedIds.add(resId);
+                    }
+                }
+                if (match) {
+                    Object[] origArgs = (Object[]) chain.getArg(1);
+                    if (origArgs != null && origArgs.length > 0) {
+                        boolean changed = false;
+                        Object[] patched = origArgs.clone();
+                        for (int i = 0; i < patched.length; i++) {
+                            if (patched[i] instanceof Integer && ((Integer) patched[i]) == 80) {
+                                patched[i] = limit;
+                                changed = true;
+                            } else if (patched[i] instanceof String s && s.contains("80")) {
+                                patched[i] = s.replace("80", String.valueOf(limit));
+                                changed = true;
+                            }
+                        }
+                        if (changed) {
+                            Object[] callArgs = chain.getArgs().toArray();
+                            callArgs[1] = patched;
+                            return chain.proceed(callArgs);
+                        }
+                    }
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable ignored) { }
     }
 }

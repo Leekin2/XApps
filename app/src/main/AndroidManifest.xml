@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <queries>
         <!-- The separate modules XApps replaces: found so the home screen can offer to uninstall them. -->
         <package android:name="io.github.leekin2.xgoogle" />
@@ -34,7 +35,12 @@
         </activity-alias>
         <!-- LSPosed hands the module its service here: settings and scope requests. -->
         <provider android:name="io.github.libxposed.service.XposedProvider"
-            android:authorities="io.github.leekin2.xapps.XposedService" android:exported="true" />
+            android:authorities="${applicationId}.XposedService"
+            tools:node="remove" />
+        <provider android:name=".GuardedXposedProvider"
+            android:authorities="${applicationId}.XposedService"
+            android:exported="true"
+            tools:ignore="ExportedContentProvider" />
         <!-- Receives explicit game-sync signals from JoyoseHooks when a new game is installed or launched. -->
         <receiver android:name=".GameInstallReceiver" android:exported="true">
             <intent-filter>

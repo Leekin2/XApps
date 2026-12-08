@@ -22,9 +22,11 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * The phone's launcher apps, sent to the tablet through the notification link itself so the
@@ -37,13 +39,27 @@ final class AppCatalog {
     static final String ICON_LINE = "#icons";
     /** Notification text is not cut when written straight into extras, but the link drops messages whose text is much above 2 KB (encryption and encoding roughly double it). */
     static final int CHUNK = 1_000;
-    static final String SELF = "io.github.leekin2.xnotify";
+    static final String SELF = "io.github.leekin2.xapps";
+    static final String LEGACY_SELF = "io.github.leekin2.xnotify";
     private static final String FILE_PREFIX = "xnotify_apps_";
     private static final String ICONS_FOR_PREFIX = FILE_PREFIX + "iconsfor_";
     private static final int MAX_PARTS = 512;
+    private static final int MAX_PART_BYTES = 16 * 1024;
+    private static final int MAX_CATALOG_BYTES = 512 * 1024;
+    private static final int MAX_PART_FILES = 600;
     private static final int MAX_ICON_BYTES = 256 * 1024;
     private static final int MAX_ICON_PX = 512;
+    private static final int MAX_ICON_RECORDS = 512;
     private static final Object FILE_LOCK = new Object();
+
+    /** Last completed part batch id per device/kind prefix, guarded by FILE_LOCK. */
+    private static final Map<String, String> LAST_COMPLETED_ID = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, String> eldest) { return size() > 32; }
+    };
+
+    static boolean isSelfPackage(String pkg) {
+        return SELF.equals(pkg) || LEGACY_SELF.equals(pkg);
+    }
 
     /** Bounded 4 MiB LRU cache of rendered app icons, lazily allocated on the receiving side. */
     private static final class IconCache {
@@ -118,7 +134,7 @@ final class AppCatalog {
             for (ResolveInfo r : resolved) {
                 if (r == null || r.activityInfo == null) continue;
                 String pkg = r.activityInfo.packageName;
-                if (!isValidPackageName(pkg) || SELF.equals(pkg) || apps.containsKey(pkg)) continue;
+                if (!isValidPackageName(pkg) || isSelfPackage(pkg) || apps.containsKey(pkg)) continue;
                 CharSequence rawLabel = r.loadLabel(pm);
                 String label = String.valueOf(rawLabel == null ? pkg : rawLabel)
                         .replace('\t', ' ').replace('\n', ' ').replace('\r', ' ');
@@ -197,46 +213,108 @@ final class AppCatalog {
         if (context == null || deviceId == null || payload == null) return null;
         PartHeader header = parsePartHeader(title);
         if (header == null) return null;
+        byte[] partBytes = payload.getBytes(StandardCharsets.UTF_8);
+        if (partBytes.length > MAX_PART_BYTES) return null;
         String safeDevice = sanitizeId(deviceId);
         String prefix = safeDevice + "_" + header.kind + "_";
         String batchPrefix = prefix + header.id + "_";
 
         synchronized (FILE_LOCK) {
+            if (header.id.equals(LAST_COMPLETED_ID.get(prefix))) return null;
             File dir = new File(context.getFilesDir(), "xnotify_parts");
             dir.mkdirs();
-            File[] old = dir.listFiles();
             long dayAgo = System.currentTimeMillis() - 24 * 60 * 60 * 1000L;
-            if (old != null) {
-                for (File x : old) {
-                    if (x.lastModified() < dayAgo) x.delete();
-                }
-            }
+            prunePartsDir(dir, dayAgo);
             File partFile = new File(dir, batchPrefix + header.index);
-            if (!writeAtomically(partFile, payload.getBytes(StandardCharsets.UTF_8))) return null;
+            if (!writeAtomically(partFile, partBytes)) return null;
 
+            int totalBytes = 0;
             StringBuilder merged = new StringBuilder();
             for (int i = 0; i < header.count; i++) {
                 File part = new File(dir, batchPrefix + i);
                 if (!part.isFile()) return null;
+                long partLen = part.length();
+                if (partLen > MAX_PART_BYTES || totalBytes + partLen > MAX_CATALOG_BYTES) return null;
                 try {
-                    merged.append(new String(Files.readAllBytes(part.toPath()), StandardCharsets.UTF_8));
+                    byte[] raw = Files.readAllBytes(part.toPath());
+                    if (raw.length > MAX_PART_BYTES) return null;
+                    totalBytes += raw.length;
+                    if (totalBytes > MAX_CATALOG_BYTES) return null;
+                    merged.append(new String(raw, StandardCharsets.UTF_8));
                 } catch (Exception e) {
                     return null;
                 }
             }
             String full = merged.toString();
-            // Parts are kept for the next round, so every later part re-completes the same list.
-            if (full.equals(loadLocked(context, deviceId))) return null;
-            if (MARKER.equals(header.kind)) saveLocked(context, deviceId, full);
-            File[] stale = dir.listFiles();
-            if (stale != null) {
-                for (File x : stale) {
-                    String name = x.getName();
-                    if (name.startsWith(prefix) && !name.startsWith(batchPrefix)) x.delete();
-                }
+            LAST_COMPLETED_ID.put(prefix, header.id);
+            deletePartsWithPrefix(dir, prefix);
+            if (MARKER.equals(header.kind)) {
+                String clean = stripIconLines(full);
+                if (clean.equals(loadLocked(context, deviceId)) && iconAddress(full) == null) return null;
+                saveLocked(context, deviceId, clean);
             }
             return full;
         }
+    }
+
+    private static void prunePartsDir(File dir, long dayAgo) {
+        File[] files = dir.listFiles();
+        if (files == null || files.length == 0) return;
+        List<File> kept = new ArrayList<>(files.length);
+        for (File x : files) {
+            if (!x.isFile()) continue;
+            if (x.lastModified() < dayAgo) {
+                x.delete();
+            } else {
+                kept.add(x);
+            }
+        }
+        int excess = kept.size() - (MAX_PART_FILES - 1);
+        if (excess <= 0) return;
+        List<long[]> order = new ArrayList<>(kept.size());
+        for (int i = 0; i < kept.size(); i++) {
+            order.add(new long[]{kept.get(i).lastModified(), i});
+        }
+        order.sort((a, b) -> Long.compare(a[0], b[0]));
+        for (int i = 0; i < excess; i++) {
+            kept.get((int) order.get(i)[1]).delete();
+        }
+    }
+
+    private static void deletePartsWithPrefix(File dir, String prefix) {
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File x : files) {
+            if (x.getName().startsWith(prefix)) x.delete();
+        }
+    }
+
+    /** Removes any "#icons\t..." line so one-time icon tokens are never persisted on disk. */
+    private static String stripIconLines(String payload) {
+        if (payload == null || payload.isEmpty() || !payload.contains(ICON_LINE)) return payload;
+        StringBuilder clean = new StringBuilder(payload.length());
+        int start = 0;
+        int len = payload.length();
+        while (start < len) {
+            int nl = payload.indexOf('\n', start);
+            int end = nl < 0 ? len : nl + 1;
+            int lineEnd = nl < 0 ? len : nl;
+            if (lineEnd > start && payload.charAt(lineEnd - 1) == '\r') lineEnd--;
+            boolean isIconLine = (lineEnd - start == ICON_LINE.length()
+                    && payload.regionMatches(start, ICON_LINE, 0, ICON_LINE.length()))
+                    || (lineEnd - start > ICON_LINE.length()
+                    && payload.regionMatches(start, ICON_LINE, 0, ICON_LINE.length())
+                    && payload.charAt(start + ICON_LINE.length()) == '\t');
+            if (!isIconLine) {
+                clean.append(payload, start, end);
+            }
+            start = end;
+        }
+        return clean.toString();
+    }
+
+    private static boolean isValidIconBounds(int width, int height) {
+        return width > 0 && height > 0 && width <= MAX_ICON_PX && height <= MAX_ICON_PX;
     }
 
     /** Small launcher icons of the given apps, as "package\tbase64 webp" lines. */
@@ -276,25 +354,59 @@ final class AppCatalog {
         return out.toString();
     }
 
-    static void saveIcons(Context context, String payload) {
-        if (context == null || payload == null || payload.isEmpty()) return;
-        Map<String, String> entries = parse(payload);
-        if (entries.isEmpty()) return;
+    static int saveIcons(Context context, String payload, Collection<String> allowedPackages) {
+        if (context == null || payload == null || payload.isEmpty()
+                || allowedPackages == null || allowedPackages.isEmpty()) return 0;
+        Set<String> allowed = new HashSet<>();
+        for (String pkg : allowedPackages) {
+            if (isValidPackageName(pkg) && !isSelfPackage(pkg)) allowed.add(pkg);
+        }
+        if (allowed.isEmpty()) return 0;
+
+        Map<String, String> entries = new LinkedHashMap<>();
+        int len = payload.length();
+        int start = 0;
+        int seenRecords = 0;
+        while (start < len) {
+            int nl = payload.indexOf('\n', start);
+            int end = nl < 0 ? len : nl;
+            if (end > start && payload.charAt(end - 1) == '\r') end--;
+            if (end > start && payload.charAt(start) != '#') {
+                int tab = payload.indexOf('\t', start);
+                if (tab > start && tab < end) {
+                    if (++seenRecords > MAX_ICON_RECORDS) break;
+                    String pkg = payload.substring(start, tab);
+                    if (allowed.contains(pkg)) {
+                        entries.put(pkg, payload.substring(tab + 1, end));
+                    }
+                }
+            }
+            if (nl < 0) break;
+            start = nl + 1;
+        }
+        if (entries.isEmpty()) return 0;
+
+        int saved = 0;
         synchronized (FILE_LOCK) {
             File dir = new File(context.getFilesDir(), "xnotify_icons");
             dir.mkdirs();
             for (Map.Entry<String, String> e : entries.entrySet()) {
                 String pkg = e.getKey();
-                if (!isValidPackageName(pkg)) continue;
                 try {
                     byte[] raw = Base64.decode(e.getValue(), Base64.NO_WRAP);
                     if (raw == null || raw.length == 0 || raw.length > MAX_ICON_BYTES) continue;
+                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                    opts.inJustDecodeBounds = true;
+                    BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
+                    if (!isValidIconBounds(opts.outWidth, opts.outHeight)) continue;
                     if (writeAtomically(new File(dir, pkg + ".webp"), raw)) {
                         evictPackage(pkg);
+                        saved++;
                     }
                 } catch (Exception ignored) { }
             }
         }
+        return saved;
     }
 
     /** The app's icon (this device's own when installed, else the phone's), drawn at {@code px} pixels. */
@@ -317,7 +429,14 @@ final class AppCatalog {
         } catch (PackageManager.NameNotFoundException ignored) { }
         if (source == null) {
             File f = new File(new File(context.getFilesDir(), "xnotify_icons"), pkg + ".webp");
-            decoded = f.isFile() ? BitmapFactory.decodeFile(f.getPath()) : null;
+            if (f.isFile() && f.length() > 0 && f.length() <= MAX_ICON_BYTES) {
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inJustDecodeBounds = true;
+                BitmapFactory.decodeFile(f.getPath(), opts);
+                if (isValidIconBounds(opts.outWidth, opts.outHeight)) {
+                    decoded = BitmapFactory.decodeFile(f.getPath());
+                }
+            }
             if (decoded == null) return null;
             source = new BitmapDrawable(context.getResources(), decoded);
         }
@@ -386,7 +505,8 @@ final class AppCatalog {
     }
 
     private static void saveLocked(Context context, String deviceId, String payload) {
-        writeAtomically(file(context, deviceId), payload.getBytes(StandardCharsets.UTF_8));
+        String clean = stripIconLines(payload);
+        writeAtomically(file(context, deviceId), clean.getBytes(StandardCharsets.UTF_8));
         storedLabels = null;
     }
 
@@ -410,7 +530,7 @@ final class AppCatalog {
     private static boolean writeAtomically(File target, byte[] data) {
         File parent = target.getParentFile();
         if (parent != null && !parent.isDirectory()) parent.mkdirs();
-        File tmp = new File(parent, target.getName() + ".tmp");
+        File tmp = new File(parent, target.getName() + "." + android.os.Process.myPid() + "." + System.nanoTime() + ".tmp");
         try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(data);
             out.getFD().sync();

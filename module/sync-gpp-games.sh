@@ -1,14 +1,17 @@
 #!/system/bin/sh
 # Syncs installed games (Android CATEGORY_GAME + HyperOS Game Turbo + dynamically detected games)
 # into Qualcomm's GPP whitelist (/product/etc/displayconfig/gpp_app_list and /system_ext/etc/gpp_app_list)
-# via live bind-mount so hardware Super Resolution & G-FRC+ Frame Insertion work on every game
-# without needing a reboot when a new game is installed.
+# via the module's native system/ overlay tree (mounted cleanly by KernelSU/Magisk/metamodule with
+# full SUS_MOUNT / umount hiding — zero runtime bind-mounts in /proc/self/mountinfo).
 # Optional arguments: additional package names to persist and include immediately.
+
+MODDIR=${XAPPS_MODDIR:-${0%/*}}
+[ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/xapps
 
 PROD_LIST=/product/etc/displayconfig/gpp_app_list
 SYSEXT_LIST=/system_ext/etc/gpp_app_list
 
-LIVE_LIST=/data/adb/xapps_gpp_app_list
+LEGACY_LIVE_LIST=/data/adb/xapps_gpp_app_list
 STOCK_BACKUP=/data/adb/xapps_gpp_stock_list
 STOCK_FP=/data/adb/xapps_gpp_stock_fp
 EXTRA_PKGS=/data/adb/xapps_gpp_extra_pkgs
@@ -34,11 +37,14 @@ find_resetprop() {
     command -v resetprop 2>/dev/null
 }
 
-LOCK_HELD=0
+LOCK_OWNED=0
 cleanup() {
     rm -f "$TMP_LIST" "$TMP_PKGS" "$TMP_PM3" "$EXTRA_TMP" "$STOCK_TMP"
-    if [ "$LOCK_HELD" = "1" ]; then
-        rm -rf "$LOCK_DIR" 2>/dev/null || true
+    if [ "$LOCK_OWNED" = "1" ] && [ -d "$LOCK_DIR" ]; then
+        owner_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+        if [ "$owner_pid" = "$$" ]; then
+            rm -rf "$LOCK_DIR" 2>/dev/null || true
+        fi
     fi
 }
 trap cleanup EXIT INT TERM HUP
@@ -47,20 +53,32 @@ acquire_lock() {
     i=0
     while [ "$i" -lt 6 ]; do
         if mkdir "$LOCK_DIR" 2>/dev/null; then
-            printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null
-            LOCK_HELD=1
-            return 0
+            if printf '%s\n' "$$" > "$LOCK_DIR/pid.tmp.$$" 2>/dev/null &&
+               mv -f "$LOCK_DIR/pid.tmp.$$" "$LOCK_DIR/pid" 2>/dev/null; then
+                LOCK_OWNED=1
+                return 0
+            fi
+            rm -rf "$LOCK_DIR" 2>/dev/null || true
+            return 1
         fi
         # If LOCK_DIR does not even exist (e.g. ENOSPC or read-only /data), fail immediately.
         [ -d "$LOCK_DIR" ] || return 1
         old_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+        stale=0
         if [ -n "$old_pid" ]; then
             if ! kill -0 "$old_pid" 2>/dev/null ||
                ! tr '\0' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null | grep -Fq 'sync-gpp-games.sh'; then
-                rm -rf "$LOCK_DIR" 2>/dev/null
+                stale=1
             fi
-        elif [ "$i" -ge 2 ]; then
-            rm -rf "$LOCK_DIR" 2>/dev/null
+        elif [ "$i" -ge 3 ]; then
+            stale=1
+        fi
+        if [ "$stale" = "1" ]; then
+            stale_dir="$LOCK_DIR.stale.$$"
+            if mv "$LOCK_DIR" "$stale_dir" 2>/dev/null; then
+                rm -rf "$stale_dir" 2>/dev/null || true
+                continue
+            fi
         fi
         sleep 1
         i=$((i + 1))
@@ -68,11 +86,20 @@ acquire_lock() {
     return 1
 }
 
-is_mounted() {
-    grep -Fq " $1 " /proc/mounts 2>/dev/null
+is_xapps_list() {
+    [ -f "$1" ] && grep -Fq "Auto-synced by XApps" "$1" 2>/dev/null
 }
 
 acquire_lock || exit 75
+
+# Clean up any legacy manual bind-mounts left by earlier builds so /proc/self/mountinfo stays clean.
+for legacy_tgt in "$PROD_LIST" "$SYSEXT_LIST"; do
+    if grep -Fq " $legacy_tgt " /proc/self/mountinfo 2>/dev/null &&
+       grep -F " $legacy_tgt " /proc/self/mountinfo 2>/dev/null | grep -Fq "xapps_gpp_app_list"; then
+        umount -l "$legacy_tgt" 2>/dev/null || true
+    fi
+done
+rm -f "$LEGACY_LIVE_LIST" 2>/dev/null || true
 
 # Enable Qualcomm GPP Surface extension props immediately on GPP devices.
 RESETPROP=$(find_resetprop)
@@ -81,16 +108,16 @@ if [ -n "$RESETPROP" ]; then
     [ "$(getprop vendor.gpp.dynamic.settings.enable)" = "1" ] || "$RESETPROP" vendor.gpp.dynamic.settings.enable 1
 fi
 
-# Save stock list before bind-mount overwrites it; refresh after ROM OTA when unmounted.
+# Save stock list before overlay replaces it; refresh after ROM OTA when unpatched.
 cur_fp=$(getprop ro.build.fingerprint 2>/dev/null)
 prev_fp=$(cat "$STOCK_FP" 2>/dev/null)
-if [ ! -f "$STOCK_BACKUP" ] || { [ -n "$cur_fp" ] && [ "$cur_fp" != "$prev_fp" ] && ! is_mounted "$PROD_LIST" && ! is_mounted "$SYSEXT_LIST"; }; then
+if [ ! -f "$STOCK_BACKUP" ] || { [ -n "$cur_fp" ] && [ "$cur_fp" != "$prev_fp" ]; }; then
     {
-        if [ -f "$PROD_LIST" ] && ! is_mounted "$PROD_LIST"; then
+        if [ -f "$PROD_LIST" ] && ! is_xapps_list "$PROD_LIST"; then
             cat "$PROD_LIST" 2>/dev/null
             printf '\n'
         fi
-        if [ -f "$SYSEXT_LIST" ] && ! is_mounted "$SYSEXT_LIST"; then
+        if [ -f "$SYSEXT_LIST" ] && ! is_xapps_list "$SYSEXT_LIST"; then
             cat "$SYSEXT_LIST" 2>/dev/null
             printf '\n'
         fi
@@ -108,7 +135,6 @@ pm list packages -3 2>/dev/null | sed -n 's/^package://p' | tr -d '\r' | sort -u
 
 # Persist any newly passed package names only if valid AND installed as a third-party app.
 if [ $# -gt 0 ] && [ -s "$TMP_PM3" ]; then
-    added_extra=0
     {
         [ -f "$EXTRA_PKGS" ] && cat "$EXTRA_PKGS"
         for arg in "$@"; do
@@ -118,13 +144,12 @@ if [ $# -gt 0 ] && [ -s "$TMP_PM3" ]; then
                     if printf '%s\n' "$arg" | grep -Eq '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$' &&
                        grep -Fqx "$arg" "$TMP_PM3"; then
                         printf '%s\n' "$arg"
-                        added_extra=1
                     fi
                     ;;
             esac
         done
     } | grep -E '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$' | sort -u > "$EXTRA_TMP"
-    if [ "$added_extra" = "1" ] || [ -f "$EXTRA_PKGS" ]; then
+    if [ -s "$EXTRA_TMP" ]; then
         mv -f "$EXTRA_TMP" "$EXTRA_PKGS"
     else
         rm -f "$EXTRA_TMP"
@@ -193,57 +218,59 @@ fi
     fi
 } | grep -E '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$' | sort -u > "$TMP_PKGS"
 
-{
+if ! {
     printf '#!\n'
     printf '# Auto-synced by XApps for Qualcomm GPP G-FRC+ & Super Resolution\n'
     printf '# game package name, there must be no extra spaces at the end of each line\n\n'
     cat "$TMP_PKGS"
-} > "$TMP_LIST"
+} > "$TMP_LIST" || [ ! -s "$TMP_LIST" ]; then
+    rm -f "$TMP_PKGS" "$TMP_LIST"
+    exit 1
+fi
 rm -f "$TMP_PKGS"
 
-# Update LIVE_LIST in-place when it already exists so active bind-mounts keep pointing
-# to the live inode (mv would orphan the bind-mounted inode until reboot).
+# Update the module's system/ overlay copies atomically via tmp+mv so ENOSPC never truncates
+# existing files. KernelSU/Magisk mounts them natively on boot with full SUS_MOUNT / umount
+# hiding; never create runtime bind-mounts that leak into /proc/self/mountinfo.
 CHANGED=0
-if [ ! -f "$LIVE_LIST" ]; then
-    mv -f "$TMP_LIST" "$LIVE_LIST"
-    chmod 644 "$LIVE_LIST"
-    chcon u:object_r:system_file:s0 "$LIVE_LIST" 2>/dev/null || true
-    CHANGED=1
-elif ! cmp -s "$TMP_LIST" "$LIVE_LIST"; then
-    cat "$TMP_LIST" > "$LIVE_LIST"
-    rm -f "$TMP_LIST"
-    chmod 644 "$LIVE_LIST"
-    chcon u:object_r:system_file:s0 "$LIVE_LIST" 2>/dev/null || true
-    CHANGED=1
-else
-    rm -f "$TMP_LIST"
-fi
-
-MOUNTED_NOW=0
-ensure_bind_mount() {
+sync_overlay_copy() {
     target="$1"
     [ -f "$target" ] || return 0
-    if is_mounted "$target"; then
-        live_id=$(stat -c '%d:%i' "$LIVE_LIST" 2>/dev/null)
-        tgt_id=$(stat -c '%d:%i' "$target" 2>/dev/null)
-        if [ -n "$live_id" ] && [ "$live_id" = "$tgt_id" ]; then
+    rel=${target#/}
+    ov="$MODDIR/system/$rel"
+    ov_dir=${ov%/*}
+    mkdir -p "$ov_dir" 2>/dev/null || return 0
+    chown 0:0 "$ov_dir" 2>/dev/null || true
+    chmod 0755 "$ov_dir" 2>/dev/null || true
+    ctx=$(/system/bin/ls -dZ "$target" 2>/dev/null || ls -dZ "$target" 2>/dev/null)
+    ctx=${ctx%% *}
+    case "$ctx" in
+        u:object_r:*:s0*) ;;
+        *) ctx="u:object_r:system_file:s0" ;;
+    esac
+    if [ ! -f "$ov" ] || ! cmp -s "$TMP_LIST" "$ov" 2>/dev/null; then
+        ov_tmp="$ov.$$.tmp"
+        if cp -f "$TMP_LIST" "$ov_tmp" 2>/dev/null &&
+           { chown 0:0 "$ov_tmp" 2>/dev/null || true; } &&
+           chmod 644 "$ov_tmp" 2>/dev/null &&
+           { chcon "$ctx" "$ov_tmp" 2>/dev/null || true; } &&
+           mv -f "$ov_tmp" "$ov" 2>/dev/null; then
+            CHANGED=1
+        else
+            rm -f "$ov_tmp" 2>/dev/null || true
             return 0
         fi
-        if [ -z "$live_id" ] && cmp -s "$LIVE_LIST" "$target"; then
-            return 0
-        fi
-        umount "$target" 2>/dev/null || umount -l "$target" 2>/dev/null || true
     fi
-    if ! is_mounted "$target"; then
-        mount -o bind "$LIVE_LIST" "$target" 2>/dev/null && MOUNTED_NOW=1
+    if grep -F " $target " /proc/self/mountinfo 2>/dev/null | grep -Fq "/xapps/"; then
+        umount -l "$target" 2>/dev/null || true
     fi
 }
+sync_overlay_copy "$PROD_LIST"
+sync_overlay_copy "$SYSEXT_LIST"
+rm -f "$TMP_LIST"
 
-ensure_bind_mount "$PROD_LIST"
-ensure_bind_mount "$SYSEXT_LIST"
-
-# Restart gppservice only when list changed or freshly mounted so it reloads loadWhitelistApps().
-if [ "$CHANGED" = "1" ] || [ "$MOUNTED_NOW" = "1" ]; then
+# Restart gppservice only when the list actually changed so it reloads loadWhitelistApps().
+if [ "$CHANGED" = "1" ]; then
     pids=$(pidof gppservice 2>/dev/null)
     if [ -n "$pids" ]; then
         for p in $pids; do

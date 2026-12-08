@@ -16,11 +16,13 @@ public final class ServiceHub {
     private static final Object LOCK = new Object();
     private static final List<XposedServiceHelper.OnServiceListener> listeners = new ArrayList<>();
     private static volatile XposedService service;
+    private static long serviceGeneration;
     private static boolean registered;
 
     public static void register(XposedServiceHelper.OnServiceListener listener) {
         if (listener == null) return;
         XposedService current = null;
+        long currentGen = 0L;
         boolean needHelperRegister = false;
         synchronized (LOCK) {
             if (!listeners.contains(listener)) {
@@ -31,6 +33,7 @@ public final class ServiceHub {
                 needHelperRegister = true;
             } else {
                 current = service;
+                currentGen = serviceGeneration;
             }
         }
         if (needHelperRegister) {
@@ -39,12 +42,14 @@ public final class ServiceHub {
                     @Override
                     public void onServiceBind(XposedService value) {
                         List<XposedServiceHelper.OnServiceListener> snapshot;
+                        long gen;
                         synchronized (LOCK) {
                             service = value;
+                            gen = ++serviceGeneration;
                             snapshot = new ArrayList<>(listeners);
                         }
                         for (XposedServiceHelper.OnServiceListener target : snapshot) {
-                            notifyBind(target, value);
+                            notifyBindIfCurrent(target, value, gen);
                         }
                     }
 
@@ -52,7 +57,10 @@ public final class ServiceHub {
                     public void onServiceDied(XposedService value) {
                         List<XposedServiceHelper.OnServiceListener> snapshot;
                         synchronized (LOCK) {
-                            if (service == value) service = null;
+                            if (service == value) {
+                                service = null;
+                                serviceGeneration++;
+                            }
                             snapshot = new ArrayList<>(listeners);
                         }
                         for (XposedServiceHelper.OnServiceListener target : snapshot) {
@@ -67,7 +75,7 @@ public final class ServiceHub {
                 Log.e(TAG, "Failed to register XposedServiceHelper listener", failure);
             }
         } else if (current != null) {
-            notifyBind(listener, current);
+            notifyBindIfCurrent(listener, current, currentGen);
         }
     }
 
@@ -81,6 +89,31 @@ public final class ServiceHub {
 
     /** The bound service, or null. */
     public static XposedService current() { return service; }
+
+    private static void notifyBindIfCurrent(XposedServiceHelper.OnServiceListener target,
+            XposedService value, long expectedGen) {
+        synchronized (LOCK) {
+            if (service != value || serviceGeneration != expectedGen || !listeners.contains(target)) {
+                return;
+            }
+        }
+        notifyBind(target, value);
+        XposedService latest;
+        boolean stillRegistered;
+        synchronized (LOCK) {
+            if (service == value && serviceGeneration == expectedGen) {
+                return;
+            }
+            latest = service;
+            stillRegistered = listeners.contains(target);
+        }
+        if (!stillRegistered) return;
+        if (latest == null) {
+            notifyDied(target, value);
+        } else if (latest != value) {
+            notifyBind(target, latest);
+        }
+    }
 
     private static void notifyBind(XposedServiceHelper.OnServiceListener target, XposedService value) {
         try {

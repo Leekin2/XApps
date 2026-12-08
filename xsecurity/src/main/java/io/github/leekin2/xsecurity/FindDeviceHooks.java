@@ -400,8 +400,12 @@ final class FindDeviceHooks {
             if (view.resolveActivity(context.getPackageManager()) == null) return chain.proceed();
             Intent chooser = Intent.createChooser(view, chooserTitle());
             if (!(context instanceof android.app.Activity)) chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            context.startActivity(chooser);
-            return null;
+            try {
+                context.startActivity(chooser);
+                return null;
+            } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+                return chain.proceed();
+            }
         });
     }
 

@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -73,6 +75,7 @@ import top.yukonga.miuix.kmp.theme.ThemeController
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import java.io.OutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** One XApps part: its switch key, texts, icon and the screen holding its own settings. */
 private class Part(val key: String, val title: Int, val summary: Int, val icon: ImageVector, val color: Color,
@@ -92,14 +95,18 @@ private val PARTS = listOf(
 class MainActivity : ComponentActivity() {
     private companion object {
         const val TAG = "XApps"
+        val mainHandler = Handler(Looper.getMainLooper())
+        val backupInFlight = AtomicBoolean(false)
+        var backupBusy by mutableStateOf(false)
+        var activeInstance: MainActivity? = null
     }
 
     private var service by mutableStateOf<XposedService?>(null)
     private var switches by mutableStateOf(mapOf<String, Boolean>())
     private var oldInstalled by mutableStateOf(listOf<Part>())
     private var iconHidden by mutableStateOf(false)
-    private var backupBusy by mutableStateOf(false)
-    private var stateGeneration = 0L
+    private var bindGeneration = 0L
+    private val keyGenerations = mutableMapOf<String, Long>()
 
     private val worker = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "XApps-main-worker").apply { isDaemon = true }
@@ -115,26 +122,35 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, getString(R.string.not_connected), Toast.LENGTH_SHORT).show()
             return@registerForActivityResult
         }
-        if (backupBusy) return@registerForActivityResult
+        if (!backupInFlight.compareAndSet(false, true)) return@registerForActivityResult
         backupBusy = true
+        val appContext = applicationContext
+        val resolver = appContext.contentResolver
         runOnWorker(
-            onRejected = { backupBusy = false }
-        ) {
-            val outcome = runCatching {
-                val (json, result) = ConfigBackup.exportJson(current)
-                openTruncatingOutputStream(uri)?.use { out ->
-                    out.write(json.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                } ?: error("Cannot open output stream")
-                result
+            onRejected = {
+                backupInFlight.set(false)
+                backupBusy = false
             }
-            runOnUiThread {
-                if (!isDestroyed) backupBusy = false
+        ) {
+            val outcome = try {
+                runCatching {
+                    val (json, result) = ConfigBackup.exportJson(current)
+                    openTruncatingOutputStream(resolver, uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: error("Cannot open output stream")
+                    result
+                }
+            } finally {
+                backupInFlight.set(false)
+            }
+            mainHandler.post {
+                backupBusy = backupInFlight.get()
                 outcome.onSuccess { result ->
-                    Toast.makeText(applicationContext, getString(R.string.backup_exported, result.entries), Toast.LENGTH_LONG).show()
+                    Toast.makeText(appContext, appContext.getString(R.string.backup_exported, result.entries), Toast.LENGTH_LONG).show()
                 }.onFailure { error ->
                     Log.w(TAG, "Backup export failed", error)
-                    Toast.makeText(applicationContext, getString(R.string.backup_failed), Toast.LENGTH_LONG).show()
+                    Toast.makeText(appContext, appContext.getString(R.string.backup_failed), Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -147,28 +163,37 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, getString(R.string.not_connected), Toast.LENGTH_SHORT).show()
             return@registerForActivityResult
         }
-        if (backupBusy) return@registerForActivityResult
+        if (!backupInFlight.compareAndSet(false, true)) return@registerForActivityResult
         backupBusy = true
+        val appContext = applicationContext
+        val resolver = appContext.contentResolver
         runOnWorker(
-            onRejected = { backupBusy = false }
-        ) {
-            val outcome = runCatching {
-                val raw = contentResolver.openInputStream(uri)?.use { ConfigBackup.readBoundedUtf8(it) }
-                    ?: error("Cannot open input stream")
-                val result = ConfigBackup.importJson(current, raw)
-                result to readSwitches(current)
+            onRejected = {
+                backupInFlight.set(false)
+                backupBusy = false
             }
-            runOnUiThread {
-                if (!isDestroyed) backupBusy = false
+        ) {
+            val outcome = try {
+                runCatching {
+                    val raw = resolver.openInputStream(uri)?.use { ConfigBackup.readBoundedUtf8(it) }
+                        ?: error("Cannot open input stream")
+                    val result = ConfigBackup.importJson(current, raw)
+                    result to readSwitches(current)
+                }
+            } finally {
+                backupInFlight.set(false)
+            }
+            mainHandler.post {
+                backupBusy = backupInFlight.get()
                 outcome.onSuccess { (result, loaded) ->
-                    if (!isDestroyed && service === current) {
-                        stateGeneration++
-                        switches = loaded
+                    val target = activeInstance
+                    if (target != null && !target.isDestroyed && target.service === current) {
+                        target.applyRestoredSwitches(loaded)
                     }
-                    Toast.makeText(applicationContext, getString(R.string.backup_restored, result.entries), Toast.LENGTH_LONG).show()
+                    Toast.makeText(appContext, appContext.getString(R.string.backup_restored, result.entries), Toast.LENGTH_LONG).show()
                 }.onFailure { error ->
                     Log.w(TAG, "Backup restore failed", error)
-                    Toast.makeText(applicationContext, getString(R.string.backup_invalid), Toast.LENGTH_LONG).show()
+                    Toast.makeText(appContext, appContext.getString(R.string.backup_invalid), Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -181,7 +206,7 @@ class MainActivity : ComponentActivity() {
         override fun onServiceDied(value: XposedService) {
             runOnUiThread {
                 if (!isDestroyed && service === value) {
-                    stateGeneration++
+                    bindGeneration++
                     service = null
                 }
             }
@@ -190,6 +215,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeInstance = this
         enableEdgeToEdge()
         // ServiceHub delivers the currently bound service immediately if already connected.
         ServiceHub.register(listener)
@@ -218,19 +244,31 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         ServiceHub.unregister(listener)
         worker.shutdown()
         super.onDestroy()
     }
 
+    private fun applyRestoredSwitches(loaded: Map<String, Boolean>) {
+        bindGeneration++
+        for (part in PARTS) {
+            keyGenerations[part.key] = (keyGenerations[part.key] ?: 0L) + 1L
+        }
+        switches = loaded
+    }
+
     private fun bind(value: XposedService) {
         service = value
-        val gen = ++stateGeneration
+        val bGen = ++bindGeneration
+        val keySnapshot = keyGenerations.toMap()
         runOnWorker {
             val loaded = readSwitches(value)
             runOnUiThread {
-                if (!isDestroyed && service === value && stateGeneration == gen) {
-                    switches = loaded
+                if (!isDestroyed && service === value && bindGeneration == bGen) {
+                    switches = loaded.mapValues { (k, v) ->
+                        if (keyGenerations[k] == keySnapshot[k]) v else (switches[k] ?: v)
+                    }
                 }
             }
         }
@@ -239,11 +277,15 @@ class MainActivity : ComponentActivity() {
     private fun change(key: String, on: Boolean) {
         val current = service ?: return
         val previous = switches[key] ?: true
-        val gen = ++stateGeneration
+        val bGen = bindGeneration
+        val kGen = (keyGenerations[key] ?: 0L) + 1L
+        keyGenerations[key] = kGen
         switches = switches + (key to on)
         runOnWorker(
             onRejected = {
-                if (!isDestroyed && stateGeneration == gen) switches = switches + (key to previous)
+                if (!isDestroyed && service === current && bindGeneration == bGen && keyGenerations[key] == kGen) {
+                    switches = switches + (key to previous)
+                }
             }
         ) {
             val saved = runCatching {
@@ -253,7 +295,7 @@ class MainActivity : ComponentActivity() {
             }.getOrDefault(false)
             if (!saved) {
                 runOnUiThread {
-                    if (!isDestroyed && service === current && stateGeneration == gen) {
+                    if (!isDestroyed && service === current && bindGeneration == bGen && keyGenerations[key] == kGen) {
                         switches = switches + (key to previous)
                     }
                 }
@@ -269,9 +311,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun openTruncatingOutputStream(uri: Uri): OutputStream? =
-        runCatching { contentResolver.openOutputStream(uri, "wt") }
-            .recoverCatching { contentResolver.openOutputStream(uri) }
+    private fun openTruncatingOutputStream(resolver: android.content.ContentResolver, uri: Uri): OutputStream? =
+        runCatching { resolver.openOutputStream(uri, "wt") }
+            .recoverCatching { resolver.openOutputStream(uri) }
             .getOrNull()
 
     private fun uninstallOldPackage(pkg: String) {

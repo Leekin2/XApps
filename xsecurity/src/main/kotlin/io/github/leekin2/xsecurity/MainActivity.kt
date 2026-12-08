@@ -269,15 +269,42 @@ open class MainActivity : ComponentActivity() {
         state = state.copy(look = look)
     }
 
-    /** Opens XSecurity's page in LSPosed (or LSPosed's main screen where links are ignored). */
+    /** Opens XSecurity's page in LSPosed (or LSPosed's main screen / parasitic shell host). */
     private fun openLsposed() {
         val user = android.os.Process.myUid() / 100000
         val module = Intent(Intent.ACTION_MAIN).setComponent(ComponentName("org.lsposed.manager", "org.lsposed.manager.ui.activity.MainActivity"))
             .setData(Uri.parse("module://$packageName:$user"))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { startActivity(module) }
-            .recoverCatching { startActivity(packageManager.getLaunchIntentForPackage("org.lsposed.manager")!!) }
-            .onFailure { Toast.makeText(this, texts.notConnected, Toast.LENGTH_SHORT).show() }
+        val parasitic = Intent(Intent.ACTION_MAIN)
+            .addCategory("org.lsposed.manager.LAUNCH_MANAGER")
+            .setComponent(ComponentName("com.android.shell", "com.android.shell.BugreportWarningActivity"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val launched = runCatching { startActivity(module); true }.getOrDefault(false)
+            || runCatching { startActivity(packageManager.getLaunchIntentForPackage("org.lsposed.manager")!!); true }.getOrDefault(false)
+            || runCatching { startActivity(parasitic); true }.getOrDefault(false)
+        if (launched) return
+        val hint = when (state.language) {
+            AppLanguage.TR -> "LSPosed yöneticisini bildirimden veya *#*#5776733#*#* ile açın"
+            AppLanguage.RU -> "Откройте LSPosed через уведомление или *#*#5776733#*#*"
+            AppLanguage.ES -> "Abre LSPosed desde la notificación o con *#*#5776733#*#*"
+            AppLanguage.ZH -> "请从通知栏或拨号 *#*#5776733#*#* 打开 LSPosed"
+            AppLanguage.EN -> "Open LSPosed from its notification or dial *#*#5776733#*#*"
+        }
+        val fallbackMsg = if (state.connected == true) hint else texts.notConnected
+        if (worker.isShutdown) {
+            Toast.makeText(this, fallbackMsg, Toast.LENGTH_LONG).show()
+            return
+        }
+        val app = applicationContext
+        worker.execute {
+            val ok = runCatching {
+                val (code, out) = runRoot("am start --user $user -c org.lsposed.manager.LAUNCH_MANAGER com.android.shell/.BugreportWarningActivity")
+                code == 0 && !out.contains("Error:", ignoreCase = true) && !out.contains("Exception", ignoreCase = true)
+            }.getOrDefault(false)
+            if (!ok) runOnUiThread {
+                Toast.makeText(app, fallbackMsg, Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     // The alias class is under the code namespace, which differs from the application id.

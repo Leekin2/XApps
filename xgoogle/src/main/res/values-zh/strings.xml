@@ -13,6 +13,8 @@
     <string name="assistant_tap">点按查看系统当前选择</string>
     <string name="assistant_current">当前数字助理：%1$s</string>
     <string name="hey_google">开启 Hey Google</string>
+    <string name="hey_google_dsp">熄屏 Hey Google（硬件 DSP）</string>
+    <string name="hey_google_dsp_summary">熄屏时使用高通 ADSP 硬件监听；若设备无法触发，可关闭以切回软件监听（仅亮屏生效）</string>
     <string name="lens">Google 智能镜头</string>
     <string name="lens_summary">开启国行版缺少的智能镜头功能</string>
     <string name="live_translate">实时翻译</string>
@@ -157,8 +159,8 @@
     <string name="earthquake_summary">检测到附近发生地震时提醒您。HyperOS 中国版的设置中没有此菜单</string>
     <string name="err_earthquake">无法打开地震警报。请更新 Google Play 服务后重试。</string>
     <string name="err_restore">无法打开恢复界面。请更新 Android Switch 后重试。</string>
-    <string name="photos_unlimited">Google 相册无限备份</string>
-    <string name="photos_unlimited_summary">Google 相册会将手机识别为 2016 款 Pixel，新备份的照片和视频不占用存储空间</string>
+    <string name="photos_unlimited">Google 相册无限备份与工具</string>
+    <string name="photos_unlimited_summary">支持原始画质或省空间无限备份，并在 Google 相册个人资料菜单中提供相册管理（智能筛选、查找重复项、导出原图、空间回收）与诊断工具</string>
     <string name="photos_dcim">自选相机文件夹备份</string>
     <string name="photos_dcim_summary">Google 相册不再强制备份相机及其他 DCIM 文件夹，可逐个开关文件夹的备份。新安装时不会备份任何文件夹</string>
     <string name="power_key">电源键 → Google 助理</string>
@@ -170,4 +172,5 @@
     <string name="google_mount_title">Google 系统应用</string>
     <string name="google_mount_summary">将 XApps 管理的 Google 副本挂载为系统应用。重启后生效。</string>
     <string name="google_mount_error">无法更改 Google 系统应用设置。</string>
+    <string name="dsp_reboot_hint">重启手机以使硬件 DSP Hey Google 生效</string>
 </resources>

@@ -2,6 +2,7 @@
 package io.github.leekin2.xgoogle.migration
 
 import android.content.pm.FeatureInfo
+import android.util.ArrayMap
 import io.github.leekin2.xgoogle.migration.compat.ModernHookRegistry
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook
 import io.github.leekin2.xgoogle.migration.compat.ModernReflect
@@ -61,10 +62,35 @@ internal object GmsRegionRestrictionHooker {
             }
             .count { method ->
                 install(method) { param ->
-                    // SystemConfig normally returns an ArrayMap. Mutating that original map keeps
-                    // the declared return type intact and lets PackageManager inherit the removal.
-                    val map = param.result as? MutableMap<Any?, Any?> ?: return@install
-                    blockedFeatures.forEach(map::remove)
+                    // SystemConfig.mAvailableFeatures is a shared ArrayMap read concurrently across
+                    // system_server threads. Return a filtered copy instead of mutating in place.
+                    val map = param.result as? Map<Any?, Any?> ?: return@install
+                    if (blockedFeatures.none(map::containsKey)) return@install
+                    when {
+                        map is ArrayMap<*, *> -> {
+                            val filtered = ArrayMap<Any?, Any?>(map.size)
+                            for (i in 0 until map.size) {
+                                val key = map.keyAt(i)
+                                if (key !in blockedFeatures) {
+                                    filtered[key] = map.valueAt(i)
+                                }
+                            }
+                            param.result = filtered
+                        }
+                        method.returnType.isAssignableFrom(LinkedHashMap::class.java) -> {
+                            val filtered = LinkedHashMap<Any?, Any?>(map.size)
+                            for ((key, value) in map) {
+                                if (key !in blockedFeatures) filtered[key] = value
+                            }
+                            param.result = filtered
+                        }
+                        map is MutableMap<*, *> -> {
+                            synchronized(map) {
+                                val mutable = map as MutableMap<Any?, Any?>
+                                blockedFeatures.forEach(mutable::remove)
+                            }
+                        }
+                    }
                 }
             }
     }

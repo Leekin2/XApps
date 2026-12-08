@@ -117,8 +117,17 @@ private fun percent(v: Int, l: AppLanguage) = when (l) {
     else -> "$v%"
 }
 
+private fun headsUpModeName(v: Int, l: AppLanguage): String = when (l) {
+    AppLanguage.TR -> listOf("Kapalı", "Yalnızca yatay", "Her zaman")
+    AppLanguage.RU -> listOf("Выкл", "Только альбомная", "Всегда")
+    AppLanguage.ES -> listOf("Desactivado", "Solo horizontal", "Siempre")
+    AppLanguage.ZH -> listOf("关闭", "仅横屏", "始终")
+    else -> listOf("Off", "Landscape only", "Always")
+}.getOrElse(v) { "$v" }
+
 val CHOICES: Map<String, Choice> = mapOf(
     F.CHARGE_LIMIT to Choice(F.CHARGE_LIMIT_PERCENT, PICK_CHARGE_LIMIT, (60..100 step 5).toList(), 80, ::percent),
+    F.VIDEO_NO_HEADSUP to Choice(F.VIDEO_HEADSUP_MODE, PICK_VIDEO_HEADSUP, listOf(1, 2, 0), 1, ::headsUpModeName),
     F.AOD_TIMEOUT to Choice(F.AOD_TIMEOUT_SECONDS, PICK_AOD_TIMEOUT, listOf(10, 30, 60, 120, 300, 600, 1800), 60, ::minutes),
     F.AOD_BATTERY_CUTOFF to Choice(F.AOD_BATTERY_CUTOFF_PERCENT, PICK_AOD_CUTOFF, listOf(5, 10, 15, 20, 25, 30, 40, 50), 15, ::percent),
     F.AOD_GLOW to Choice(F.AOD_GLOW_COLOR, PICK_AOD_GLOW, (0..9).toList(), 0, ::glowName),
@@ -169,10 +178,12 @@ val SECTIONS = listOf(
     Section("network", Icons.Rounded.CellTower, Color(0xFF8E4EC6), listOf(
         Item(F.IMS_ICONS, Icons.Rounded.SimCard),
         Item(F.SIM_MENUS, Icons.Rounded.SimCard),
+        Item(F.BACKUP_CALLING, Icons.Rounded.CellTower),
         Item(F.NET_APP_CONTROLS, Icons.Rounded.Wifi),
         Item(F.NET_QUOTA_KEEP, Icons.Rounded.SignalCellularAlt),
         Item(F.NET_HOTSPOT_KEEP, Icons.Rounded.Wifi),
         Item(F.DAILY_DATA_LIMIT, Icons.Rounded.DataUsage),
+        Item(F.NET_LIVE_SPEED, Icons.Rounded.Speed),
         Item(F.DATA_USAGE, Icons.Rounded.DataUsage))),
     Section("battery", Icons.Rounded.BatteryStd, Color(0xFFF2A11B), listOf(
         Item(F.BATTERY_RANKING, Icons.Rounded.Insights),
@@ -206,6 +217,10 @@ val SECTIONS = listOf(
         Item(F.FORCE_CN_PERM, Icons.Rounded.Security),
         Item(F.CRASH_LOGS, Icons.Rounded.ReportOff),
         Item(F.SIDEBAR_CLIPBOARD, Icons.Rounded.ContentPaste),
+        Item(F.SIDEBAR_GRID, Icons.Rounded.ViewSidebar),
+        Item(F.BUBBLES_ALL_APPS, Icons.Rounded.Sms),
+        Item(F.SEC_HOME_CUBE, Icons.Rounded.Tune),
+        Item(F.ANTI_PEEP, Icons.Rounded.Security),
         Item(F.FREEFORM_MOTION_CUES, Icons.Rounded.ViewSidebar),
         Item(F.PERM_NO_WAIT, Icons.Rounded.HourglassDisabled),
         Item(F.APPLOCK_SCRAMBLE, Icons.Rounded.Keyboard),

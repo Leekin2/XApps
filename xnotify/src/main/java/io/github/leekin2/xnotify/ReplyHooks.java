@@ -61,6 +61,10 @@ final class ReplyHooks {
     private static final int TAG_GAP = 0x7f0f_5ee1;
     private static final int TAG_MATCH_LISTENER = 0x7f0f_5ee2;
     private static final int TAG_STYLE_TASK = 0x7f0f_5ee3;
+    private static final int TAG_REPLY_GAP = 0x7f0f_5ee4;
+    private static final int TAG_APPLIED_SIZE = 0x7f0f_5ee5;
+    private static final int TAG_STRIP = 0x7f0f_5ee6;
+    private static final int TAG_STRIP_WATCH = 0x7f0f_5ee7;
 
     /** Xiaomi's own send blue (notification_reply_send_bg_enabled). */
     private static final int SEND_BLUE = 0xFF0D84FF;
@@ -243,6 +247,7 @@ final class ReplyHooks {
                 frost(progress, context);
             }
             if (content != null && send != null) matchSendToBox(content, send, progress);
+            padReplyBox(view);
             return result;
         });
         info("Reply box: Xiaomi style for every notification");
@@ -333,9 +338,15 @@ final class ReplyHooks {
         content.setTag(TAG_MATCH_LISTENER, Boolean.TRUE);
         Runnable resize = () -> {
             int size = content.getHeight();
-            if (size <= 0 || (send.getWidth() == size && send.getHeight() == size)) return;
-            square(send, size);
-            if (progress != null) {
+            if (size <= 0 || send.getVisibility() != View.VISIBLE) return;
+            long targetKey = sizeKey(size, size);
+            if (!Long.valueOf(targetKey).equals(send.getTag(TAG_APPLIED_SIZE))
+                    && (send.getWidth() != size || send.getHeight() != size)) {
+                square(send, size);
+            } else {
+                send.setTag(TAG_APPLIED_SIZE, targetKey);
+            }
+            if (progress != null && !Long.valueOf(targetKey).equals(progress.getTag(TAG_APPLIED_SIZE))) {
                 int inset = Math.round(size * 0.27f);
                 progress.setPadding(inset, inset, inset, inset);
                 square(progress, size);
@@ -345,7 +356,10 @@ final class ReplyHooks {
         // a few pixels short of the box; apply it on the next frame instead.
         content.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             int size = b - t;
-            if (size <= 0 || (size == ob - ot && send.getWidth() == size && send.getHeight() == size)) return;
+            if (size <= 0 || send.getVisibility() != View.VISIBLE) return;
+            long targetKey = sizeKey(size, size);
+            if (Long.valueOf(targetKey).equals(send.getTag(TAG_APPLIED_SIZE))) return;
+            if (size == ob - ot && send.getWidth() == size && send.getHeight() == size) return;
             v.removeCallbacks(resize);
             v.post(resize);
         });
@@ -357,15 +371,27 @@ final class ReplyHooks {
         });
     }
 
+    private static long sizeKey(int width, int height) {
+        return (((long) width) << 32) | (height & 0xffffffffL);
+    }
+
     private static void square(View view, int size) {
+        if (size <= 0) return;
+        long key = sizeKey(size, size);
+        if (Long.valueOf(key).equals(view.getTag(TAG_APPLIED_SIZE))) return;
         ViewGroup.LayoutParams lp = view.getLayoutParams();
         if (lp == null) return;
+        view.setTag(TAG_APPLIED_SIZE, key);
+        boolean changed = lp.width != size || lp.height != size;
         lp.width = size;
         lp.height = size;
-        if (lp instanceof FrameLayout.LayoutParams flp) flp.gravity = Gravity.CENTER;
-        view.setMinimumWidth(size);
-        view.setMinimumHeight(size);
-        view.setLayoutParams(lp);
+        if (lp instanceof FrameLayout.LayoutParams flp && flp.gravity != Gravity.CENTER) {
+            flp.gravity = Gravity.CENTER;
+            changed = true;
+        }
+        if (view.getMinimumWidth() != size) view.setMinimumWidth(size);
+        if (view.getMinimumHeight() != size) view.setMinimumHeight(size);
+        if (changed) view.setLayoutParams(lp);
         // The send button's frame may be shorter than the box; let it grow with the button.
         if (view.getParent() instanceof View frame) {
             ViewGroup.LayoutParams flp = frame.getLayoutParams();
@@ -467,8 +493,12 @@ final class ReplyHooks {
             Object inputController = impl == null ? null : inputControllerField.get(impl);
             if (entry == null || inputController == null) return result;
             String key = (String) keyField.get(entry);
-            CharSequence text = (CharSequence) textField.get(entry);
-            if (key == null || text == null || text.length() == 0) return result;
+            CharSequence rawText = (CharSequence) textField.get(entry);
+            if (key == null || rawText == null || rawText.length() == 0) return result;
+            String text = rawText.toString();
+            Map<?, ?> spinningAtSend = (Map<?, ?>) spinningField.get(inputController);
+            Object token = spinningAtSend == null ? null : spinningAtSend.get(key);
+            if (token == null) return result;
             // Capture attachment metadata immediately before entry fields are cleared.
             Object mime = mimeField.get(entry);
             Object uri = uriField.get(entry);
@@ -477,8 +507,8 @@ final class ReplyHooks {
                     Map<?, ?> spinning = (Map<?, ?>) spinningField.get(inputController);
                     WeakReference<Object> ref = coordinatorRef;
                     Object owner = ref == null ? null : ref.get();
-                    // The app answered (WhatsApp reposts with the reply): nothing to do.
-                    if (owner == null || spinning == null || !spinning.containsKey(key)) return;
+                    // The app answered (WhatsApp reposts with the reply) or a newer reply replaced it: nothing to do.
+                    if (owner == null || spinning == null || spinning.get(key) != token) return;
                     Object rebuilder = rebuilderField.get(owner);
                     Object updater = updaterField.get(owner);
                     if (rebuilder == null || updater == null) return;
@@ -588,10 +618,10 @@ final class ReplyHooks {
     }
 
     private int[] layouts(LayoutInflater inflater) {
-        int[] ids = layouts;
-        if (ids != null) return ids[0] == 0 ? null : ids;
         Context context = inflater == null ? null : inflater.getContext();
         if (context == null || !SYSTEMUI.equals(context.getPackageName())) return null;
+        int[] ids = layouts;
+        if (ids != null) return ids[0] == 0 ? null : ids;
         Resources res = context.getResources();
         int aosp = res.getIdentifier("remote_input", "layout", SYSTEMUI);
         int miui = res.getIdentifier("miui_remote_input", "layout", SYSTEMUI);
@@ -610,9 +640,17 @@ final class ReplyHooks {
         viewField.setAccessible(true);
         Method isNative = Class.forName(WRAPPER_INJECTOR, false, loader).getDeclaredMethod("isNativeNotificationViewWrapper", wrapper);
         isNative.setAccessible(true);
-        int actionsId = Resources.getSystem().getIdentifier("actions", "id", "android");
-        int containerId = Resources.getSystem().getIdentifier("actions_container", "id", "android");
+        Resources systemRes = Resources.getSystem();
+        int actionsId = systemRes.getIdentifier("actions", "id", "android");
+        int containerId = systemRes.getIdentifier("actions_container", "id", "android");
         if (actionsId == 0) throw new NoSuchFieldException("android:id/actions");
+        int[] stripIds = {
+                systemRes.getIdentifier("notification_headerless_view_row", "id", "android"),
+                systemRes.getIdentifier("conversation_image_message_container", "id", "android"),
+                systemRes.getIdentifier("right_icon", "id", "android")
+        };
+        Method isHeadsUp = findNoArgBoolMethod(row, "isHeadsUp");
+        Method isPinned = findNoArgBoolMethod(row, "isPinned");
 
         Method updated = wrapper.getDeclaredMethod("onContentUpdated", row);
         hook(updated).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
@@ -630,7 +668,12 @@ final class ReplyHooks {
                 try {
                     View list = content.findViewById(actionsId);
                     if (list instanceof ViewGroup group) styleButtons(group, rowView.getContext());
-                    if (containerId != 0) keepClearOfHandle(content.findViewById(containerId));
+                    trimCollapsedStrip(content, stripIds);
+                    // Action buttons only need the gap in pop-ups (the handle). The reply box gets
+                    // its own gap when it is inflated (see padReplyBox): it is created after this.
+                    boolean buttons = list instanceof ViewGroup group && hasVisibleButtons(group);
+                    View container = containerId != 0 ? content.findViewById(containerId) : null;
+                    if (container != null) keepClearOfHandle(container, buttons && isPopUp(rowView, isHeadsUp, isPinned));
                 } catch (Throwable t) {
                     error("Styling action buttons failed", t);
                 }
@@ -644,19 +687,139 @@ final class ReplyHooks {
     }
 
     /**
+     * Collapsed Android-template cards carry an empty ~12dp strip under the headerless row (stock
+     * HyperOS too). Text-only cards are fine with it, but a card with a thumbnail is as tall as the
+     * thumbnail already and ends up visibly bottom-heavy, so the strip goes away for those only.
+     */
+    private static void trimCollapsedStrip(View content, int[] stripIds) {
+        applyStripTrim(content, stripIds);
+        // Rows inside an expanded group are laid out later than the update that styled them, and
+        // the strip can come back, so look again whenever the row is laid out.
+        View top = findStripRow(content, stripIds[0]);
+        if (top != null && top.getTag(TAG_STRIP_WATCH) == null) {
+            top.setTag(TAG_STRIP_WATCH, Boolean.TRUE);
+            top.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> applyStripTrim(content, stripIds));
+        }
+    }
+
+    private static View findStripRow(View content, int rowId) {
+        if (rowId == 0) return null;
+        View headerless = content.findViewById(rowId);
+        return headerless != null && headerless.getParent() instanceof View parent ? parent : null;
+    }
+
+    private static void applyStripTrim(View content, int[] stripIds) {
+        View top = findStripRow(content, stripIds[0]);
+        if (top == null || !(top.getParent() instanceof ViewGroup column)) return;
+        boolean thumbnail = isShown(content, stripIds[1]) || isShown(content, stripIds[2]);
+        for (int i = 0; i < column.getChildCount(); i++) {
+            View child = column.getChildAt(i);
+            if (child == top || !(child instanceof ViewGroup g)) continue;
+            boolean empty = true;
+            for (int k = 0; k < g.getChildCount(); k++) {
+                if (g.getChildAt(k).getVisibility() == View.VISIBLE) {
+                    empty = false;
+                    break;
+                }
+            }
+            if (!empty) continue;
+            if (thumbnail && child.getVisibility() == View.VISIBLE) {
+                child.setTag(TAG_STRIP, Boolean.TRUE);
+                child.setVisibility(View.GONE);
+            } else if (!thumbnail && child.getTag(TAG_STRIP) != null) {
+                // The row was reused for a notification without a thumbnail: give the strip back.
+                child.setTag(TAG_STRIP, null);
+                child.setVisibility(View.VISIBLE);
+            }
+        }
+    }
+
+    private static boolean isShown(View root, int id) {
+        if (id == 0) return false;
+        View v = root.findViewById(id);
+        return v != null && v.getVisibility() == View.VISIBLE;
+    }
+
+    /**
      * Pop-ups draw Xiaomi's floating-window handle just under the content. Xiaomi's own templates
      * leave room for it; under Android's the handle touches the buttons and cuts through the
      * reply box (both live in actions_container). The framework resets this margin on every
      * re-apply, so add the gap to whatever it set.
      */
-    private static void keepClearOfHandle(View container) {
+    private static void keepClearOfHandle(View container, boolean popUp) {
         if (container == null || !(container.getLayoutParams() instanceof ViewGroup.MarginLayoutParams lp)) return;
         int gap = Math.round(10 * container.getResources().getDisplayMetrics().density);
         Object applied = container.getTag(TAG_GAP);
-        if (applied instanceof Integer prev && lp.bottomMargin == prev) return;
-        lp.bottomMargin += gap;
-        container.setTag(TAG_GAP, lp.bottomMargin);
+        boolean has = applied instanceof Integer prev && lp.bottomMargin == prev;
+        if (popUp == has) {
+            if (!popUp && applied != null) container.setTag(TAG_GAP, null);
+            return;
+        }
+        if (popUp) {
+            lp.bottomMargin += gap;
+            container.setTag(TAG_GAP, lp.bottomMargin);
+        } else {
+            // The row was a pop-up earlier and now sits in the shade, which has no handle.
+            lp.bottomMargin = Math.max(0, lp.bottomMargin - gap);
+            container.setTag(TAG_GAP, null);
+        }
         container.setLayoutParams(lp);
+    }
+
+    /**
+     * The reply box is inflated when the user taps Reply, long after the row was styled, and sits
+     * flush against the card's bottom edge. Give it the same breathing room as the buttons.
+     * This is padding applied while inflating, so it is part of the box's own measured height:
+     * a margin set after layout is not counted in the row's height, and tall notifications
+     * (several messages, long text, inline chips) clip it away.
+     */
+    private static void padReplyBox(View box) {
+        if (box.getTag(TAG_REPLY_GAP) != null) return;
+        box.setTag(TAG_REPLY_GAP, Boolean.TRUE);
+        int gap = Math.round(10 * box.getResources().getDisplayMetrics().density);
+        box.setPadding(box.getPaddingLeft(), box.getPaddingTop(), box.getPaddingRight(), box.getPaddingBottom() + gap);
+    }
+
+    private static boolean hasVisibleButtons(ViewGroup list) {
+        if (list.getVisibility() == View.GONE) return false;
+        for (int i = 0; i < list.getChildCount(); i++) {
+            View child = list.getChildAt(i);
+            if (child instanceof Button && child.getVisibility() != View.GONE) return true;
+        }
+        return false;
+    }
+
+    private static Method findNoArgBoolMethod(Class<?> owner, String name) {
+        try {
+            Method m = owner.getMethod(name);
+            if (m.getParameterCount() == 0 && (m.getReturnType() == boolean.class || m.getReturnType() == Boolean.class)) {
+                m.setAccessible(true);
+                return m;
+            }
+        } catch (Throwable ignored) { }
+        for (Class<?> c = owner; c != null; c = c.getSuperclass()) {
+            try {
+                Method m = c.getDeclaredMethod(name);
+                if (m.getReturnType() == boolean.class || m.getReturnType() == Boolean.class) {
+                    m.setAccessible(true);
+                    return m;
+                }
+            } catch (NoSuchMethodException ignored) { }
+        }
+        return null;
+    }
+
+    /** True while the row is shown as a heads-up pop-up (the only place the handle is drawn). */
+    private static boolean isPopUp(View row, Method isHeadsUp, Method isPinned) {
+        for (Method m : new Method[] {isHeadsUp, isPinned}) {
+            if (m == null) continue;
+            try {
+                if (Boolean.TRUE.equals(m.invoke(row))) return true;
+            } catch (Throwable ignored) {
+                // Not on this System UI build; try the next, else treat as not a pop-up.
+            }
+        }
+        return false;
     }
 
     private static int[] resolveActionResIds(Resources res) {

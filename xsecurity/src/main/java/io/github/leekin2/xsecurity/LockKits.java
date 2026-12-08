@@ -157,7 +157,10 @@ final class LockKits {
     private static volatile Method sysUiGetDepMethod;
     private static volatile Class<?> sysUiStarterType;
     private static volatile Method sysUiStartMethod;
+    private static volatile Method sysUiRunMethod;
     private static volatile boolean sysUiStarterFailed;
+    private static volatile Method amGetCurrentUser;
+    private static volatile boolean amGetCurrentUserFailed;
 
     /** Rounded square & rectangle instead of pill & circle (kashi's "Kit shape"). */
     static volatile boolean square;
@@ -487,22 +490,20 @@ final class LockKits {
                     return;
                 }
                 case DND: {
-                    NotificationManager nm = context.getSystemService(NotificationManager.class);
-                    if (nm == null) return;
-                    boolean on = nm.getCurrentInterruptionFilter() > NotificationManager.INTERRUPTION_FILTER_ALL;
-                    // System UI may set the zen mode itself (as its own DND tile does).
-                    Method setZen = nmSetZenMode;
-                    if (setZen == null) {
-                        setZen = NotificationManager.class.getMethod("setZenMode", int.class, Uri.class, String.class);
-                        setZen.setAccessible(true);
-                        nmSetZenMode = setZen;
-                    }
-                    setZen.invoke(nm, on ? 0 : 1, null, "XApps lock screen kit");
+                    if (isDndRestricted(context)) return;
                     WeakReference<View> kitRef = new WeakReference<>(kit);
-                    MAIN.postDelayed(() -> {
+                    Runnable toggleDnd = () -> {
                         View v = kitRef.get();
-                        if (v != null && v.isAttachedToWindow()) refill(v);
-                    }, 250);
+                        Context c = v != null ? v.getContext() : context;
+                        if (isDndRestricted(c)) return;
+                        toggleZenMode(c, v);
+                    };
+                    KeyguardManager km = context.getSystemService(KeyguardManager.class);
+                    if (km != null && km.isKeyguardLocked() && km.isKeyguardSecure()) {
+                        runDismissingKeyguard(context, toggleDnd);
+                        return;
+                    }
+                    toggleZenMode(context, kit);
                     return;
                 }
                 default:
@@ -549,49 +550,136 @@ final class LockKits {
         return i == null ? null : i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
     }
 
+    private static boolean isDndRestricted(Context context) {
+        if (context == null) return true;
+        try {
+            android.os.UserManager um = context.getSystemService(android.os.UserManager.class);
+            if (um != null && um.hasUserRestriction(android.os.UserManager.DISALLOW_ADJUST_VOLUME)) {
+                return true;
+            }
+        } catch (Throwable ignored) { }
+        return false;
+    }
+
+    private static void toggleZenMode(Context context, View kit) {
+        try {
+            NotificationManager nm = context.getSystemService(NotificationManager.class);
+            if (nm == null) return;
+            boolean on = nm.getCurrentInterruptionFilter() > NotificationManager.INTERRUPTION_FILTER_ALL;
+            // System UI may set the zen mode itself (as its own DND tile does).
+            Method setZen = nmSetZenMode;
+            if (setZen == null) {
+                setZen = NotificationManager.class.getMethod("setZenMode", int.class, Uri.class, String.class);
+                setZen.setAccessible(true);
+                nmSetZenMode = setZen;
+            }
+            setZen.invoke(nm, on ? 0 : 1, null, "XApps lock screen kit");
+            if (kit != null) {
+                WeakReference<View> kitRef = new WeakReference<>(kit);
+                MAIN.postDelayed(() -> {
+                    View v = kitRef.get();
+                    if (v != null && v.isAttachedToWindow()) refill(v);
+                }, 250);
+            }
+        } catch (Throwable t) {
+            Log.w("XAod", "DND toggle failed", t);
+        }
+    }
+
+    private static Object getSysUiStarter(Context context) {
+        if (sysUiStarterFailed || context == null) return null;
+        try {
+            Field depField = sysUiDependencyField;
+            Method getDep = sysUiGetDepMethod;
+            Class<?> starterType = sysUiStarterType;
+            if (depField == null || getDep == null || starterType == null) {
+                ClassLoader loader = context.getClassLoader();
+                Class<?> dependency = Class.forName("com.android.systemui.Dependency", false, loader);
+                depField = dependency.getDeclaredField("sDependency");
+                depField.setAccessible(true);
+                starterType = Class.forName("com.android.systemui.plugins.ActivityStarter", false, dependency.getClassLoader());
+                getDep = dependency.getDeclaredMethod("getDependencyInner", Object.class);
+                getDep.setAccessible(true);
+                sysUiDependencyField = depField;
+                sysUiStarterType = starterType;
+                sysUiGetDepMethod = getDep;
+            }
+            Object instance = depField.get(null);
+            return instance == null ? null : getDep.invoke(instance, starterType);
+        } catch (ClassNotFoundException | NoSuchFieldException | NoSuchMethodException e) {
+            if ("com.android.systemui".equals(context.getPackageName())) {
+                sysUiStarterFailed = true;
+            }
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
+    private static void runDismissingKeyguard(Context context, Runnable action) {
+        try {
+            Object starter = getSysUiStarter(context);
+            if (starter != null && sysUiStarterType != null) {
+                Method runMethod = sysUiRunMethod;
+                if (runMethod == null) {
+                    runMethod = sysUiStarterType.getMethod("postQSRunnableDismissingKeyguard", Runnable.class);
+                    runMethod.setAccessible(true);
+                    sysUiRunMethod = runMethod;
+                }
+                runMethod.invoke(starter, action);
+            }
+        } catch (Throwable ignored) { }
+    }
+
     /** System UI's own starter: it asks for the unlock first, as the lock screen shortcuts do. */
     private static void startDismissingKeyguard(Context context, Intent intent) {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        if (!sysUiStarterFailed) {
-            try {
-                Field depField = sysUiDependencyField;
-                Method getDep = sysUiGetDepMethod;
-                Class<?> starterType = sysUiStarterType;
+        try {
+            Object starter = getSysUiStarter(context);
+            if (starter != null && sysUiStarterType != null) {
                 Method startMethod = sysUiStartMethod;
-                if (depField == null || getDep == null || starterType == null || startMethod == null) {
-                    ClassLoader loader = context.getClassLoader();
-                    Class<?> dependency = Class.forName("com.android.systemui.Dependency", false, loader);
-                    depField = dependency.getDeclaredField("sDependency");
-                    depField.setAccessible(true);
-                    starterType = Class.forName("com.android.systemui.plugins.ActivityStarter", false, dependency.getClassLoader());
-                    getDep = dependency.getDeclaredMethod("getDependencyInner", Object.class);
-                    getDep.setAccessible(true);
-                    startMethod = starterType.getMethod("postStartActivityDismissingKeyguard", Intent.class, int.class);
+                if (startMethod == null) {
+                    startMethod = sysUiStarterType.getMethod("postStartActivityDismissingKeyguard", Intent.class, int.class);
                     startMethod.setAccessible(true);
-                    sysUiDependencyField = depField;
-                    sysUiStarterType = starterType;
-                    sysUiGetDepMethod = getDep;
                     sysUiStartMethod = startMethod;
                 }
-                Object instance = depField.get(null);
-                Object starter = instance == null ? null : getDep.invoke(instance, starterType);
-                if (starter != null) {
-                    startMethod.invoke(starter, intent, 0);
-                    return;
-                }
-            } catch (ClassNotFoundException | NoSuchFieldException | NoSuchMethodException e) {
-                sysUiStarterFailed = true;
-            } catch (Throwable ignored) { }
-        }
+                startMethod.invoke(starter, intent, 0);
+                return;
+            }
+        } catch (Throwable ignored) { }
         KeyguardManager km = context.getSystemService(KeyguardManager.class);
         if (km != null && !km.isKeyguardLocked()) {
             context.startActivity(intent);
         }
     }
 
+    private static int currentUser() {
+        if (amGetCurrentUserFailed) return 0;
+        try {
+            Method m = amGetCurrentUser;
+            if (m == null) {
+                m = android.app.ActivityManager.class.getMethod("getCurrentUser");
+                m.setAccessible(true);
+                amGetCurrentUser = m;
+            }
+            Object v = m.invoke(null);
+            return v instanceof Integer ? (Integer) v : 0;
+        } catch (NoSuchMethodException e) {
+            amGetCurrentUserFailed = true;
+            return 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
     /** The next calendar event in the coming day: its time, and its title as the label. */
     private static Value nextEvent(Context context) {
         String name = word(context, 3);
+        // Never expose User 0's calendar to another active user profile.
+        if (currentUser() != 0) return new Value(0f, "--", "", name);
+        boolean hidePrivate = false;
+        try {
+            hidePrivate = Settings.Secure.getInt(context.getContentResolver(),
+                    "lock_screen_allow_private_notifications", 1) == 0;
+        } catch (Throwable ignored) { }
         long now = System.currentTimeMillis();
         Uri.Builder uri = CalendarContract.Instances.CONTENT_URI.buildUpon();
         ContentUris.appendId(uri, now);
@@ -607,7 +695,8 @@ final class LockKits {
             boolean allDay = c.getInt(2) != 0;
             float p = 1f - Math.min(1f, Math.max(0f, (begin - now) / (float) 86_400_000L));
             String when = allDay ? word(context, 4) : DateFormat.getTimeFormat(context).format(begin);
-            return new Value(p, when, "", TextUtils.isEmpty(title) ? name : title);
+            String label = (hidePrivate || TextUtils.isEmpty(title)) ? name : title;
+            return new Value(p, when, "", label);
         } catch (Throwable t) {
             return new Value(0f, "--", "", name);
         }

@@ -13,6 +13,8 @@
     <string name="assistant_tap">Tap to see the system\'s choice</string>
     <string name="assistant_current">Current digital assistant: %1$s</string>
     <string name="hey_google">Turn on Hey Google</string>
+    <string name="hey_google_dsp">Screen-off Hey Google (Hardware DSP)</string>
+    <string name="hey_google_dsp_summary">Uses Qualcomm ADSP to listen while the screen is off. Turn off to switch to software mode (screen-on only) if your device does not trigger</string>
     <string name="lens">Google Lens</string>
     <string name="lens_summary">Turns on the Lens features missing on the China ROM</string>
     <string name="live_translate">Live translate</string>
@@ -157,8 +159,8 @@
     <string name="earthquake_summary">Warns you when an earthquake is detected nearby. HyperOS China\'s Settings has no menu for it</string>
     <string name="err_earthquake">Earthquake alerts could not be opened. Update Google Play services and try again.</string>
     <string name="err_restore">The restore screen could not be opened. Update Android Switch and try again.</string>
-    <string name="photos_unlimited">Unlimited Google Photos backup</string>
-    <string name="photos_unlimited_summary">Google Photos sees the 2016 Pixel; newly backed-up photos and videos do not count against your storage</string>
+    <string name="photos_unlimited">Unlimited Google Photos &amp; tools</string>
+    <string name="photos_unlimited_summary">Unlimited Original Quality or Storage Saver backup, plus in-app Library Manager (Smart Filter, Duplicates, Export, Recover Storage) and Diagnostics in Google Photos\' profile menu</string>
     <string name="photos_dcim">Choose camera folder backup</string>
     <string name="photos_dcim_summary">Google Photos no longer forces backup of Camera and other DCIM folders; you turn each folder\'s backup on or off. On a new install no folder is backed up</string>
     <string name="power_key">Power button → Google assistant</string>
@@ -170,4 +172,5 @@
     <string name="google_mount_title">Google system app</string>
     <string name="google_mount_summary">Mount the Google app copy managed by XApps. Changes apply after a reboot.</string>
     <string name="google_mount_error">Could not change the Google system app setting.</string>
+    <string name="dsp_reboot_hint">Restart your phone for hardware DSP Hey Google to take effect</string>
 </resources>

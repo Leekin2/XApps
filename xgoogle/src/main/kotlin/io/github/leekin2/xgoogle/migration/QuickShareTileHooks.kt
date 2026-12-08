@@ -97,8 +97,12 @@ internal object QuickShareTileHooks {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             val intent = param.args[intentIndex] as? Intent ?: return
                             if (intent.action != VIEW_DOWNLOADS || !FeatureConfig.enabled(FeaturePolicy.GMS)) return
-                            val unpinned = Intent(intent).setPackage(null)
-                            param.args[intentIndex] = Intent.createChooser(unpinned, null)
+                            val explicitComponent = intent.component
+                            if (explicitComponent != null && explicitComponent.packageName !in XIAOMI_DOWNLOAD_PACKAGES) return
+                            val explicitPackage = intent.`package`
+                            if (explicitPackage != null && explicitPackage !in XIAOMI_DOWNLOAD_PACKAGES) return
+                            val unpinned = Intent(intent).setComponent(null).setPackage(null)
+                            param.args[intentIndex] = Intent.createChooser(unpinned, null).addFlags(intent.flags)
                         }
                     })
                 }
@@ -108,4 +112,10 @@ internal object QuickShareTileHooks {
     }
 
     private const val VIEW_DOWNLOADS = "android.intent.action.VIEW_DOWNLOADS"
+    private val XIAOMI_DOWNLOAD_PACKAGES = setOf(
+        "com.android.providers.downloads.ui",
+        "com.android.providers.downloads",
+        "com.miui.downloads",
+        "com.xiaomi.downloads",
+    )
 }

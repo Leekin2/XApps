@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.0.9
+
+### XGoogle
+- Unified Google Photos unlimited backup & device spoofing with per-feature toggles, folder backup support, Android 15–17 compatibility, and translations in 11 languages.
+- Added a dedicated "Hey Google" hardware DSP toggle with more reliable boot-time DSP detection and foreground-safe refresh so active Google, Gemini, or file picker sessions are never interrupted.
+- Fixed Gemini non-image file uploads (such as `.txt` and documents) on CN HyperOS: Google, Gemini, and the system file picker are now kept exempt from background-start blocks, Doze restrictions, and HyperOS background freezing, and open the standard document picker instead of redirecting to File Manager.
+- Fixed Google Wallet lock-screen unlock behavior, improved multi-user support, and added support for opening the LSPosed 2.x parasitic manager.
+- Resolved Google Passkey compatibility (#3) and power-key double-press triggering Smart Cards instead of Google Wallet on CN HyperOS 3 (#2).
+
+### XSecurity & XAod
+- Added **Backup Calling** (Cross-SIM Wi-Fi Calling) support with HyperOS Mobile Network toggle unlock and modem/IMS sync (off by default).
+- Added **Anti-Peep** privacy protection, **Live Network Speed** indicator, **Bubbles for all apps**, a **2-column plain sidebar** with 2×2 quick tools, **3D home screen cube** effect, and live **Video toolbox** heads-up mode switching.
+- Improved reliability and security across Lock Screen Kits, Core Patch installation/signature toggles, Daily Data Limit reset handling, Anti-Peep camera orientation/lifecycle, and Always-on Display darkness timeout preservation.
+
+### XNotify
+- Applied the extra action-button spacing only to floating pop-up notifications instead of every notification in the shade, added padding to the inline reply box, and removed empty collapsed thumbnail strips (#1).
+- Secured local-network icon transfers with authenticated tokens and package filtering, and fixed stability issues in the live charging island, music spectrum island, particle clear animation, inline replies, and HyperOS Settings entries.
+
+### XApps & Module
+- Removed all runtime bind-mounts from live game whitelist syncing (clean atomic overlay with safe locking and zero leftover mounts).
+- Hardened internal module settings access checks and APK signature verification before root scope updates.
+- Improved settings backup/restore handling, per-switch rollback tracking, and optional custom release signing support.
+
 ## 1.0.8
 
 - XGoogle: real screen-off hardware DSP "Hey Google" (`trusted_hotword_dsp`) on Qualcomm HyperOS CN ROMs across all languages, with automatic ADSP TFLM op detection (`SignalFramer` vs native `Framer`), SukiSU/KernelSU unmount-proof hotword enrollment and shared library staging, and HyperOS PAL `resourcemanager*.xml` patching.

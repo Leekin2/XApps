@@ -47,7 +47,7 @@ final class SignalModelHooks {
                                 hooks.info("SIGNAL_MODEL adapted in memory id=101 bytes=" + original.length + "->" + adapted.length);
                             }
                         }
-                    } catch (Exception failure) {
+                    } catch (Throwable failure) {
                         hooks.error("SIGNAL_MODEL unchanged: adaptation rejected", failure);
                     }
                 }

@@ -40,6 +40,7 @@ final class AppStoreHooks {
             }
             if (idx < 0) continue;
             final int intentIdx = idx;
+            final int resolvedTypeIdx = (idx + 1 < params.length && params[idx + 1] == String.class) ? idx + 1 : -1;
             hooks.install(method, chain -> {
                 Object raw = chain.getArg(intentIdx);
                 if (raw instanceof Intent intent) {
@@ -47,6 +48,8 @@ final class AppStoreHooks {
                     if (updated != intent) {
                         Object[] args = chain.getArgs().toArray();
                         args[intentIdx] = updated;
+                        // Clear stale resolvedType from the original intent so ACTION_CHOOSER resolves cleanly.
+                        if (resolvedTypeIdx >= 0) args[resolvedTypeIdx] = null;
                         return chain.proceed(args);
                     }
                 }

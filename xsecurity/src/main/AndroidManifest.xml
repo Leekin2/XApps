@@ -48,6 +48,10 @@
         <!-- Lock screen kits picker: opened from XApps and from HyperOS Settings > Lock screen (Settings runs as the system). -->
         <activity android:name=".KitsActivity" android:exported="false" android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
         <!-- Kits chosen in the lock screen editor (com.miui.aod) are saved through XApps. -->
-        <provider android:name=".KitsProvider" android:authorities="io.github.leekin2.xapps.kits" android:exported="true" />
+        <provider
+            android:name=".KitsProvider"
+            android:authorities="io.github.leekin2.xapps.kits"
+            android:permission="io.github.leekin2.xapps.permission.LOCK_KITS"
+            android:exported="true" />
     </application>
 </manifest>

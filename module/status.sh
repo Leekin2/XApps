@@ -39,17 +39,14 @@ case "$state" in
     # HyperOS uses software detection, so an unknown DSP state is not news there.
     unknown) if [ -n "$(getprop ro.mi.os.version.name)" ]; then dsp='⏳Waiting for the Hey Google session'; else dsp='⏳DSP state unknown'; fi ;;
 esac
-# HyperOS keeps its own audio config elsewhere (and already enables HOTWORD_VOICE_UI),
-# so the ColorOS audio patch is not applicable there; only report it on ColorOS.
-if [ -z "$(getprop ro.mi.os.version.name)" ]; then
-    audio=$(cat "$MODDIR/audio-state" 2>/dev/null)
-    case "$audio" in
-        unsupported|missing) dsp="$dsp; audio config not supported" ;;
-        inherited-overlay) dsp="$dsp; original config is mounted, no overlay created" ;;
-        io-failed) dsp="$dsp; audio config could not be written" ;;
-        label-failed) dsp="$dsp; audio label could not be set" ;;
-    esac
-fi
+# Report PAL audio XML patch failures on both ColorOS and HyperOS.
+audio=$(cat "$MODDIR/audio-state" 2>/dev/null)
+case "$audio" in
+    unsupported|missing) dsp="$dsp; audio config not supported" ;;
+    inherited-overlay) dsp="$dsp; original config is mounted, no overlay created" ;;
+    io-failed) dsp="$dsp; audio config could not be written" ;;
+    label-failed) dsp="$dsp; audio label could not be set" ;;
+esac
 description="[$google | $enrollment | $dsp]"
 # Newer KernelSU builds mount module files only through a mount metamodule; without one none of the
 # above can work, so say what is missing first.

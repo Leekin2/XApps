@@ -29,6 +29,9 @@ apply_google_mount_choice() {
             elif [ ! -f "$mount_live/base.apk" ]; then
                 # Leftover stub directory (e.g. .replace from update) while real APKs are already parked.
                 rm -rf "$mount_live" || return 1
+            else
+                # Fresh copy in mount_live while an older parked copy exists: keep the fresh copy parked.
+                rm -rf "$mount_parked" && mv "$mount_live" "$mount_parked" || return 1
             fi
         fi
     elif [ -e "$mount_parked" ]; then
@@ -36,6 +39,8 @@ apply_google_mount_choice() {
             mkdir -p "${mount_live%/*}" && mv "$mount_parked" "$mount_live" || return 1
         elif [ ! -f "$mount_live/base.apk" ] && [ -f "$mount_parked/base.apk" ]; then
             rm -rf "$mount_live" && mv "$mount_parked" "$mount_live" || return 1
+        elif [ -f "$mount_live/base.apk" ]; then
+            rm -rf "$mount_parked" || return 1
         fi
     fi
     return 0

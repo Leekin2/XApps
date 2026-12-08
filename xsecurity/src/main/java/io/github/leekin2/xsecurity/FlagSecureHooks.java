@@ -29,6 +29,7 @@ import io.github.libxposed.api.XposedInterface;
  */
 final class FlagSecureHooks {
     private static final StackWalker WALKER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+    private static final ThreadLocal<Boolean> ALLOW_SECURE_DISPLAY = new ThreadLocal<>();
     private final Hooks hooks;
     private final ClassLoader cl;
     private int installedGroups;
@@ -168,6 +169,7 @@ final class FlagSecureHooks {
                 ? "createVirtualDisplay" : "createDisplay";
         Method m = dc.getDeclaredMethod(name, String.class, boolean.class);
         hooks.install(m, chain -> {
+            if (Boolean.FALSE.equals(ALLOW_SECURE_DISPLAY.get())) return chain.proceed();
             Object[] args = chain.getArgs().toArray();
             args[1] = true;
             return chain.proceed(args);
@@ -178,17 +180,26 @@ final class FlagSecureHooks {
         Class<?> vda = cl.loadClass("com.android.server.display.VirtualDisplayAdapter");
         hookAllByName(vda, "createVirtualDisplayLocked", chain -> {
             if (chain.getArgs().size() <= 3 || !(chain.getArg(2) instanceof Integer caller)) return chain.proceed();
-            if (caller >= 10000 && chain.getArg(1) == null) return chain.proceed(); // not OS, not MediaProjection
-            for (int i = 3; i < chain.getArgs().size(); i++) {
-                Object arg = chain.getArg(i);
-                if (arg instanceof Integer) {
-                    int flags = (Integer) arg | DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE;
-                    Object[] args = chain.getArgs().toArray();
-                    args[i] = flags;
-                    return chain.proceed(args);
+            int appId = caller % 100_000;
+            boolean allowed = appId < 10000 || chain.getArg(1) != null; // OS/system or MediaProjection
+            Boolean previous = ALLOW_SECURE_DISPLAY.get();
+            ALLOW_SECURE_DISPLAY.set(allowed);
+            try {
+                if (!allowed) return chain.proceed();
+                for (int i = 3; i < chain.getArgs().size(); i++) {
+                    Object arg = chain.getArg(i);
+                    if (arg instanceof Integer) {
+                        int flags = (Integer) arg | DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE;
+                        Object[] args = chain.getArgs().toArray();
+                        args[i] = flags;
+                        return chain.proceed(args);
+                    }
                 }
+                return chain.proceed();
+            } finally {
+                if (previous == null) ALLOW_SECURE_DISPLAY.remove();
+                else ALLOW_SECURE_DISPLAY.set(previous);
             }
-            return chain.proceed();
         });
     }
 

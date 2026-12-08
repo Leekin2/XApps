@@ -22,8 +22,9 @@ import java.util.regex.Pattern;
  * a second while it is on screen.
  */
 final class ClockSecondsHooks {
-    /** Hours and minutes, not followed by more digits or seconds. */
-    private static final Pattern TIME = Pattern.compile("(\\d{1,2}[:.]\\d{2})(?![\\d:.]\\d)");
+    /** Hours and minutes, neither preceded nor followed by more digits or seconds. */
+    private static final Pattern TIME = Pattern.compile("(?<![\\d:.])(\\d{1,2}[:.]\\d{2})(?![\\d:.]\\d)");
+    private static final Pattern HAS_SECONDS = Pattern.compile("(?<![\\d:.])\\d{1,2}[:.]\\d{2}:\\d{2}(?![\\d:.])");
     private final Hooks hooks;
     private final ClassLoader loader;
     private final Set<TextView> clocks = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
@@ -141,7 +142,7 @@ final class ClockSecondsHooks {
 
     private void addSeconds(TextView view) {
         CharSequence text = view.getText();
-        if (text == null || text.length() == 0) return;
+        if (text == null || text.length() == 0 || HAS_SECONDS.matcher(text).find()) return;
         // A date such as "06.11" also looks like a time, before or after the real one. A time
         // with ":" wins; only without one is the last "." match taken (locales writing 14.05).
         Matcher time = TIME.matcher(text);

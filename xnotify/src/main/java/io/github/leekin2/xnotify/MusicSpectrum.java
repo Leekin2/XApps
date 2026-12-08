@@ -1,5 +1,6 @@
 package io.github.leekin2.xnotify;
 
+import android.annotation.SuppressLint;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -111,9 +112,16 @@ final class MusicSpectrum {
         if (existing == null) {
             existing = new Bars(container.getContext(), top, bottom);
             ViewGroup.LayoutParams waveParams = wave.getLayoutParams();
-            FrameLayout.LayoutParams params = waveParams != null
-                    ? new FrameLayout.LayoutParams(waveParams)
-                    : new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            FrameLayout.LayoutParams params;
+            if (waveParams instanceof FrameLayout.LayoutParams fp) {
+                params = new FrameLayout.LayoutParams(fp);
+            } else if (waveParams instanceof ViewGroup.MarginLayoutParams mp) {
+                params = new FrameLayout.LayoutParams(mp);
+            } else if (waveParams != null) {
+                params = new FrameLayout.LayoutParams(waveParams);
+            } else {
+                params = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            }
             container.addView(existing, params);
         }
         existing.bind(wave, "musicWave".equals(pic));
@@ -250,14 +258,31 @@ final class MusicSpectrum {
             }
         };
         private View wave;
-        private boolean playing, capturing, receiverRegistered;
+        private boolean playing, capturing;
+        private Context receiverContext;
         private int gradientTop, gradientBottom, gradientHeight;
 
         Bars(Context context, Field top, Field bottom) {
             super(context);
             this.top = top;
             this.bottom = bottom;
-            this.power = context.getSystemService(PowerManager.class);
+            PowerManager pm = context.getSystemService(PowerManager.class);
+            if (pm == null) {
+                Context app = fallbackApplicationContext();
+                if (app != null) pm = app.getSystemService(PowerManager.class);
+            }
+            this.power = pm;
+        }
+
+        @SuppressLint("PrivateApi")
+        private static Context fallbackApplicationContext() {
+            try {
+                Class<?> at = Class.forName("android.app.ActivityThread");
+                Object app = at.getMethod("currentApplication").invoke(null);
+                return app instanceof Context c ? c : null;
+            } catch (Throwable ignored) {
+                return null;
+            }
         }
 
         private boolean screenOn() {
@@ -302,14 +327,30 @@ final class MusicSpectrum {
 
         @Override protected void onAttachedToWindow() {
             super.onAttachedToWindow();
-            if (!receiverRegistered) {
-                try {
-                    IntentFilter filter = new IntentFilter();
-                    filter.addAction(Intent.ACTION_SCREEN_OFF);
-                    filter.addAction(Intent.ACTION_SCREEN_ON);
-                    getContext().registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-                    receiverRegistered = true;
-                } catch (Throwable ignored) { }
+            if (receiverContext == null) {
+                IntentFilter filter = new IntentFilter();
+                filter.addAction(Intent.ACTION_SCREEN_OFF);
+                filter.addAction(Intent.ACTION_SCREEN_ON);
+                Context ctx = getContext();
+                Context appCtx = ctx == null ? null : ctx.getApplicationContext();
+                Context[] candidates = {ctx, appCtx, fallbackApplicationContext()};
+                for (int i = 0; i < candidates.length; i++) {
+                    Context candidate = candidates[i];
+                    if (candidate == null) continue;
+                    boolean seen = false;
+                    for (int j = 0; j < i; j++) {
+                        if (candidates[j] == candidate) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (seen) continue;
+                    try {
+                        candidate.registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+                        receiverContext = candidate;
+                        break;
+                    } catch (Throwable ignored) { }
+                }
             }
             if (wave != null && wave.getParent() == getParent()) wave.setAlpha(0f);
             if (playing && isShown() && screenOn() && !capturing) capturing = Capture.acquire(this);
@@ -318,9 +359,9 @@ final class MusicSpectrum {
 
         @Override protected void onDetachedFromWindow() {
             super.onDetachedFromWindow();
-            if (receiverRegistered) {
-                try { getContext().unregisterReceiver(screenReceiver); } catch (Throwable ignored) { }
-                receiverRegistered = false;
+            if (receiverContext != null) {
+                try { receiverContext.unregisterReceiver(screenReceiver); } catch (Throwable ignored) { }
+                receiverContext = null;
             }
             removeCallbacks(nextFrame);
             releaseCapture();
@@ -382,9 +423,14 @@ final class MusicSpectrum {
         }
 
         private void updatePaint(int h) {
-            int t = -1, b = -1;
-            try { t = top.getInt(null); b = bottom.getInt(null); } catch (Throwable ignored) { }
-            if (t == -1 || b == -1 || t == 0 || b == 0) {
+            int t = 0, b = 0;
+            boolean readOk = false;
+            try {
+                t = top.getInt(null);
+                b = bottom.getInt(null);
+                readOk = true;
+            } catch (Throwable ignored) { }
+            if (!readOk || t == 0 || b == 0) {
                 t = 0xFFFFFFFF;
                 b = 0xFFFFFFFF;
             }

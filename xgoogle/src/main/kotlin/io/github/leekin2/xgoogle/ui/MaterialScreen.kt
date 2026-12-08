@@ -281,16 +281,23 @@ private fun HomeTab(state: XGoogleState, t: Texts, onSetting: (String, Boolean) 
         is AssistantInfo.App -> t.assistantCurrent(info.label)
     }
     Group(t.groupAssistant) {
-        val assistantCount = if (state.googleMountEnabled != null) 4 else 3
-        SettingRow(0, assistantCount, Icons.Rounded.RecordVoiceOver, t.defaultAssistant, assistant, onClick = onAssistant)
-        ToggleRow(t, 1, assistantCount, Icons.Rounded.Mic, t.heyGoogle, if (state.companion == CompanionState.NOT_MOUNTED) t.companionNotMountedHint else t.companion(state.companion),
+        val showDsp = state.features[FeaturePolicy.HEY_GOOGLE] == true && state.companion.installed
+        val assistantCount = 3 + (if (showDsp) 1 else 0) + (if (state.googleMountEnabled != null) 1 else 0)
+        var row = 0
+        SettingRow(row++, assistantCount, Icons.Rounded.RecordVoiceOver, t.defaultAssistant, assistant, onClick = onAssistant)
+        ToggleRow(t, row++, assistantCount, Icons.Rounded.Mic, t.heyGoogle, if (state.companion == CompanionState.NOT_MOUNTED) t.companionNotMountedHint else t.companion(state.companion),
             checked = state.features[FeaturePolicy.HEY_GOOGLE] == true, enabled = available && !state.busy,
             onChange = { onSetting(FeaturePolicy.HEY_GOOGLE, it) })
-        ToggleRow(t, 2, assistantCount, Icons.Rounded.PowerSettingsNew, t.powerKey, t.powerKeySummary,
+        if (showDsp) {
+            ToggleRow(t, row++, assistantCount, Icons.Rounded.Sensors, t.heyGoogleDsp, t.heyGoogleDspSummary,
+                checked = state.features[FeaturePolicy.HEY_GOOGLE_DSP] != false, enabled = available && !state.busy,
+                onChange = { onSetting(FeaturePolicy.HEY_GOOGLE_DSP, it) })
+        }
+        ToggleRow(t, row++, assistantCount, Icons.Rounded.PowerSettingsNew, t.powerKey, t.powerKeySummary,
             checked = state.features[FeaturePolicy.POWER_KEY] == true, enabled = available && !state.busy,
             onChange = { onSetting(FeaturePolicy.POWER_KEY, it) })
         state.googleMountEnabled?.let { enabled ->
-            ToggleRow(t, 3, assistantCount, Icons.Rounded.PowerSettingsNew, t.googleMountTitle, t.googleMountSummary,
+            ToggleRow(t, row, assistantCount, Icons.Rounded.PowerSettingsNew, t.googleMountTitle, t.googleMountSummary,
                 checked = enabled, enabled = !state.googleMountBusy, onChange = onGoogleMount)
         }
     }

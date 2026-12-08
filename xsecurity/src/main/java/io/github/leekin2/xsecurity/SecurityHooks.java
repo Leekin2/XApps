@@ -63,7 +63,9 @@ final class SecurityHooks {
         if (in(here, MAIN) && Features.enabled(Features.APP_BATCH)) run("batch app actions", () -> new BatchActions(hooks, loader).install());
         if (in(here, MAIN) && Features.enabled(Features.BATTERY_LIVE)) run("live battery info", () -> new BatteryLive(hooks, loader).install());
         if (in(here, MAIN) && Features.enabled(Features.CRASH_LOGS)) run("crash logs", () -> new CrashLogs(hooks, loader).install());
-        if (Features.enabled(Features.VIDEO_SLEEP_LOCK)) run("video sleep timer and touch lock", () -> new VideoTools(hooks, loader).install());
+        if (in(here, MAIN) && Features.enabled(Features.NET_LIVE_SPEED)) run("live network speed", () -> NetSpeedHooks.install(hooks, loader));
+        if (in(here, MAIN | REMOTE) && Features.enabled(Features.BUBBLES_ALL_APPS)) run("bubbles all apps", () -> BubblesHooks.install(hooks, loader));
+        if (in(here, MAIN) && Features.enabled(Features.SEC_HOME_CUBE)) run("home 3D cube", () -> HomeCubeHooks.install(hooks, loader));
         if (in(here, MAIN) && Features.enabled(Features.APPLOCK_SCRAMBLE)) run("app lock scramble", () -> new SecurityExtraHooks(hooks, loader).appLockScramble());
         if (in(here, MAIN | REMOTE | POWER_PROC) && Features.enabled(Features.LOW_BATTERY_QUIET)) run("quiet low battery", () -> new SecurityExtraHooks(hooks, loader).quietLowBattery());
         if (in(here, REMOTE) && Features.enabled(Features.NET_QUOTA_KEEP)) run("keep mobile data", () -> new SecurityExtraHooks(hooks, loader).keepMobileData());
@@ -89,14 +91,19 @@ final class SecurityHooks {
             if (Features.enabled(Features.GAME_KEEP_ENABLED)) run("Game Turbo stays enabled", () -> new SecurityBehaviorHooks(hooks).keepGameEnabled(targets));
             if (in(here, MAIN | REMOTE) && Features.enabled(Features.CHARGE_PROTECT)) run("charge protection", () -> chargeProtect(targets));
             KashiSecurityHooks kashi = new KashiSecurityHooks(hooks, loader);
-            if (in(here, MAIN | REMOTE | UI) && Features.enabled(Features.SIDEBAR_CLIPBOARD))
+            if (in(here, MAIN | REMOTE | UI) && (Features.enabled(Features.SIDEBAR_CLIPBOARD) || Features.enabled(Features.SIDEBAR_GRID)))
                 run("sidebar tools", () -> new SidebarHooks(hooks, loader).install(targets));
-            if (Features.enabled(Features.KASHI_GAME_ALL)) run("game features", () -> kashi.flags("GAME"));
-            if (Features.enabled(Features.KASHI_VIDEO_ALL)) run("video features", () -> kashi.flags("VIDEO"));
-            if (Features.enabled(Features.KASHI_CALL_ALL)) run("call features", () -> kashi.flags("CALL"));
-            if (Features.enabled(Features.KASHI_POWER_ALL)) run("power features", () -> kashi.flags("POWER"));
-            if (Features.enabled(Features.KASHI_SYSTEM_ALL)) run("system features", () -> kashi.flags("SYSTEM"));
-            if (Features.enabled(Features.KASHI_ADS_OFF)) run("suggestions and ads off", () -> kashi.flags("ADS"));
+            if (Features.enabled(Features.VIDEO_SLEEP_LOCK) || Features.enabled(Features.VIDEO_NO_HEADSUP))
+                run("video toolbox quick tools", () -> new VideoTools(hooks, loader,
+                        Features.enabled(Features.VIDEO_SLEEP_LOCK), Features.enabled(Features.VIDEO_NO_HEADSUP)).install(targets));
+            if (Features.enabled(Features.KASHI_GAME_ALL)) run("game features", () -> kashi.flags("GAME", targets));
+            if (Features.enabled(Features.KASHI_VIDEO_ALL)) run("video features", () -> kashi.flags("VIDEO", targets));
+            if (Features.enabled(Features.KASHI_CALL_ALL)) run("call features", () -> kashi.flags("CALL", targets));
+            if (Features.enabled(Features.KASHI_POWER_ALL)) run("power features", () -> kashi.flags("POWER", targets));
+            if (Features.enabled(Features.KASHI_SYSTEM_ALL)) run("system features", () -> kashi.flags("SYSTEM", targets));
+            if (Features.enabled(Features.KASHI_ADS_OFF)) run("suggestions and ads off", () -> kashi.flags("ADS", targets));
+            if (in(here, MAIN | REMOTE) && Features.enabled(Features.ANTI_PEEP))
+                run("front-camera anti-peep", () -> AntiPeepHooks.install(hooks, loader, targets));
             if (in(here, MAIN | REMOTE) && Features.enabled(Features.LOCK_SCORE)) run("security score kept at 100", () -> kashi.lockScore(targets));
             if (in(here, MAIN | REMOTE) && Features.enabled(Features.CHARGE_LIMIT)) run("charge limit " + Features.chargeLimit() + "%", () -> kashi.chargeLimit(targets));
             if (in(here, MAIN) && Features.enabled(Features.FORCE_CN_PERM)) run("China permission editor row", () -> kashi.forceCnPermissions(targets));
@@ -105,7 +112,7 @@ final class SecurityHooks {
             if (Features.enabled(Features.GAME_MEDIA)) run("game toolbox media controls", () -> kashi.gameMedia(targets));
             if (Features.enabled(Features.GAME_SESSION_SUMMARY)) run("game session summary", () -> kashi.gameSession(targets));
             if (Features.enabled(Features.GAME_SHADE_BUTTON)) run("game toolbox shade button", () -> kashi.gameShade(targets));
-            if (in(here, MAIN)) KashiSecurityHooks.restoreHeadsUp(hooks);
+            if (in(here, MAIN | REMOTE | UI)) KashiSecurityHooks.restoreHeadsUp(hooks);
             if (Features.enabled(Features.VIDEO_NO_HEADSUP)) run("no heads-up during videos", () -> kashi.videoHeadsUp(targets));
             if (in(here, MAIN | UI) && Features.enabled(Features.DOCK)) run("sidebar 50 apps (new)", () -> dockLimitNew(targets));
             if (Features.enabled(Features.GT_HDR)) run("game HDR", () -> alwaysTrue(targets, "gt_hdr", "support_displayfeature_gamemode_HDR"));
@@ -318,6 +325,109 @@ final class SecurityHooks {
             }
             return chain.proceed();
         });
+        attachAppBlurToggle(fragment, activityOf);
+    }
+
+    /** Adds a per-app "Blur app previews" switch inside ApplicationsDetailsFragment toggling miui_recents_privacy_thumbnail_blur. */
+    private void attachAppBlurToggle(Class<?> fragment, Method activityOf) {
+        try {
+            Method initView = fragment.getDeclaredMethod("initView");
+            Method findPref = fragment.getMethod("findPreference", CharSequence.class);
+            Method getScreen = fragment.getMethod("getPreferenceScreen");
+            Class<?> prefCls = Class.forName("androidx.preference.Preference", false, loader);
+            Class<?> groupCls = Class.forName("androidx.preference.PreferenceGroup", false, loader);
+            Class<?> checkCls = Class.forName("androidx.preference.CheckBoxPreference", false, loader);
+            Constructor<?> newCheck = checkCls.getConstructor(Context.class);
+            Method setKey = prefCls.getMethod("setKey", String.class);
+            Method setTitle = prefCls.getMethod("setTitle", CharSequence.class);
+            Method setPersistent = prefCls.getMethod("setPersistent", boolean.class);
+            Method setChecked = checkCls.getMethod("setChecked", boolean.class);
+            Method addPref = groupCls.getMethod("addPreference", prefCls);
+            Method setOnChange = null;
+            for (Method m : prefCls.getMethods()) {
+                if (m.getName().equals("setOnPreferenceChangeListener") && m.getParameterCount() == 1) {
+                    setOnChange = m;
+                    break;
+                }
+            }
+            final Method onChange = setOnChange;
+            hooks.install(initView, chain -> {
+                Object res = chain.proceed();
+                try {
+                    Object self = chain.getThisObject();
+                    android.app.Activity host = (android.app.Activity) activityOf.invoke(self);
+                    String pkg = packageOf(host);
+                    if (host == null || pkg == null || findPref.invoke(self, "xsecurity_app_blur") != null) return res;
+                    Object parent = findPref.invoke(self, "app_detail_perm_category");
+                    if (parent == null) parent = getScreen.invoke(self);
+                    if (parent == null) return res;
+
+                    Object toggle = newCheck.newInstance(host);
+                    setKey.invoke(toggle, "xsecurity_app_blur");
+                    setPersistent.invoke(toggle, false);
+                    setTitle.invoke(toggle, blurPreviewLabel());
+                    setChecked.invoke(toggle, isAppPreviewBlurred(host, pkg));
+                    if (onChange != null && onChange.getParameterTypes()[0].isInterface()) {
+                        java.lang.ref.WeakReference<Context> ctxRef = new java.lang.ref.WeakReference<>(host.getApplicationContext());
+                        Object listener = java.lang.reflect.Proxy.newProxyInstance(loader,
+                                new Class<?>[] {onChange.getParameterTypes()[0]}, (proxy, m, args) -> {
+                                    switch (m.getName()) {
+                                        case "hashCode": return System.identityHashCode(proxy);
+                                        case "equals": return args != null && args.length == 1 && proxy == args[0];
+                                        case "toString": return "xsecurity_app_blur";
+                                        default:
+                                            Context c = ctxRef.get();
+                                            if (c != null && args != null && args.length >= 2 && args[1] instanceof Boolean b) {
+                                                setAppPreviewBlurred(c, pkg, b);
+                                            }
+                                            return true;
+                                    }
+                                });
+                        onChange.invoke(toggle, listener);
+                    }
+                    addPref.invoke(parent, toggle);
+                } catch (Throwable ignored) { }
+                return res;
+            });
+        } catch (Throwable ignored) { }
+    }
+
+    private static String blurPreviewLabel() {
+        return switch (Locale.getDefault().getLanguage()) {
+            case "tr" -> "Uygulama önizlemesini bulanıklaştır";
+            case "ru" -> "Размывать миниатюру в недавних";
+            case "es" -> "Desenfocar vista previa";
+            case "zh" -> "模糊应用预览";
+            default -> "Blur app previews";
+        };
+    }
+
+    private static final String RECENTS_BLUR_KEY = "miui_recents_privacy_thumbnail_blur";
+
+    private static boolean isAppPreviewBlurred(Context ctx, String pkg) {
+        try {
+            String raw = android.provider.Settings.Secure.getString(ctx.getContentResolver(), RECENTS_BLUR_KEY);
+            if (raw == null || raw.isEmpty()) return false;
+            for (String item : raw.split(",")) {
+                if (pkg.equals(item.trim())) return true;
+            }
+        } catch (Throwable ignored) { }
+        return false;
+    }
+
+    private static void setAppPreviewBlurred(Context ctx, String pkg, boolean blur) {
+        try {
+            String raw = android.provider.Settings.Secure.getString(ctx.getContentResolver(), RECENTS_BLUR_KEY);
+            java.util.LinkedHashSet<String> set = new java.util.LinkedHashSet<>();
+            if (raw != null && !raw.isEmpty()) {
+                for (String item : raw.split(",")) {
+                    String t = item.trim();
+                    if (!t.isEmpty()) set.add(t);
+                }
+            }
+            if (blur) set.add(pkg); else set.remove(pkg);
+            android.provider.Settings.Secure.putString(ctx.getContentResolver(), RECENTS_BLUR_KEY, String.join(",", set));
+        } catch (Throwable ignored) { }
     }
 
     private static final int DISABLE_ID = 6;
@@ -1348,7 +1458,14 @@ final class SecurityHooks {
                 int m = method.getModifiers();
                 if (Modifier.isProtected(m) && !Modifier.isStatic(m) && !Modifier.isAbstract(m)
                         && method.getReturnType() == int.class && method.getParameterCount() == 0) {
-                    hooks.constant(method, 0);
+                    hooks.install(method, chain -> {
+                        Object original = chain.proceed();
+                        // Only zero out countdown timers (1..30 s); never alter layout IDs (0x7f......) or 0/negative values.
+                        if (original instanceof Integer seconds && seconds >= 1 && seconds <= 30) {
+                            return 0;
+                        }
+                        return original;
+                    });
                     count++;
                 }
             }

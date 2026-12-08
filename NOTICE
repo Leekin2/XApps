@@ -17,8 +17,10 @@ WgsRegions holds Hong Kong, Macao and Taiwan boundaries from that project's gene
 https://www.openstreetmap.org/copyright), relations 20044132, 1867188 and 449220 via Nominatim.
 PasskeyHooks and FinalFields are ported from Howard20181/HyperPasskey (GPL-3.0,
 https://github.com/Howard20181/HyperPasskey).
-PhotosUnlimitedHooks ports the spoofed values and approach of Rev4N1/GPhotosUnlimited (GPL-3.0,
-https://github.com/Rev4N1/GPhotosUnlimited) to LSPosed hooks.
+PhotosUnlimitedHooks / photos package (PhotosEngine, PhotosState, PhotosPolicy):
+    Adapted from MrxSiN/PixelPhotosEvolved (MIT License,
+    https://github.com/MrxSiN/PixelPhotosEvolved), ported to Android 15-17 (API 35-37) with a pure
+    Java policy evaluator and integrated into XGoogle.
 PhotosFolderHooks follows NexAlloy's "Enable DCIM folders backup control" (GPL-3.0,
 https://github.com/NexAlloy/NexAlloy), written anew with DexKit.
 XSecurity's status bar clock seconds (ClockSecondsHooks) follow HyperCeiler's StatusBarClockNew idea

@@ -1,23 +1,27 @@
 package io.github.leekin2.xnotify;
 
+import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.util.Log;
 import io.github.libxposed.api.XposedInterface;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * HyperOS Settings › Notifications and Control centre gets two rows under its notification
- * section: the Super Island app picker and XNotify's other notification switches. Both open
- * XApps' own screens, where the choices are stored.
+ * HyperOS Settings gets XApps rows under Notifications and Control centre (XNotify's notification
+ * switches) and AOD / Lock screen (XAod and Lock screen kits), opening XApps' own screens where
+ * the choices are stored.
  */
 final class SettingsEntry {
     private static final String TAG = "XNotify";
@@ -28,12 +32,12 @@ final class SettingsEntry {
     };
     private static final String VALUE_PREF = "com.android.settingslib.miuisettings.preference.ValuePreference";
     private static final String XAPPS = "io.github.leekin2.xapps";
-    private static final String KEY_ISLAND = "xapps_island_apps";
     private static final String KEY_MORE = "xapps_notification_extras";
     private static final String KEY_AOD = "xapps_aod_extras";
     private static final String KEY_KITS = "xapps_lock_kits";
     private static final String IME_UTILS = "com.android.settings.inputmethod.InputMethodFunctionSelectUtils";
     private static final String KEYBOARD_PAGE = "com.android.settings.language.MiuiLanguageAndInputSettings";
+    private static final Object CUSTOM_IME_LOCK = new Object();
 
     private SettingsEntry() {
     }
@@ -133,20 +137,29 @@ final class SettingsEntry {
 
     @SuppressWarnings("unchecked")
     private static void addCustomIme(Field field, String pkg) throws IllegalAccessException {
-        Object list = field.get(null);
-        if (!(list instanceof List)) return;
-        List<String> custom = (List<String>) list;
-        synchronized (custom) {
+        synchronized (CUSTOM_IME_LOCK) {
+            Object list = field.get(null);
+            if (!(list instanceof List)) return;
+            List<String> custom = (List<String>) list;
             if (custom.contains(pkg)) return;
-            try {
-                custom.add(pkg);
-            } catch (UnsupportedOperationException e) {
-                if (!Modifier.isFinal(field.getModifiers())) {
-                    List<String> mutable = new ArrayList<>(custom);
-                    mutable.add(pkg);
-                    field.set(null, mutable);
+            if (!Modifier.isFinal(field.getModifiers())) {
+                Class<?> fieldType = field.getType();
+                if (fieldType.isAssignableFrom(CopyOnWriteArrayList.class)) {
+                    List<String> copy = new CopyOnWriteArrayList<>(custom);
+                    copy.add(pkg);
+                    field.set(null, copy);
+                    return;
+                }
+                if (fieldType.isAssignableFrom(ArrayList.class)) {
+                    List<String> copy = new ArrayList<>(custom);
+                    copy.add(pkg);
+                    field.set(null, copy);
+                    return;
                 }
             }
+            try {
+                custom.add(pkg);
+            } catch (UnsupportedOperationException ignored) { }
         }
     }
 
@@ -186,17 +199,65 @@ final class SettingsEntry {
     }
 
     private static Object row(Class<?> type, Context context, String key, String title, String summary, String activity) throws Exception {
+        Intent intent = new Intent().setComponent(new ComponentName(XAPPS, activity))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        PackageManager pm = context.getPackageManager();
+        if (pm == null || pm.resolveActivity(intent, 0) == null) return null;
         Object row = type.getConstructor(Context.class).newInstance(context);
         method(type, "setKey", String.class).invoke(row, key);
         method(type, "setTitle", CharSequence.class).invoke(row, title);
         method(type, "setSummary", CharSequence.class).invoke(row, summary);
-        Intent intent = new Intent().setComponent(new ComponentName(XAPPS, activity))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        method(type, "setIntent", Intent.class).invoke(row, intent);
+        if (!attachSafeClickListener(type, row, context, intent)) {
+            method(type, "setIntent", Intent.class).invoke(row, intent);
+        }
         return row;
     }
 
+    private static boolean attachSafeClickListener(Class<?> type, Object row, Context context, Intent intent) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+            for (Method m : c.getDeclaredMethods()) {
+                if (!"setOnPreferenceClickListener".equals(m.getName()) || m.getParameterCount() != 1) continue;
+                Class<?> listenerType = m.getParameterTypes()[0];
+                if (!listenerType.isInterface()) continue;
+                try {
+                    m.setAccessible(true);
+                    Object listener = Proxy.newProxyInstance(
+                            listenerType.getClassLoader(),
+                            new Class<?>[]{listenerType},
+                            (proxy, method, args) -> {
+                                String name = method.getName();
+                                if ("onPreferenceClick".equals(name)) {
+                                    try {
+                                        context.startActivity(intent);
+                                    } catch (ActivityNotFoundException | SecurityException ignored) {
+                                    }
+                                    return Boolean.TRUE;
+                                }
+                                if ("hashCode".equals(name) && method.getParameterCount() == 0) {
+                                    return System.identityHashCode(proxy);
+                                }
+                                if ("equals".equals(name) && method.getParameterCount() == 1) {
+                                    return args != null && args[0] == proxy;
+                                }
+                                if ("toString".equals(name) && method.getParameterCount() == 0) {
+                                    return "XNotifySettingsClickListener";
+                                }
+                                Class<?> ret = method.getReturnType();
+                                if (ret == boolean.class) return Boolean.FALSE;
+                                if (ret == int.class) return 0;
+                                return null;
+                            });
+                    m.invoke(row, listener);
+                    return true;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return false;
+    }
+
     private static void add(Object group, Object row) throws Exception {
+        if (group == null || row == null) return;
         for (Method m : group.getClass().getMethods()) {
             if (m.getName().equals("addPreference") && m.getParameterCount() == 1
                     && m.getParameterTypes()[0].isInstance(row)) {

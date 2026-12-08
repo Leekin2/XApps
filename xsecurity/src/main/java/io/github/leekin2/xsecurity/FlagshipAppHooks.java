@@ -81,21 +81,43 @@ final class FlagshipAppHooks {
         return "com.miui.mediaeditor".equals(pkg) || "com.miui.gallery".equals(pkg);
     }
 
+    private boolean isTabletOrFoldable() {
+        try {
+            Class<?> miuiBuild = Class.forName("miui.os.Build", false, loader);
+            if (Boolean.TRUE.equals(miuiBuild.getField("IS_TABLET").get(null))) return true;
+        } catch (Throwable ignored) { }
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties", false, loader);
+            Method get = sp.getMethod("get", String.class, String.class);
+            String chars = (String) get.invoke(null, "ro.build.characteristics", "");
+            if (chars != null) {
+                String lower = chars.toLowerCase(Locale.ROOT);
+                if (lower.contains("tablet") || lower.contains("fold")) return true;
+            }
+            Method getInt = sp.getMethod("getInt", String.class, int.class);
+            if (((Integer) getInt.invoke(null, "persist.sys.muiltidisplay_type", 0)) > 0) return true;
+        } catch (Throwable ignored) { }
+        return false;
+    }
+
     void install(String pkg) {
         if (!Features.enabled(Features.GALLERY_EDITOR_UNLOCK)) return;
         String flagship = targetDevice();
         String marketName = targetMarketName();
         boolean preserveModel = keepWatermarkModel(pkg);
+        boolean keepFormFactorIdentity = isTabletOrFoldable();
         int patched = 0;
 
-        // 1. Process-local Build.DEVICE & Build.PRODUCT (checked by MediaEditor, AICR, Notes, etc.).
-        boolean buildFallbackLogged = false;
-        for (String fieldName : new String[]{"DEVICE", "PRODUCT"}) {
-            if (setStaticFinalField(Build.class, fieldName, flagship)) {
-                patched++;
-            } else if (!buildFallbackLogged) {
-                hooks.info("flagship Build static fields read-only in " + pkg + "; using SystemProperties hooks");
-                buildFallbackLogged = true;
+        // 1. Process-local Build.DEVICE & Build.PRODUCT (skipped on tablets/foldables so pad/fold layouts stay intact).
+        if (!keepFormFactorIdentity) {
+            boolean buildFallbackLogged = false;
+            for (String fieldName : new String[]{"DEVICE", "PRODUCT"}) {
+                if (setStaticFinalField(Build.class, fieldName, flagship)) {
+                    patched++;
+                } else if (!buildFallbackLogged) {
+                    hooks.info("flagship Build static fields read-only in " + pkg + "; using SystemProperties hooks");
+                    buildFallbackLogged = true;
+                }
             }
         }
 
@@ -110,9 +132,13 @@ final class FlagshipAppHooks {
                     hooks.install(m, chain -> {
                         Object arg0 = chain.getArg(0);
                         if (arg0 instanceof String key && key.length() > 11 && key.charAt(0) == 'r') {
-                            if ("ro.product.mod_device".equals(key)) {
+                            if (!keepFormFactorIdentity && "ro.product.mod_device".equals(key)) {
                                 Object orig = chain.proceed();
                                 return preserveModDeviceSuffix(orig instanceof String ? (String) orig : null, flagship);
+                            }
+                            if (keepFormFactorIdentity) {
+                                if ("ro.product.camera.livephoto.support".equals(key)) return "3";
+                                return chain.proceed();
                             }
                             String override = propOverride(key, flagship, marketName, preserveModel);
                             if (override != null) return override;

@@ -26,14 +26,15 @@ fi
 for pkg in com.google.android.googlequicksearchbox com.google.android.gms com.google.android.gsf \
         com.android.vending com.google.android.apps.restore com.google.android.apps.bard \
         com.google.android.apps.photos com.google.android.apps.walletnfcrel \
-        com.google.android.projection.gearhead "$CALENDAR" \
+        com.google.android.documentsui com.android.documentsui com.google.android.projection.gearhead "$CALENDAR" \
         com.android.hotwordenrollment.xgoogle com.android.hotwordenrollment.okgoogle; do
     pm path "$pkg" > /dev/null 2>&1 || continue
-    info=$(dumpsys -t 10 package "$pkg" 2>/dev/null)
-    version=$(printf '%s\n' "$info" | grep -m1 -o 'versionCode=[0-9]*')
+    TMP_DUMP="$STATE.dump.$$"
+    dumpsys -t 10 package "$pkg" > "$TMP_DUMP" 2>/dev/null
+    version=$(grep -m1 -o 'versionCode=[0-9]*' "$TMP_DUMP")
     if [ -n "$version" ] && ! grep -Fqx "$pkg $version" "$STATE"; then
         # Fixed, hard-restricted and install-time permissions refuse the grant; that is fine.
-        for perm in $(printf '%s\n' "$info" | grep -o '[a-zA-Z0-9_.]*: granted=false' | cut -d: -f1 | sort -u); do
+        for perm in $(grep -o '[a-zA-Z0-9_.]*: granted=false' "$TMP_DUMP" | cut -d: -f1 | sort -u); do
             pm grant --user 0 "$pkg" "$perm" > /dev/null 2>&1
         done
         pkg_re=$(printf '%s' "$pkg" | sed 's/\./\\./g')
@@ -42,22 +43,35 @@ for pkg in com.google.android.googlequicksearchbox com.google.android.gms com.go
         printf '%s %s\n' "$pkg" "$version" >> "$tmp"
         mv -f "$tmp" "$STATE" || rm -f "$tmp"
     fi
+    rm -f "$TMP_DUMP"
+    case "$pkg" in
+        com.google.android.googlequicksearchbox|com.google.android.apps.bard|com.google.android.documentsui|com.android.documentsui)
+            for op in 10008 10020 10021 10022; do
+                appops set "$pkg" "$op" allow > /dev/null 2>&1
+            done
+            am set-standby-bucket "$pkg" active > /dev/null 2>&1 || true
+            ;;
+    esac
     for op in $(appops get "$pkg" 2>/dev/null | grep -oE 'MIUIOP\([0-9]+\): (ask|ignore|deny)' | grep -oE '[0-9]+'); do
         appops set "$pkg" "$op" allow > /dev/null 2>&1
     done
 done
-# Keep Google and DSP hotword enrollment out of Doze / battery-saver kills while the screen is off.
+# Keep Google, Gemini, DocumentsUI, and DSP hotword enrollment out of Doze / battery-saver kills while the screen is off.
 # Record packages we newly added so uninstall.sh can cleanly remove only our additions.
 DOZE_STATE=/data/adb/xapps_doze_added
-cur_wl=$(dumpsys deviceidle whitelist 2>/dev/null)
-for pkg in com.google.android.googlequicksearchbox com.android.hotwordenrollment.xgoogle com.android.hotwordenrollment.okgoogle; do
+WL_DUMP="$STATE.wl.$$"
+dumpsys deviceidle whitelist > "$WL_DUMP" 2>/dev/null
+for pkg in com.google.android.googlequicksearchbox com.google.android.apps.bard \
+        com.google.android.documentsui com.android.documentsui \
+        com.android.hotwordenrollment.xgoogle com.android.hotwordenrollment.okgoogle; do
     pm path "$pkg" > /dev/null 2>&1 || continue
-    if ! printf '%s\n' "$cur_wl" | grep -Fq ",$pkg,"; then
+    if ! grep -Fq ",$pkg," "$WL_DUMP"; then
         if dumpsys deviceidle whitelist "+$pkg" > /dev/null 2>&1; then
             grep -Fqx "$pkg" "$DOZE_STATE" 2>/dev/null || printf '%s\n' "$pkg" >> "$DOZE_STATE"
         fi
     fi
 done
+rm -f "$WL_DUMP"
 # A newly installed app stays stopped until it is opened, and the sync service skips stopped apps.
 # Each Google account added before the adapter was installed gets calendar sync turned on, as
 # when the account is added on an international ROM; a sync the user turned off stays off.

@@ -32,6 +32,7 @@ final class AppInfoMore {
         DateFormat date = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT);
         rows.add(new String[] {"xsecurity_installed", tr ? "Yüklenme" : "Installed", date.format(new Date(pkg.firstInstallTime))});
         rows.add(new String[] {"xsecurity_updated", tr ? "Son güncelleme" : "Last updated", date.format(new Date(pkg.lastUpdateTime))});
+        rows.add(new String[] {"xsecurity_installer", tr ? "Yükleyen kaynak" : "Installed from", installerLabel(context, pkg.packageName, tr)});
         String[] splits = pkg.applicationInfo == null ? null : pkg.applicationInfo.splitSourceDirs;
         rows.add(new String[] {"xsecurity_splits", tr ? "Bölünmüş APK'lar" : "Split APKs", String.valueOf(splits == null ? 0 : splits.length)});
         PackageInfo detailed = full(context, pkg.packageName,
@@ -60,6 +61,32 @@ final class AppInfoMore {
             case "xsecurity_backup": backup(context, pkg, tr); return true;
             case "xsecurity_data_limit": DailyDataLimit.showDialog(context, pkg, tr, null); return true;
             default: return false;
+        }
+    }
+
+    private static String installerLabel(Context context, String packageName, boolean tr) {
+        try {
+            PackageManager pm = context.getPackageManager();
+            String installer = null;
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.content.pm.InstallSourceInfo src = pm.getInstallSourceInfo(packageName);
+                if (src != null) {
+                    installer = src.getInstallingPackageName();
+                    if (installer == null) installer = src.getInitiatingPackageName();
+                }
+            } else {
+                @SuppressWarnings("deprecation")
+                String legacy = pm.getInstallerPackageName(packageName);
+                installer = legacy;
+            }
+            if (installer == null || installer.isEmpty()) return tr ? "Bilinmiyor / Sistem" : "Unknown / System";
+            try {
+                CharSequence label = pm.getApplicationLabel(pm.getApplicationInfo(installer, 0));
+                if (label != null && label.length() > 0) return label + " (" + installer + ")";
+            } catch (Throwable ignored) { }
+            return installer;
+        } catch (Throwable ignored) {
+            return "-";
         }
     }
 

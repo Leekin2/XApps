@@ -106,6 +106,7 @@ object MigrationEntry {
         runHook("HomeControlsHooks.hookSystem") { HomeControlsHooks.hookSystem(loader) }
         runHook("XiaoAiNavRedirectHooks.hookSystem") { XiaoAiNavRedirectHooks.hookSystem(loader) }
         runHook("PowerKeyAssistantHooks.hookSystem") { PowerKeyAssistantHooks.hookSystem(loader) }
+        runHook("DocumentsUiStartHooks") { DocumentsUiStartHooks.install(loader) }
         // Quick Share works only with the GMS restriction removed; its downloads link is fixed with it.
         if (FeatureConfig.enabled(FeaturePolicy.GMS)) {
             runHook("QuickShareTileHooks.hookSystem") { QuickShareTileHooks.hookSystem(loader) }

@@ -31,8 +31,8 @@ public final class ScopeWriter {
     /** Recommended for optional XGoogle features only; asked for when the feature is switched on. */
     private static final Set<String> OPTIONAL = Set.of("com.google.android.apps.photos", "com.google.android.apps.maps",
             "com.xiaomi.scanner");
-    /** Apps that never go into XApps' scope, even when an old module had them ticked. */
-    private static final String SKIPPED = "'com.miui.home', 'com.android.launcher', 'com.oplus.wallpapers'";
+    /** Apps that never go into XApps' scope, even when an old module had them ticked (GMS/GSF hurt Play Integrity unless Timeline explicitly requests them). */
+    private static final String SKIPPED = "'com.miui.home', 'com.android.launcher', 'com.oplus.wallpapers', 'com.google.android.gms', 'com.google.android.gsf'";
 
     public static void main(String[] args) {
         try {
@@ -62,7 +62,8 @@ public final class ScopeWriter {
                 scope.add(app);
             }
         }
-        SQLiteDatabase db = SQLiteDatabase.openDatabase(path, null, SQLiteDatabase.OPEN_READWRITE);
+        SQLiteDatabase db = SQLiteDatabase.openDatabase(path, null,
+                SQLiteDatabase.OPEN_READWRITE | SQLiteDatabase.NO_LOCALIZED_COLLATORS);
         try {
             try (Cursor ignored = db.rawQuery("PRAGMA busy_timeout = 5000", null)) {
                 ignored.moveToFirst();

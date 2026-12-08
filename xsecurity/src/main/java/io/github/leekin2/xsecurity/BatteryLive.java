@@ -1,12 +1,27 @@
 package io.github.leekin2.xsecurity;
 
+import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.os.BatteryManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
 import java.io.BufferedReader;
 import java.io.FileReader;
 import java.lang.reflect.Constructor;
@@ -15,11 +30,13 @@ import java.text.DateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 
 /**
- * Battery protection page, as in kashi's Security Center mod: live current, voltage, power and
- * time to full (updated every second while the page is open), and a health history that keeps
- * the battery's actual capacity and cycle count once a day. Written anew.
+ * Enhanced Battery Protection page ({@code ChargeProtectFragment}):
+ * - Live current, voltage, power, temperature and time to full (updated every second)
+ * - Design capacity (mAh), actual capacity (mAh) and battery health percentage
+ * - Daily health history log with a visual circular Battery Health Gauge and History Line Chart
  */
 final class BatteryLive {
     private static final String PAGE = "com.miui.powercenter.nightcharge.ChargeProtectFragment";
@@ -57,8 +74,6 @@ final class BatteryLive {
         final Method onClick = setOnClick;
         final Handler main = new Handler(Looper.getMainLooper());
 
-        // Values MUST NOT hold strong references to the fragment key (`self`) or its Activity,
-        // otherwise WeakHashMap can never garbage-collect ChargeProtectFragment.
         java.util.Map<Object, Runnable> resumeTick = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
         java.util.Map<Object, Runnable> pauseTick = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
         try {
@@ -96,19 +111,47 @@ final class BatteryLive {
             setKey.invoke(section, "xsecurity_battery_live");
             setTitle.invoke(section, w[0]);
             add.invoke(root, section);
-            Object[] rows = new Object[4];
+
+            // 5 live rows: Current, Voltage, Power, Temperature, Time to full
+            Object[] rows = new Object[5];
+            int[] titleIdx = {1, 2, 3, 10, 4};
             for (int i = 0; i < rows.length; i++) {
                 rows[i] = newText.newInstance(ctx);
                 setKey.invoke(rows[i], "xsecurity_battery_live_" + i);
                 setPersistent.invoke(rows[i], false);
-                setTitle.invoke(rows[i], w[1 + i]);
+                setTitle.invoke(rows[i], w[titleIdx[i]]);
                 add.invoke(section, rows[i]);
             }
+
+            // Capacity rows (Actual / Design mAh)
+            long fullCap = normalizeMah(readLong("charge_full"));
+            long designCap = normalizeMah(readLong("charge_full_design"));
+            if (designCap > 0) {
+                Object designRow = newText.newInstance(ctx);
+                setKey.invoke(designRow, "xsecurity_battery_design");
+                setPersistent.invoke(designRow, false);
+                setTitle.invoke(designRow, w[8]);
+                setText.invoke(designRow, designCap + " mAh");
+                add.invoke(section, designRow);
+            }
+            if (fullCap > 0) {
+                Object actualRow = newText.newInstance(ctx);
+                setKey.invoke(actualRow, "xsecurity_battery_actual");
+                setPersistent.invoke(actualRow, false);
+                setTitle.invoke(actualRow, w[9]);
+                String pct = designCap > 0 ? " (" + Math.min(100, Math.round(fullCap * 100.0 / designCap)) + "%)" : "";
+                setText.invoke(actualRow, fullCap + " mAh" + pct);
+                add.invoke(section, actualRow);
+            }
+
+            // Health gauge + history dialog row
             Object history = newText.newInstance(ctx);
             setKey.invoke(history, "xsecurity_battery_history");
             setPersistent.invoke(history, false);
             setTitle.invoke(history, w[7]);
-            setText.invoke(history, String.valueOf(entries(ctx).size()));
+            int pctNow = (fullCap > 0 && designCap > 0) ? (int) Math.min(100, Math.round(fullCap * 100.0 / designCap)) : -1;
+            int cnt = entries(ctx).size();
+            setText.invoke(history, pctNow > 0 ? (pctNow + "% · " + cnt) : String.valueOf(cnt));
             if (onClick != null && onClick.getParameterTypes()[0].isInterface()) {
                 java.lang.ref.WeakReference<Context> clickCtxRef = new java.lang.ref.WeakReference<>(ctx);
                 Object listener = java.lang.reflect.Proxy.newProxyInstance(loader, new Class<?>[] {onClick.getParameterTypes()[0]}, (proxy, m, args) -> {
@@ -160,14 +203,14 @@ final class BatteryLive {
         });
     }
 
-    /** Section, current, voltage, power, time to full, charging, discharging, history. */
+    /** 0:Section, 1:Current, 2:Voltage, 3:Power, 4:Time to full, 5:charging, 6:discharging, 7:Health & history, 8:Design cap, 9:Actual cap, 10:Temp, 11:Cycles. */
     private static String[] words() {
-        switch (java.util.Locale.getDefault().getLanguage()) {
-            case "tr": return new String[] {"Canlı pil bilgisi", "Akım", "Voltaj", "Güç", "Dolmasına kalan", "şarj oluyor", "boşalıyor", "Sağlık geçmişi"};
-            case "ru": return new String[] {"Батарея сейчас", "Ток", "Напряжение", "Мощность", "До полной зарядки", "заряжается", "разряжается", "История здоровья"};
-            case "es": return new String[] {"Batería en vivo", "Corriente", "Voltaje", "Potencia", "Tiempo hasta carga completa", "cargando", "descargando", "Historial de salud"};
-            case "zh": return new String[] {"实时电池信息", "电流", "电压", "功率", "充满还需", "充电中", "放电中", "健康历史"};
-            default: return new String[] {"Battery now", "Current", "Voltage", "Power", "Time to full", "charging", "discharging", "Health history"};
+        switch (Locale.getDefault().getLanguage()) {
+            case "tr": return new String[] {"Canlı pil bilgisi", "Akım", "Voltaj", "Güç", "Dolmasına kalan", "şarj oluyor", "boşalıyor", "Sağlık göstergesi ve geçmiş", "Tasarım kapasitesi", "Gerçek kapasite", "Sıcaklık", "Döngü"};
+            case "ru": return new String[] {"Батарея сейчас", "Ток", "Напряжение", "Мощность", "До полной зарядки", "заряжается", "разряжается", "Здоровье и история", "Проектная ёмкость", "Текущая ёмкость", "Температура", "Циклы"};
+            case "es": return new String[] {"Batería en vivo", "Corriente", "Voltaje", "Potencia", "Tiempo hasta carga completa", "cargando", "descargando", "Salud e historial", "Capacidad de diseño", "Capacidad real", "Temperatura", "Ciclos"};
+            case "zh": return new String[] {"实时电池信息", "电流", "电压", "功率", "充满还需", "充电中", "放电中", "健康仪表与历史", "设计容量", "实际容量", "温度", "循环次数"};
+            default: return new String[] {"Battery now", "Current", "Voltage", "Power", "Time to full", "charging", "discharging", "Health gauge & history", "Design capacity", "Actual capacity", "Temperature", "Cycles"};
         }
     }
 
@@ -175,24 +218,33 @@ final class BatteryLive {
         BatteryManager battery = ctx.getSystemService(BatteryManager.class);
         Intent sticky = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         long microAmps = battery == null ? 0L : battery.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+        boolean currentValid = microAmps != Long.MIN_VALUE && microAmps != Integer.MIN_VALUE;
         int milliVolts = sticky == null ? 0 : sticky.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
+        int tempTenths = sticky == null ? 0 : sticky.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0);
         int status = sticky == null ? 0 : sticky.getIntExtra(BatteryManager.EXTRA_STATUS, 0);
         boolean charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL;
-        // Some kernels report milliamps; anything this small is taken as mA.
-        double milliAmps = Math.abs(microAmps) > 20_000 ? microAmps / 1000.0 : microAmps;
-        double watts = Math.abs(milliAmps) * milliVolts / 1_000_000.0;
-        String current = String.format(java.util.Locale.getDefault(), "%.0f mA (%s)", Math.abs(milliAmps), charging ? w[5] : w[6]);
-        String voltage = String.format(java.util.Locale.getDefault(), "%.3f V", milliVolts / 1000.0);
-        String power = String.format(java.util.Locale.getDefault(), "%.2f W", watts);
+        String current;
+        String power;
+        if (currentValid) {
+            double milliAmps = Math.abs(microAmps) > 20_000 ? microAmps / 1000.0 : microAmps;
+            double watts = Math.abs(milliAmps) * milliVolts / 1_000_000.0;
+            current = String.format(Locale.getDefault(), "%.0f mA (%s)", Math.abs(milliAmps), charging ? w[5] : w[6]);
+            power = String.format(Locale.getDefault(), "%.2f W", watts);
+        } else {
+            current = "-";
+            power = "-";
+        }
+        String voltage = String.format(Locale.getDefault(), "%.3f V", milliVolts / 1000.0);
+        String temp = tempTenths > 0 ? String.format(Locale.getDefault(), "%.1f °C", tempTenths / 10.0) : "-";
         String full = "-";
         if (charging && battery != null) {
             long left = battery.computeChargeTimeRemaining();
             if (left > 0) {
                 long minutes = left / 60_000;
-                full = minutes >= 60 ? (minutes / 60) + ":" + String.format(java.util.Locale.ROOT, "%02d", minutes % 60) : minutes + "'";
+                full = minutes >= 60 ? (minutes / 60) + ":" + String.format(Locale.ROOT, "%02d", minutes % 60) : minutes + "'";
             }
         }
-        return new String[] {current, voltage, power, full};
+        return new String[] {current, voltage, power, temp, full};
     }
 
     private static long readLong(String name) {
@@ -204,54 +256,247 @@ final class BatteryLive {
         }
     }
 
+    private static long normalizeMah(long raw) {
+        if (raw <= 0) return -1;
+        return raw > 100_000 ? raw / 1000L : raw;
+    }
+
     /** One entry per day: "day|capacity mAh|design mAh|cycles". */
     private static void recordToday(Context ctx) {
-        long full = readLong("charge_full");
+        long full = normalizeMah(readLong("charge_full"));
         if (full <= 0) return;
         long day = System.currentTimeMillis() / 86_400_000L;
         SharedPreferences prefs = ctx.getSharedPreferences(HISTORY, Context.MODE_PRIVATE);
         if (prefs.getLong("last_day", -1) == day) return;
-        String entry = day + "|" + full / 1000 + "|" + readLong("charge_full_design") / 1000 + "|" + readLong("cycle_count");
+        String entry = day + "|" + full + "|" + normalizeMah(readLong("charge_full_design")) + "|" + readLong("cycle_count");
         String all = prefs.getString("entries", "");
         String[] lines = all.isEmpty() ? new String[0] : all.split("\n");
         StringBuilder kept = new StringBuilder();
-        // Keep about a year.
         for (int i = Math.max(0, lines.length - 364); i < lines.length; i++) kept.append(lines[i]).append('\n');
         kept.append(entry);
         prefs.edit().putLong("last_day", day).putString("entries", kept.toString()).apply();
     }
 
-    private static List<String[]> entries(Context ctx) {
+    private static List<long[]> entries(Context ctx) {
         String all = ctx.getSharedPreferences(HISTORY, Context.MODE_PRIVATE).getString("entries", "");
-        List<String[]> out = new ArrayList<>();
+        List<long[]> out = new ArrayList<>();
         if (all.isEmpty()) return out;
         for (String line : all.split("\n")) {
             String[] parts = line.split("\\|");
-            if (parts.length == 4) out.add(parts);
+            if (parts.length != 4) continue;
+            try {
+                out.add(new long[] {
+                        Long.parseLong(parts[0]), Long.parseLong(parts[1]),
+                        Long.parseLong(parts[2]), Long.parseLong(parts[3])
+                });
+            } catch (NumberFormatException ignored) { }
         }
         return out;
     }
 
-    private static void showHistory(Context ctx) {
-        List<String[]> list = entries(ctx);
-        DateFormat date = DateFormat.getDateInstance(DateFormat.MEDIUM);
-        List<String> validItems = new ArrayList<>(list.size());
-        for (int i = list.size() - 1; i >= 0; i--) {
-            String[] e = list.get(i);
-            try {
-                long day = Long.parseLong(e[0]);
-                long cap = Long.parseLong(e[1]);
-                long design = Long.parseLong(e[2]);
-                String health = design > 0 ? " · %" + Math.round(cap * 100.0 / design) : "";
-                validItems.add(date.format(new Date(day * 86_400_000L)) + "\n" + cap + " mAh" + health + " · " + e[3] + " ⟳");
-            } catch (NumberFormatException ignored) { }
+    private static Activity findActivity(Context ctx) {
+        while (ctx instanceof ContextWrapper) {
+            if (ctx instanceof Activity a) return a;
+            ctx = ((ContextWrapper) ctx).getBaseContext();
         }
-        String[] items = validItems.toArray(new String[0]);
+        return null;
+    }
+
+    private static void showHistory(Context ctx) {
+        Activity act = findActivity(ctx);
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        List<long[]> list = entries(ctx);
         String[] w = words();
-        new android.app.AlertDialog.Builder(ctx)
-                .setTitle(w[7])
-                .setItems(items, null)
-                .setPositiveButton(android.R.string.ok, null)
-                .show();
+        float dp = ctx.getResources().getDisplayMetrics().density;
+        boolean dark = (ctx.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        int ink = dark ? 0xFFF0F2F5 : 0xFF1A1D24;
+        int sub = dark ? 0xFFAAB2C0 : 0xFF5A6270;
+
+        long curFull = normalizeMah(readLong("charge_full"));
+        long curDesign = normalizeMah(readLong("charge_full_design"));
+        long cycles = readLong("cycle_count");
+        int pct = (curFull > 0 && curDesign > 0) ? (int) Math.min(100, Math.round(curFull * 100.0 / curDesign)) : -1;
+
+        ScrollView scroll = new ScrollView(ctx);
+        LinearLayout body = new LinearLayout(ctx);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setGravity(Gravity.CENTER_HORIZONTAL);
+        int pad = Math.round(18 * dp);
+        body.setPadding(pad, Math.round(12 * dp), pad, pad);
+
+        // 1. Visual circular Battery Health Gauge
+        if (pct > 0) {
+            HealthGaugeView gauge = new HealthGaugeView(ctx, pct, curFull, curDesign, cycles, w[11], ink, sub);
+            body.addView(gauge, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Math.round(168 * dp)));
+        }
+
+        // 2. Visual Health History Line Chart (when >= 2 data points exist)
+        if (list.size() >= 2) {
+            HistoryChartView chart = new HistoryChartView(ctx, list, dark);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Math.round(148 * dp));
+            clp.topMargin = Math.round(12 * dp);
+            body.addView(chart, clp);
+        }
+
+        // 3. Chronological list of recorded days
+        DateFormat date = DateFormat.getDateInstance(DateFormat.MEDIUM);
+        int shown = 0;
+        for (int i = list.size() - 1; i >= 0 && shown < 30; i--, shown++) {
+            long[] e = list.get(i);
+            String health = e[2] > 0 ? " · " + Math.min(100, Math.round(e[1] * 100.0 / e[2])) + "%" : "";
+            String cyc = e[3] >= 0 ? " · " + e[3] + " ⟳" : "";
+            TextView row = new TextView(ctx);
+            row.setText(date.format(new Date(e[0] * 86_400_000L)) + "  —  " + e[1] + " mAh" + health + cyc);
+            row.setTextColor(ink);
+            row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            row.setPadding(0, Math.round(6 * dp), 0, Math.round(6 * dp));
+            body.addView(row, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
+        scroll.addView(body);
+        try {
+            if (act.isFinishing() || act.isDestroyed()) return;
+            new AlertDialog.Builder(ctx)
+                    .setTitle(w[7])
+                    .setView(scroll)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
+        } catch (Throwable ignored) { }
+    }
+
+    /** Circular arc gauge displaying battery health %, actual/design mAh, and cycle count. */
+    private static final class HealthGaugeView extends View {
+        private final int pct;
+        private final String line1;
+        private final String line2;
+        private final Paint track = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint arc = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint textBig = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint textSub = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF oval = new RectF();
+
+        HealthGaugeView(Context ctx, int pct, long actual, long design, long cycles, String cycleWord, int ink, int sub) {
+            super(ctx);
+            this.pct = pct;
+            this.line1 = actual + " / " + design + " mAh";
+            this.line2 = cycles >= 0 ? (cycleWord + ": " + cycles) : "";
+            float dp = ctx.getResources().getDisplayMetrics().density;
+            track.setStyle(Paint.Style.STROKE);
+            track.setStrokeWidth(12 * dp);
+            track.setStrokeCap(Paint.Cap.ROUND);
+            track.setColor((sub & 0x00FFFFFF) | 0x2A000000);
+            arc.setStyle(Paint.Style.STROKE);
+            arc.setStrokeWidth(12 * dp);
+            arc.setStrokeCap(Paint.Cap.ROUND);
+            arc.setColor(pct >= 85 ? 0xFF2EB872 : (pct >= 70 ? 0xFFF2A11B : 0xFFE5484D));
+            textBig.setColor(ink);
+            textBig.setTextSize(28 * dp);
+            textBig.setTextAlign(Paint.Align.CENTER);
+            textBig.setFakeBoldText(true);
+            textSub.setColor(sub);
+            textSub.setTextSize(12.5f * dp);
+            textSub.setTextAlign(Paint.Align.CENTER);
+        }
+
+        @Override protected void onDraw(Canvas c) {
+            float w = getWidth(), h = getHeight();
+            float r = Math.min(w, h) * 0.36f;
+            float cx = w * 0.5f, cy = h * 0.46f;
+            oval.set(cx - r, cy - r, cx + r, cy + r);
+            c.drawArc(oval, 135f, 270f, false, track);
+            c.drawArc(oval, 135f, 270f * Math.max(0, Math.min(100, pct)) / 100f, false, arc);
+            c.drawText(pct + "%", cx, cy + textBig.getTextSize() * 0.32f, textBig);
+            c.drawText(line1, cx, cy + r * 0.85f, textSub);
+            if (!line2.isEmpty()) c.drawText(line2, cx, cy + r * 0.85f + textSub.getTextSize() * 1.35f, textSub);
+        }
+    }
+
+    /** Smooth line chart of daily battery capacity (mAh) over time. */
+    private static final class HistoryChartView extends View {
+        private final List<long[]> data;
+        private final Paint grid = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint label = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path linePath = new Path();
+        private final Path fillPath = new Path();
+
+        HistoryChartView(Context ctx, List<long[]> data, boolean dark) {
+            super(ctx);
+            this.data = data;
+            float dp = ctx.getResources().getDisplayMetrics().density;
+            grid.setColor(dark ? 0x22FFFFFF : 0x1A000000);
+            grid.setStrokeWidth(1 * dp);
+            line.setStyle(Paint.Style.STROKE);
+            line.setStrokeWidth(2.4f * dp);
+            line.setColor(0xFF2EB872);
+            line.setStrokeCap(Paint.Cap.ROUND);
+            line.setStrokeJoin(Paint.Join.ROUND);
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(0x282EB872);
+            dot.setStyle(Paint.Style.FILL);
+            dot.setColor(0xFF2EB872);
+            label.setColor(dark ? 0xFFAAB2C0 : 0xFF5A6270);
+            label.setTextSize(10.5f * dp);
+        }
+
+        @Override protected void onDraw(Canvas c) {
+            if (data.size() < 2) return;
+            float dp = getResources().getDisplayMetrics().density;
+            float padL = 44 * dp, padR = 12 * dp, padT = 14 * dp, padB = 18 * dp;
+            float w = getWidth() - padL - padR;
+            float h = getHeight() - padT - padB;
+            if (w <= 0 || h <= 0) return;
+
+            long minV = Long.MAX_VALUE, maxV = Long.MIN_VALUE;
+            for (long[] e : data) {
+                if (e[1] < minV) minV = e[1];
+                if (e[1] > maxV) maxV = e[1];
+            }
+            if (maxV - minV < 100) {
+                minV = Math.max(0, minV - 50);
+                maxV = maxV + 50;
+            }
+            float range = Math.max(1f, maxV - minV);
+
+            // Grid lines + min/max mAh labels
+            c.drawLine(padL, padT, padL + w, padT, grid);
+            c.drawLine(padL, padT + h * 0.5f, padL + w, padT + h * 0.5f, grid);
+            c.drawLine(padL, padT + h, padL + w, padT + h, grid);
+            c.drawText(maxV + "", 2 * dp, padT + 4 * dp, label);
+            c.drawText(minV + "", 2 * dp, padT + h + 3 * dp, label);
+
+            linePath.rewind();
+            fillPath.rewind();
+            int n = data.size();
+            for (int i = 0; i < n; i++) {
+                float x = padL + (w * i) / (n - 1);
+                float y = padT + h - ((data.get(i)[1] - minV) / range) * h;
+                if (i == 0) {
+                    linePath.moveTo(x, y);
+                    fillPath.moveTo(x, padT + h);
+                    fillPath.lineTo(x, y);
+                } else {
+                    linePath.lineTo(x, y);
+                    fillPath.lineTo(x, y);
+                }
+            }
+            fillPath.lineTo(padL + w, padT + h);
+            fillPath.close();
+            c.drawPath(fillPath, fill);
+            c.drawPath(linePath, line);
+            if (n <= 20) {
+                for (int i = 0; i < n; i++) {
+                    float x = padL + (w * i) / (n - 1);
+                    float y = padT + h - ((data.get(i)[1] - minV) / range) * h;
+                    c.drawCircle(x, y, 2.8f * dp, dot);
+                }
+            }
+        }
     }
 }

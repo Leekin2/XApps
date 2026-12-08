@@ -126,7 +126,7 @@ final class ChargeIsland {
             if (wasShowing && currentShownAt > 0L) {
                 // HyperOS refreshes a showing island on every battery change and restarts its
                 // timer each time: give it only what is left, so the island still leaves on time.
-                long remaining = total - (SystemClock.uptimeMillis() - currentShownAt);
+                long remaining = total - (SystemClock.elapsedRealtime() - currentShownAt);
                 b.putLong("duration", Math.max(300L, remaining));
             } else if (!wasShowing) {
                 b.putLong("duration", total);
@@ -134,12 +134,17 @@ final class ChargeIsland {
             Object result = chain.proceed();
             // HyperOS may call twice within a few ms before marking the island as showing:
             // debounce rapid back-to-back calls, while allowing a prompt replug to restart cleanly.
-            long now = SystemClock.uptimeMillis();
+            boolean interactive = isInteractive((Context) context.get(self));
+            long now = SystemClock.elapsedRealtime();
             boolean shouldSchedule = false;
             synchronized (stateLock) {
                 if (!wasShowing && (shownAt == 0L || !ticking || now - shownAt > DUPLICATE_DEBOUNCE_MS)) {
                     ownerRef = new WeakReference<>(self);
                     shownAt = now;
+                    ticking = interactive;
+                    shouldSchedule = interactive;
+                } else if (wasShowing && interactive && !ticking && shownAt > 0L && (total - (now - shownAt)) >= TICK_MS) {
+                    ownerRef = new WeakReference<>(self);
                     ticking = true;
                     shouldSchedule = true;
                 }
@@ -147,9 +152,23 @@ final class ChargeIsland {
             if (shouldSchedule) {
                 main.removeCallbacks(tickTask);
                 main.postDelayed(tickTask, TICK_MS);
+            } else if (!interactive) {
+                main.removeCallbacks(tickTask);
             }
             return result;
         });
+    }
+
+    private static boolean isInteractive(Context ctx) {
+        PowerManager powerManager = ctx == null ? null : ctx.getSystemService(PowerManager.class);
+        return powerManager == null || powerManager.isInteractive();
+    }
+
+    private void pauseTicking() {
+        synchronized (stateLock) {
+            ticking = false;
+        }
+        main.removeCallbacks(tickTask);
     }
 
     private void stopTicking() {
@@ -185,12 +204,11 @@ final class ChargeIsland {
                 return;
             }
             Context ctx = (Context) context.get(owner);
-            PowerManager powerManager = ctx == null ? null : ctx.getSystemService(PowerManager.class);
-            if (powerManager != null && !powerManager.isInteractive()) {
-                stopTicking();
+            if (!isInteractive(ctx)) {
+                pauseTicking();
                 return;
             }
-            long remaining = (isWireless ? WIRELESS_MS : WIRED_MS) - (SystemClock.uptimeMillis() - currentShownAt);
+            long remaining = (isWireless ? WIRELESS_MS : WIRED_MS) - (SystemClock.elapsedRealtime() - currentShownAt);
             if (remaining < TICK_MS) {
                 stopTicking();
                 return;
@@ -229,21 +247,26 @@ final class ChargeIsland {
         try {
             BatteryManager battery = context.getSystemService(BatteryManager.class);
             if (battery == null) return null;
-            int rawCurrent = battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
             Intent sticky = context.registerReceiver(null, BatteryFilter.INSTANCE);
-            int milliVolts = sticky == null ? 0 : sticky.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
+            if (sticky == null) return null;
+            int status = sticky.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN);
+            int plugged = sticky.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+            if (status != BatteryManager.BATTERY_STATUS_CHARGING || plugged <= 0) return null;
+            int rawCurrent = battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+            int milliVolts = sticky.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
             return formatPower(rawCurrent, milliVolts);
         } catch (Throwable t) {
             return null;
         }
     }
 
-    /** Pure calculation helper: converts raw kernel current (µA or mA) and voltage (mV) to display watts. */
+    /** Pure calculation helper: converts raw kernel current (µA) and voltage (mV) to display watts. */
     static String formatPower(int rawCurrent, int milliVolts) {
         if (rawCurrent == Integer.MIN_VALUE || rawCurrent == 0 || milliVolts <= 0) return null;
         long microAmps = Math.abs((long) rawCurrent);
-        // Some kernels report milliamps; a phone never charges at under 20 mA while showing this.
-        if (microAmps < 20_000L) microAmps *= 1_000L;
+        // Android's BATTERY_PROPERTY_CURRENT_NOW is in microamperes (µA). Reject tiny (< 20 mA)
+        // trickle or transition readings instead of rescaling them into fake ~65 W spikes.
+        if (microAmps < 20_000L) return null;
         double watts = (microAmps / 1e6) * (milliVolts / 1e3);
         if (watts < 0.5 || watts > 300.0) return null;
         return String.format(Locale.US, watts >= 10.0 ? "%.0f W" : "%.1f W", watts);

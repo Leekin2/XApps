@@ -13,6 +13,8 @@
     <string name="assistant_tap">Toca para ver el asistente elegido en el sistema</string>
     <string name="assistant_current">Asistente actual: %1$s</string>
     <string name="hey_google">Activar Hey Google</string>
+    <string name="hey_google_dsp">Hey Google con pantalla apagada (DSP)</string>
+    <string name="hey_google_dsp_summary">Usa Qualcomm ADSP con la pantalla apagada. Desactívalo para pasar al modo por software (solo pantalla encendida) si tu dispositivo no responde</string>
     <string name="lens">Google Lens</string>
     <string name="lens_summary">Activa las funciones de Lens que faltan en la ROM china</string>
     <string name="live_translate">Traducción en vivo</string>
@@ -157,8 +159,8 @@
     <string name="earthquake_summary">Le avisa cuando se detecta un terremoto cerca. Los Ajustes de HyperOS China no tienen este menú</string>
     <string name="err_earthquake">No se pudieron abrir las alertas de terremotos. Actualice los servicios de Google Play e inténtelo de nuevo.</string>
     <string name="err_restore">No se pudo abrir la pantalla de restauración. Actualiza Android Switch e inténtalo de nuevo.</string>
-    <string name="photos_unlimited">Copia ilimitada de Google Fotos</string>
-    <string name="photos_unlimited_summary">Google Fotos ve un Pixel de 2016: las fotos y vídeos nuevos de la copia no ocupan tu almacenamiento</string>
+    <string name="photos_unlimited">Google Fotos ilimitado y herramientas</string>
+    <string name="photos_unlimited_summary">Copia ilimitada en Calidad original o Ahorro de almacenamiento, además del Gestor de biblioteca (Filtro inteligente, Duplicados, Exportar, Recuperar espacio) y Diagnóstico en el menú de perfil de Google Fotos</string>
     <string name="photos_dcim">Elegir copia de la carpeta de cámara</string>
     <string name="photos_dcim_summary">Google Fotos ya no fuerza la copia de Cámara y otras carpetas DCIM; activas o desactivas la copia de cada carpeta. En una instalación nueva no se copia ninguna carpeta</string>
     <string name="power_key">Botón de encendido → Asistente de Google</string>
@@ -170,4 +172,5 @@
     <string name="google_mount_title">Google como aplicación del sistema</string>
     <string name="google_mount_summary">Monta la copia de Google gestionada por XApps. Los cambios se aplican al reiniciar.</string>
     <string name="google_mount_error">No se pudo cambiar este ajuste.</string>
+    <string name="dsp_reboot_hint">Reinicia el teléfono para que Hey Google por DSP de hardware entre en vigor</string>
 </resources>

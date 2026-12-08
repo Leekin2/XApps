@@ -21,8 +21,12 @@ import java.util.Enumeration;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Icons are too large for Xiaomi's notification link, so the phone serves them on the local
@@ -37,18 +41,43 @@ final class IconServer {
     private static final int FETCH_READ_TIMEOUT_MS = 15_000;
     private static final long FETCH_TOTAL_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(30);
     private static final int MAX_TOKEN_LINE_BYTES = 128;
+    private static final int MAX_HEADER_LINE_BYTES = 128;
+    private static final String HMAC_ALG = "HmacSHA256";
+    private static final String HMAC_HEADER_PREFIX = "HMAC-SHA256:";
+    private static final int HMAC_BYTES = 32;
     static final int MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
     private static final int MAX_ACTIVE_TOKENS = 4;
     private static final int MAX_WORKERS = 2;
     private static final int MAX_QUEUE = 4;
     private static final SecureRandom RANDOM = new SecureRandom();
 
+    private static final class TokenEntry {
+        final byte[] token;
+        final byte[] macKey;
+
+        TokenEntry(byte[] token, byte[] macKey) {
+            this.token = token;
+            this.macKey = macKey;
+        }
+    }
+
+    private static final class AuthorizedPayload {
+        final byte[] body;
+        final byte[] macKey;
+
+        AuthorizedPayload(byte[] body, byte[] macKey) {
+            this.body = body;
+            this.macKey = macKey;
+        }
+    }
+
     private static ServerSocket server;
     private static String boundHost;
-    private static final Deque<byte[]> tokens = new ArrayDeque<>(MAX_ACTIVE_TOKENS);
+    private static final Deque<TokenEntry> tokens = new ArrayDeque<>(MAX_ACTIVE_TOKENS);
     private static byte[] payload;
     private static long expiresAtNanos;
     private static ThreadPoolExecutor workers;
+    private static ScheduledThreadPoolExecutor writeWatchdog;
 
     /** Starts (or refreshes) serving and returns "host:port/token", or null without Wi-Fi. */
     static synchronized String serve(String icons) {
@@ -64,9 +93,10 @@ final class IconServer {
         if (bytes.length == 0 || bytes.length > MAX_PAYLOAD_BYTES) return null;
         byte[] raw = new byte[16];
         RANDOM.nextBytes(raw);
-        StringBuilder t = new StringBuilder(32);
-        for (byte b : raw) t.append(String.format("%02x", b));
-        String newToken = t.toString();
+        String newToken = toHex(raw);
+        byte[] macKey = new byte[HMAC_BYTES];
+        RANDOM.nextBytes(macKey);
+        String macHex = toHex(macKey);
 
         ServerSocket created = null;
         try {
@@ -90,9 +120,9 @@ final class IconServer {
             }
             payload = bytes;
             while (tokens.size() >= MAX_ACTIVE_TOKENS) tokens.removeFirst();
-            tokens.addLast(newToken.getBytes(StandardCharsets.US_ASCII));
+            tokens.addLast(new TokenEntry(newToken.getBytes(StandardCharsets.US_ASCII), macKey));
             expiresAtNanos = System.nanoTime() + LIFETIME_NS;
-            return host + ":" + server.getLocalPort() + "/" + newToken;
+            return host + ":" + server.getLocalPort() + "/" + newToken + "#" + macHex;
         } catch (Exception e) {
             closeQuietly(created);
             return null;
@@ -109,24 +139,40 @@ final class IconServer {
         expiresAtNanos = 0L;
         ThreadPoolExecutor pool = workers;
         workers = null;
+        ScheduledThreadPoolExecutor wd = writeWatchdog;
+        writeWatchdog = null;
         closeQuietly(current);
         if (pool != null) pool.shutdownNow();
+        if (wd != null) wd.shutdownNow();
     }
 
     private static void ensureWorkers() {
-        if (workers != null && !workers.isShutdown()) return;
-        workers = new ThreadPoolExecutor(
-                0,
-                MAX_WORKERS,
-                5L,
-                TimeUnit.SECONDS,
-                new ArrayBlockingQueue<>(MAX_QUEUE),
-                r -> {
-                    Thread t = new Thread(r, "xnotify-icons-worker");
-                    t.setDaemon(true);
-                    return t;
-                },
-                new ThreadPoolExecutor.AbortPolicy());
+        if (workers == null || workers.isShutdown()) {
+            workers = new ThreadPoolExecutor(
+                    MAX_WORKERS,
+                    MAX_WORKERS,
+                    5L,
+                    TimeUnit.SECONDS,
+                    new ArrayBlockingQueue<>(MAX_QUEUE),
+                    r -> {
+                        Thread t = new Thread(r, "xnotify-icons-worker");
+                        t.setDaemon(true);
+                        return t;
+                    },
+                    new ThreadPoolExecutor.AbortPolicy());
+            workers.allowCoreThreadTimeOut(true);
+        }
+        if (writeWatchdog == null || writeWatchdog.isShutdown()) {
+            ScheduledThreadPoolExecutor wd = new ScheduledThreadPoolExecutor(1, r -> {
+                Thread t = new Thread(r, "xnotify-icons-watchdog");
+                t.setDaemon(true);
+                return t;
+            });
+            wd.setRemoveOnCancelPolicy(true);
+            wd.setKeepAliveTime(5L, TimeUnit.SECONDS);
+            wd.allowCoreThreadTimeOut(true);
+            writeWatchdog = wd;
+        }
     }
 
     private static void acceptLoop(ServerSocket socket) {
@@ -174,46 +220,74 @@ final class IconServer {
                         workers.shutdown();
                         workers = null;
                     }
+                    if (writeWatchdog != null) {
+                        writeWatchdog.shutdown();
+                        writeWatchdog = null;
+                    }
                 }
             }
         }
     }
 
     private static void handleClient(ServerSocket owner, Socket client) {
+        ScheduledFuture<?> watchdog = null;
         try (Socket c = client) {
             c.setSoTimeout(CLIENT_READ_TIMEOUT_MS);
             byte[] asked = readBoundedLine(c, c.getInputStream(), MAX_TOKEN_LINE_BYTES,
-                    System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CLIENT_READ_TIMEOUT_MS));
+                    System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CLIENT_READ_TIMEOUT_MS), CLIENT_READ_TIMEOUT_MS);
             if (asked == null || asked.length == 0) return;
-            byte[] body = authorize(owner, asked);
-            if (body != null) {
+            AuthorizedPayload auth = authorize(owner, asked);
+            if (auth != null) {
+                byte[] mac = hmacSha256(auth.macKey, auth.body);
+                if (mac == null) return;
                 c.setSoTimeout(CLIENT_WRITE_TIMEOUT_MS);
+                watchdog = scheduleWriteTimeout(c);
+                if (watchdog == null) return;
                 OutputStream out = c.getOutputStream();
-                out.write(body);
+                out.write((HMAC_HEADER_PREFIX + toHex(mac) + "\n").getBytes(StandardCharsets.US_ASCII));
+                out.write(auth.body);
                 out.flush();
             }
-        } catch (Exception ignored) { }
+        } catch (Exception ignored) {
+        } finally {
+            if (watchdog != null) watchdog.cancel(false);
+        }
     }
 
-    private static byte[] authorize(ServerSocket owner, byte[] asked) {
+    private static ScheduledFuture<?> scheduleWriteTimeout(Socket client) {
+        ScheduledThreadPoolExecutor wd;
         synchronized (IconServer.class) {
-            if (server != owner || payload == null || System.nanoTime() > expiresAtNanos) return null;
-            boolean matched = false;
-            for (byte[] candidate : tokens) {
-                if (MessageDigest.isEqual(candidate, asked)) matched = true;
+            wd = writeWatchdog;
+        }
+        if (wd == null || wd.isShutdown() || wd.isTerminating() || wd.isTerminated()) return null;
+        try {
+            return wd.schedule(() -> closeQuietly(client), CLIENT_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException ignored) {
+            return null;
+        }
+    }
+
+    private static AuthorizedPayload authorize(ServerSocket owner, byte[] asked) {
+        synchronized (IconServer.class) {
+            if (server != owner || payload == null || System.nanoTime() - expiresAtNanos > 0L) return null;
+            TokenEntry matched = null;
+            for (TokenEntry candidate : tokens) {
+                if (MessageDigest.isEqual(candidate.token, asked)) matched = candidate;
             }
-            return matched ? payload : null;
+            if (matched == null) return null;
+            tokens.removeFirstOccurrence(matched);
+            return new AuthorizedPayload(payload, matched.macKey);
         }
     }
 
     /** Reads a single LF/CRLF-terminated line up to {@code maxBytes} within {@code deadlineNanos}; returns null if exceeded or empty. */
-    private static byte[] readBoundedLine(Socket socket, InputStream in, int maxBytes, long deadlineNanos) throws IOException {
+    private static byte[] readBoundedLine(Socket socket, InputStream in, int maxBytes, long deadlineNanos, int maxReadTimeoutMs) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream(64);
         int b;
         while (true) {
             long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
             if (remainingMs <= 0L) return null;
-            socket.setSoTimeout((int) Math.min(CLIENT_READ_TIMEOUT_MS, Math.max(1L, remainingMs)));
+            socket.setSoTimeout((int) Math.min(maxReadTimeoutMs, Math.max(1L, remainingMs)));
             b = in.read();
             if (b == -1 || b == '\n') break;
             if (buf.size() >= maxBytes) return null;
@@ -229,7 +303,7 @@ final class IconServer {
         return trimmed;
     }
 
-    /** Fetches the icons from "host:port/token" on the local LAN; null on any failure. */
+    /** Fetches the icons from "host:port/token#hmacKey" on the local LAN; null on any failure. */
     static String fetch(String address) {
         return fetch(address, false);
     }
@@ -242,18 +316,22 @@ final class IconServer {
             if (slash <= 0 || slash >= address.length() - 1) return null;
             int colon = address.lastIndexOf(':', slash);
             if (colon <= 0 || colon >= slash - 1) return null;
+            int hash = address.indexOf('#', slash + 1);
+            if (hash <= slash + 1 || hash >= address.length() - 1) return null;
             String host = address.substring(0, colon);
             byte[] ipv4 = parseIpv4(host);
             if (ipv4 == null) return null;
             InetAddress addr = InetAddress.getByAddress(ipv4);
-            if (!addr.isSiteLocalAddress() && !addr.isLinkLocalAddress()
-                    && !(allowLoopback && addr.isLoopbackAddress())) {
+            if (addr.isLinkLocalAddress()) return null;
+            if (!addr.isSiteLocalAddress() && !(allowLoopback && addr.isLoopbackAddress())) {
                 return null;
             }
             int port = Integer.parseInt(address.substring(colon + 1, slash));
-            if (port < 1 || port > 65535) return null;
-            String key = address.substring(slash + 1);
+            if (port < 1024 || port > 65535) return null;
+            String key = address.substring(slash + 1, hash);
             if (!isValidToken(key)) return null;
+            byte[] macKey = parseHex(address.substring(hash + 1), HMAC_BYTES);
+            if (macKey == null) return null;
 
             long deadline = System.nanoTime() + FETCH_TOTAL_TIMEOUT_NS;
             try (Socket socket = new Socket()) {
@@ -265,6 +343,13 @@ final class IconServer {
                 try { socket.shutdownOutput(); } catch (IOException ignored) { }
 
                 InputStream in = socket.getInputStream();
+                byte[] headerBytes = readBoundedLine(socket, in, MAX_HEADER_LINE_BYTES, deadline, FETCH_READ_TIMEOUT_MS);
+                if (headerBytes == null) return null;
+                String header = new String(headerBytes, StandardCharsets.US_ASCII);
+                if (!header.startsWith(HMAC_HEADER_PREFIX)) return null;
+                byte[] expectedMac = parseHex(header.substring(HMAC_HEADER_PREFIX.length()), HMAC_BYTES);
+                if (expectedMac == null) return null;
+
                 ByteArrayOutputStream body = new ByteArrayOutputStream();
                 byte[] buf = new byte[16384];
                 int total = 0;
@@ -281,11 +366,48 @@ final class IconServer {
                     if (total > MAX_PAYLOAD_BYTES) return null;
                     body.write(buf, 0, n);
                 }
-                return body.size() == 0 ? null : body.toString(StandardCharsets.UTF_8.name());
+                if (body.size() == 0) return null;
+                byte[] payloadBytes = body.toByteArray();
+                byte[] actualMac = hmacSha256(macKey, payloadBytes);
+                if (actualMac == null || !MessageDigest.isEqual(expectedMac, actualMac)) return null;
+                return new String(payloadBytes, StandardCharsets.UTF_8);
             }
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private static byte[] hmacSha256(byte[] key, byte[] data) {
+        if (key == null || data == null) return null;
+        try {
+            Mac mac = Mac.getInstance(HMAC_ALG);
+            mac.init(new SecretKeySpec(key, HMAC_ALG));
+            return mac.doFinal(data);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String toHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            int v = b & 0xff;
+            sb.append(Character.forDigit(v >>> 4, 16));
+            sb.append(Character.forDigit(v & 0x0f, 16));
+        }
+        return sb.toString();
+    }
+
+    private static byte[] parseHex(String hex, int expectedBytes) {
+        if (hex == null || hex.length() != expectedBytes * 2) return null;
+        byte[] out = new byte[expectedBytes];
+        for (int i = 0; i < expectedBytes; i++) {
+            int hi = Character.digit(hex.charAt(i * 2), 16);
+            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) return null;
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
     }
 
     /** Parses a strict dotted-decimal IPv4 literal without triggering DNS resolution. */

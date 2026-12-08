@@ -380,8 +380,24 @@ final class AodHooks {
             registered = sensors.registerListener(listener, accel, SensorManager.SENSOR_DELAY_UI, MAIN);
         } catch (Throwable ignored) { }
         if (!registered) {
-            cancelLooked();
-            MAIN.post(() -> answer.held(true));
+            boolean wasCurrent;
+            synchronized (AodHooks.class) {
+                wasCurrent = (smartListener == listener);
+                if (wasCurrent) {
+                    smartTimeout = null;
+                    smartListener = null;
+                    smartSensors = null;
+                }
+            }
+            if (wasCurrent) MAIN.post(() -> answer.held(true));
+            return;
+        }
+        boolean stale;
+        synchronized (AodHooks.class) {
+            stale = (smartListener != listener);
+        }
+        if (stale) {
+            try { sensors.unregisterListener(listener); } catch (Throwable ignored) { }
             return;
         }
         MAIN.postDelayed(finish, 500);
@@ -643,21 +659,25 @@ final class AodHooks {
                             final SensorEventListener selfListener = this;
                             toSchedule = new Runnable() {
                                 @Override public void run() {
+                                    // Never bring the AOD back over a screen that is already on.
+                                    if (screenOn(context)) {
+                                        stopDarkness(true);
+                                        return;
+                                    }
                                     Object ctrl;
                                     synchronized (AodHooks.class) {
                                         if (darkListener != selfListener || darkChange != this) return;
                                         darkChange = null;
                                         ctrl = ctrlRef.get();
+                                        if (ctrl != null) inDark = nowDark;
                                     }
-                                    // Never bring the AOD back over a screen that is already on.
-                                    if (ctrl == null || screenOn(context)) {
+                                    if (ctrl == null) {
                                         stopDarkness(true);
                                         return;
                                     }
-                                    inDark = nowDark;
                                     try {
                                         if (nowDark) {
-                                            cancelPendingHide();
+                                            // Keep AOD_TIMEOUT pending so darkness sensors still stop when the AOD timeout expires.
                                             HIDING_FOR_DARK.set(Boolean.TRUE);
                                             try { hide.invoke(ctrl); } finally { HIDING_FOR_DARK.remove(); }
                                         } else {
@@ -683,9 +703,26 @@ final class AodHooks {
                 ensureScreenOnReceiverLocked(context);
             }
             boolean anyRegistered = false;
-            if (light != null) anyRegistered |= sensors.registerListener(listener, light, SensorManager.SENSOR_DELAY_NORMAL, MAIN);
-            if (near != null) anyRegistered |= sensors.registerListener(listener, near, SensorManager.SENSOR_DELAY_NORMAL, MAIN);
-            if (!anyRegistered) stopDarkness(false);
+            try {
+                if (light != null) anyRegistered |= sensors.registerListener(listener, light, SensorManager.SENSOR_DELAY_NORMAL, MAIN);
+                if (near != null) anyRegistered |= sensors.registerListener(listener, near, SensorManager.SENSOR_DELAY_NORMAL, MAIN);
+            } catch (Throwable t) {
+                try { sensors.unregisterListener(listener); } catch (Throwable ignored) { }
+                throw t;
+            }
+            boolean stale;
+            synchronized (AodHooks.class) {
+                stale = (darkListener != listener);
+                if (!anyRegistered && !stale) {
+                    darkListener = null;
+                    darkSensors = null;
+                    darkController = null;
+                    maybeUnregisterScreenOnLocked();
+                }
+            }
+            if (stale) {
+                try { sensors.unregisterListener(listener); } catch (Throwable ignored) { }
+            }
         } catch (Throwable t) {
             stopDarkness(false);
             Log.w("XSecurity", "AOD darkness sensors", t);

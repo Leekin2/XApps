@@ -126,20 +126,25 @@ public final class CompanionInstaller {
             android.util.Log.w("XGoogle", "Google permissions are granted at the next boot instead", failure);
         }
     }
+    private static int currentUserId() {
+        return android.os.Process.myUid() / 100_000;
+    }
+
     /**
      * HyperOS: point the native double-press-power function at the default wallet
      * (launch_QAW_wallet), remembering the previous choice so turning it off restores it.
      */
     public static void applyHyperOsWalletPower(boolean enabled) throws Exception {
         String saved="/data/adb/xgoogle_double_click_power_key";
-        if (enabled) run("cur=$(settings get system double_click_power_key); "
+        int user=currentUserId();
+        if (enabled) run("cur=$(settings --user "+user+" get system double_click_power_key 2>/dev/null | head -n 1 | tr -d '\\r'); "
                 +"{ [ \"$cur\" = launch_QAW_wallet ] || printf '%s\\n' \"$cur\" > "+saved+"; } && "
-                +"settings put system double_click_power_key launch_QAW_wallet",20);
+                +"settings --user "+user+" put system double_click_power_key launch_QAW_wallet",20);
         // Restore only if a backup exists and double-press still points at Wallet, so stock/manual choices stay intact.
         else run("if [ -f "+saved+" ]; then "
-                +"if [ \"$(settings get system double_click_power_key)\" = launch_QAW_wallet ]; then "
-                +"prev=$(cat "+saved+" 2>/dev/null); [ -n \"$prev\" ] && [ \"$prev\" != null ] || prev=none; "
-                +"settings put system double_click_power_key \"$prev\"; fi; rm -f "+saved+"; fi",20);
+                +"if [ \"$(settings --user "+user+" get system double_click_power_key 2>/dev/null | head -n 1 | tr -d '\\r')\" = launch_QAW_wallet ]; then "
+                +"prev=$(head -n 1 "+saved+" 2>/dev/null | tr -d '\\r'); [ -n \"$prev\" ] && [ \"$prev\" != null ] || prev=none; "
+                +"settings --user "+user+" put system double_click_power_key \"$prev\"; fi; rm -f "+saved+"; fi",20);
     }
     /**
      * HyperOS: the companion routes the nav-handle long press to Google on every boot. While
@@ -147,13 +152,14 @@ public final class CompanionInstaller {
      */
     public static void applyHyperOsNavigationKey(boolean enabled) throws Exception {
         String backup="/data/adb/xgoogle_keys_backup", off="/data/adb/xgoogle_nav_off";
+        int user=currentUserId();
         if (enabled) run("rm -f "+off+" && if [ -f "+backup+" ]; then "
-                +"settings put system long_press_home_key launch_google_search; fi",20);
+                +"settings --user "+user+" put system long_press_home_key launch_google_search; fi",20);
         else run("touch "+off+" && if [ -f "+backup+" ] && "
-                +"[ \"$(settings get system long_press_home_key)\" = launch_google_search ]; then "
-                +"home=$(sed -n 's/^home=//p' "+backup+"); "
-                +"if [ -z \"$home\" ] || [ \"$home\" = null ]; then settings delete system long_press_home_key; "
-                +"else settings put system long_press_home_key \"$home\"; fi; fi",20);
+                +"[ \"$(settings --user "+user+" get system long_press_home_key 2>/dev/null | head -n 1 | tr -d '\\r')\" = launch_google_search ]; then "
+                +"home=$(sed -n 's/^home=//p' "+backup+" 2>/dev/null | head -n 1 | tr -d '\\r'); "
+                +"if [ -z \"$home\" ] || [ \"$home\" = null ]; then settings --user "+user+" delete system long_press_home_key; "
+                +"else settings --user "+user+" put system long_press_home_key \"$home\"; fi; fi",20);
     }
     /**
      * HyperOS: the companion routes the power-key long press to Google on every boot. While the
@@ -161,12 +167,66 @@ public final class CompanionInstaller {
      */
     public static void applyHyperOsPowerKey(boolean enabled) throws Exception {
         String backup="/data/adb/xgoogle_keys_backup", off="/data/adb/xgoogle_power_off";
+        int user=currentUserId();
         if (enabled) run("rm -f "+off+" && if [ -f "+backup+" ]; then "
-                +"settings put system long_press_power_key launch_google_search; fi",20);
-        else run("touch "+off+" && if [ \"$(settings get system long_press_power_key)\" = launch_google_search ]; then "
-                +"power=$(sed -n 's/^power=//p' "+backup+" 2>/dev/null); "
+                +"settings --user "+user+" put system long_press_power_key launch_google_search; fi",20);
+        else run("touch "+off+" && if [ \"$(settings --user "+user+" get system long_press_power_key 2>/dev/null | head -n 1 | tr -d '\\r')\" = launch_google_search ]; then "
+                +"power=$(sed -n 's/^power=//p' "+backup+" 2>/dev/null | head -n 1 | tr -d '\\r'); "
                 +"if [ -z \"$power\" ] || [ \"$power\" = null ]; then power=launch_voice_assistant; fi; "
-                +"settings put system long_press_power_key \"$power\"; fi",20);
+                +"settings --user "+user+" put system long_press_power_key \"$power\"; fi",20);
+    }
+    /**
+     * HyperOS: toggles Qualcomm hardware DSP (screen-off) Hey Google vs software (screen-on) mode.
+     * Turning it off creates /data/adb/xapps_dsp_off, disables HotwordEnrollment packages, and
+     * restarts the Google app so it immediately falls back to reliable software detection.
+     */
+    public static void applyHyperOsHotwordDsp(boolean enabled) throws Exception {
+        applyHyperOsHotwordDspResult(enabled);
+    }
+
+    /**
+     * HyperOS: toggles Qualcomm hardware DSP (screen-off) Hey Google vs software (screen-on) mode.
+     *
+     * @return {@code true} when enabling DSP requires a device reboot (e.g. DSP APKs were unmounted
+     *         at boot or STHAL/audio state is not active yet), {@code false} if applied immediately.
+     */
+    public static boolean applyHyperOsHotwordDspResult(boolean enabled) throws Exception {
+        String off = "/data/adb/xapps_dsp_off";
+        if (!enabled) {
+            run("touch " + off + " && "
+                    + "for p in com.android.hotwordenrollment.xgoogle com.android.hotwordenrollment.okgoogle; do "
+                    + "pm disable-user --user 0 \"$p\" >/dev/null 2>&1 || true; done && "
+                    + "am force-stop com.google.android.googlequicksearchbox >/dev/null 2>&1 || true", 20);
+            return false;
+        }
+        String out = run("rm -f " + off + " && "
+                + "adsp=$(getprop ro.xapps.hotword_signal_ops 2>/dev/null); "
+                + "st=$(cat " + DIR + "/audio-state 2>/dev/null); "
+                + "dump=$(dumpsys -t 5 soundtrigger_middleware 2>/dev/null); "
+                + "ok=0; "
+                + "case \"$st\" in prepared:*|already-enabled) "
+                + "  if { [ \"$adsp\" = 0 ] || [ \"$adsp\" = 1 ]; } && "
+                + "     printf '%s\\n' \"$dump\" | grep -E 'supportedModelArch:[[:space:]]*[^[:space:],]+' | grep -Evq '12345678-1234-1234-1234-123456789012|injection'; then ok=1; fi ;; "
+                + "esac; "
+                + "sdk=$(getprop ro.build.version.sdk 2>/dev/null); "
+                + "needs_reboot=0; "
+                + "if [ \"$ok\" = 1 ]; then "
+                + "  for p in com.android.hotwordenrollment.xgoogle com.android.hotwordenrollment.okgoogle; do "
+                + "    path=$(pm path \"$p\" 2>/dev/null); "
+                + "    if [ -z \"$path\" ]; then needs_reboot=1; continue; fi; "
+                + "    if [ -n \"$sdk\" ] && [ \"$sdk\" -ge 36 ] && ! printf '%s\\n' \"$path\" | grep -Fq '/data/app/'; then needs_reboot=1; fi; "
+                + "    if ! { pm enable --user 0 \"$p\" >/dev/null 2>&1 || pm enable \"$p\" >/dev/null 2>&1; }; then needs_reboot=1; fi; "
+                + "    pm unstop --user 0 \"$p\" >/dev/null 2>&1 || true; "
+                + "    am compat disable 255038118 \"$p\" >/dev/null 2>&1 || true; "
+                + "  done; "
+                + "else "
+                + "  needs_reboot=1; "
+                + "fi; "
+                + "am force-stop com.google.android.googlequicksearchbox >/dev/null 2>&1 || true; "
+                + "if [ \"$needs_reboot\" = 1 ]; then echo DSP_REBOOT; else echo DSP_ACTIVE; fi", 20);
+        String trimmed = out == null ? "" : out.trim();
+        String lastLine = trimmed.substring(trimmed.lastIndexOf('\n') + 1).trim();
+        return !"DSP_ACTIVE".equals(lastLine);
     }
     private CompanionInstaller() {}
 }

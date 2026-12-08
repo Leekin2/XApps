@@ -1,11 +1,17 @@
 package io.github.leekin2.xgoogle;
 
 import android.app.Activity;
+import android.app.ActivityOptions;
 import android.app.KeyguardManager;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Process;
 import android.util.Log;
+import java.util.Set;
 
 /**
  * HyperOS lock screen shortcuts expect the opened screen to show over the lock screen, and say
@@ -19,11 +25,19 @@ public final class KeyguardLaunchActivity extends Activity {
     private static final String SHOW_HOME_CONTROLS = "io.github.leekin2.xgoogle.SHOW_HOME_CONTROLS";
     private static final String HOME = "com.google.android.apps.chromecast.app";
     private static final String SHOW_WALLET = "io.github.leekin2.xgoogle.SHOW_WALLET";
+    private static final int PER_USER_RANGE = 100_000;
+    private static final Set<String> TRUSTED_CALLER_PACKAGES = Set.of(
+            "com.android.systemui",
+            "com.miui.aod",
+            "com.miui.home",
+            "com.android.settings"
+    );
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         Intent incoming = getIntent();
+        if (!isTrustedCaller(incoming)) { finish(); return; }
         Intent target = target(incoming == null ? null : incoming.getData());
         if (target == null) { finish(); return; }
         KeyguardManager keyguard = getSystemService(KeyguardManager.class);
@@ -36,14 +50,63 @@ public final class KeyguardLaunchActivity extends Activity {
             open(target.putExtra(LensHooks.KEYGUARD_EXTRA, true));
             return;
         }
-        // Wallet's tap-to-pay screen shows over the lock screen, as from a double press of the
-        // power key; Wallet asks for the person's fingerprint/PIN itself when it needs it.
-        if (WalletPowerPolicy.QUICKDRAW_ACTION.equals(target.getAction())) { showWallet(keyguard, target); return; }
+        // Require device unlock before opening Google Wallet so locked devices cannot expose
+        // cards, toggle NFC, or complete tap-to-pay without authentication.
+        if (WalletPowerPolicy.QUICKDRAW_ACTION.equals(target.getAction())) {
+            keyguard.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
+                @Override public void onDismissSucceeded() {
+                    if (!isFinishing() && !isDestroyed()) showWalletUnlocked(target);
+                }
+                @Override public void onDismissCancelled() { finish(); }
+                @Override public void onDismissError() { finish(); }
+            });
+            return;
+        }
         keyguard.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
             @Override public void onDismissSucceeded() { open(target); }
             @Override public void onDismissCancelled() { finish(); }
             @Override public void onDismissError() { finish(); }
         });
+    }
+
+    /**
+     * Only XApps itself, SYSTEM_UID (appId 1000), or explicit HyperOS lockscreen/AOD/launcher/Settings
+     * system callers may invoke this activity. Blocks 3rd-party and arbitrary system-app launches.
+     */
+    private boolean isTrustedCaller(Intent incoming) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            int callerUid = getLaunchedFromUid();
+            String callerPkg = getLaunchedFromPackage();
+            if (callerUid == Process.myUid()) return true;
+            if (callerUid >= 0) {
+                if ((callerUid % PER_USER_RANGE) == Process.SYSTEM_UID) return true;
+                return isTrustedCallerPackage(callerPkg);
+            }
+        }
+        // When a system caller (e.g. SystemUI/AOD) does not set shareIdentityEnabled, fall back
+        // strictly to the ATMS-populated mReferrer after stripping any caller-supplied intent extras.
+        if (incoming == null) return false;
+        try {
+            incoming.removeExtra(Intent.EXTRA_REFERRER);
+            incoming.removeExtra(Intent.EXTRA_REFERRER_NAME);
+        } catch (RuntimeException malformed) {
+            return false;
+        }
+        Uri referrer = getReferrer();
+        if (referrer == null || !"android-app".equals(referrer.getScheme())) return false;
+        return isTrustedCallerPackage(referrer.getAuthority());
+    }
+
+    private boolean isTrustedCallerPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        if (getPackageName().equals(pkg)) return true;
+        if (!TRUSTED_CALLER_PACKAGES.contains(pkg)) return false;
+        try {
+            ApplicationInfo info = getPackageManager().getApplicationInfo(pkg, 0);
+            return (info.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+        } catch (PackageManager.NameNotFoundException | RuntimeException missing) {
+            return false;
+        }
     }
 
     /**
@@ -90,21 +153,16 @@ public final class KeyguardLaunchActivity extends Activity {
     }
 
     /**
-     * SystemUI opens Wallet, as for a double press of the power key: HyperOS would ask before
-     * XGoogle opens Wallet, and that question stays hidden behind the lock screen. Without
-     * XGoogle's SystemUI hook (or with the Wallet switch off), open Wallet after the lock.
+     * Opens Google Wallet only after the device is unlocked. Uses SystemUI's SHOW_WALLET route
+     * first to avoid HyperOS's chain-start prompt, falling back to direct startActivity.
      */
-    private void showWallet(KeyguardManager keyguard, Intent wallet) {
+    private void showWalletUnlocked(Intent wallet) {
         sendOrderedBroadcast(new Intent(SHOW_WALLET).setPackage("com.android.systemui"), null,
                 new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context context, Intent intent) {
                 if (isFinishing() || isDestroyed()) return;
                 if (getResultCode() == 1) { finish(); return; }
-                keyguard.requestDismissKeyguard(KeyguardLaunchActivity.this, new KeyguardManager.KeyguardDismissCallback() {
-                    @Override public void onDismissSucceeded() { if (!isFinishing() && !isDestroyed()) open(wallet); }
-                    @Override public void onDismissCancelled() { finish(); }
-                    @Override public void onDismissError() { finish(); }
-                });
+                open(wallet);
             }
         }, null, 0, null, null);
     }
@@ -128,7 +186,12 @@ public final class KeyguardLaunchActivity extends Activity {
             target = app;
         }
         try {
-            startActivity(target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            Intent launch = target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (Build.VERSION.SDK_INT >= 34 && launch.getBooleanExtra(LensHooks.KEYGUARD_EXTRA, false)) {
+                startActivity(launch, ActivityOptions.makeBasic().setShareIdentityEnabled(true).toBundle());
+            } else {
+                startActivity(launch);
+            }
         } catch (Exception e) {
             Log.w("XGoogle", "Lock screen shortcut target unavailable", e);
         }

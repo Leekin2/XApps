@@ -155,6 +155,10 @@ final class EditorKits {
                 frame.cancelTouch();
                 frame = null;
             }
+            if (action == MotionEvent.ACTION_DOWN && frame != null) {
+                frame.cancelTouch();
+                frame = null;
+            }
             if (frame != null && !frame.dragging && firstDown != null
                     && (action == MotionEvent.ACTION_POINTER_DOWN || (action == MotionEvent.ACTION_MOVE && frame.movedPastSlop(event)))) {
                 // A second finger, or a finger that moves before the long press: a pinch or a
@@ -609,6 +613,11 @@ final class EditorKits {
         void cancelTouch() {
             MAIN.removeCallbacks(longPress);
             if (tracking == this) tracking = null;
+            if (dragging) {
+                dragging = false;
+                setTranslationY(0);
+                animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120).start();
+            }
             moved = true;
             removeAt = -1;
         }
@@ -858,7 +867,12 @@ final class EditorKits {
             dialog.setContentView(box);
             dialog.setOnDismissListener(d -> { if (activeSheet == dialog) activeSheet = null; });
             activeSheet = dialog;
-            dialog.show();
+            try {
+                dialog.show();
+            } catch (Throwable ignored) {
+                if (activeSheet == dialog) activeSheet = null;
+                return;
+            }
             Window window = dialog.getWindow();
             if (window != null) {
                 window.setBackgroundDrawable(bg);

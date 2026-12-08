@@ -2,6 +2,8 @@ package io.github.leekin2.xgoogle.migration
 
 import android.content.ComponentName
 import android.content.Intent
+import android.os.Binder
+import android.os.Process
 import android.os.SystemClock
 import io.github.leekin2.xgoogle.FeatureConfig
 import io.github.leekin2.xgoogle.FeaturePolicy
@@ -11,6 +13,7 @@ import io.github.leekin2.xgoogle.migration.compat.ModernReflect as XposedHelpers
 import io.github.leekin2.xgoogle.migration.ContextualSearchHooks.triggerCircleToSearch
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.log
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.installedHooks
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -35,7 +38,36 @@ internal object XiaoAiNavRedirectHooks {
     private val VOICE_SERVICE = ComponentName(XIAOAI_PACKAGE, "com.xiaomi.voiceassistant.VoiceService")
 
     private const val DEBOUNCE_MS = 1000L
+    private const val PER_USER_RANGE = 100_000
+    private const val CALLER_CACHE_TTL_MS = 60_000L
+    private const val MAX_CALLER_CACHE_SIZE = 256
+    private val TRUSTED_GESTURE_PACKAGES = setOf("com.miui.home", "com.android.systemui")
+    private data class CallerCacheEntry(val trusted: Boolean, val expiresAtMs: Long)
+    private val trustedCallerCache = ConcurrentHashMap<Int, CallerCacheEntry>()
     private val lastRedirectAt = AtomicLong(-DEBOUNCE_MS)
+
+    /** Only system/root, HyperOS launcher, or SystemUI may trigger Circle to Search via startService. */
+    private fun isTrustedGestureCaller(): Boolean {
+        val callingUid = Binder.getCallingUid()
+        if (callingUid < 0) return false
+        val appId = callingUid % PER_USER_RANGE
+        if (appId == Process.SYSTEM_UID || appId == Process.ROOT_UID) return true
+        val now = SystemClock.elapsedRealtime()
+        trustedCallerCache[callingUid]?.let { entry ->
+            if (now < entry.expiresAtMs) return entry.trusted
+        }
+        val context = AssistantRuntime.findSystemContext() ?: return false
+        val token = Binder.clearCallingIdentity()
+        val packages = try {
+            runCatching { context.packageManager.getPackagesForUid(callingUid) }.getOrNull()
+        } finally {
+            Binder.restoreCallingIdentity(token)
+        } ?: return false
+        val trusted = packages.any { it in TRUSTED_GESTURE_PACKAGES }
+        if (trustedCallerCache.size >= MAX_CALLER_CACHE_SIZE) trustedCallerCache.clear()
+        trustedCallerCache[callingUid] = CallerCacheEntry(trusted, now + CALLER_CACHE_TTL_MS)
+        return trusted
+    }
 
     /** Claims the debounce window atomically; returns the previous timestamp or null if already triggered recently. */
     private fun claimRedirectSlot(now: Long): Long? {
@@ -160,6 +192,7 @@ internal object XiaoAiNavRedirectHooks {
                             val intent = param.args[index] as? Intent ?: return
                             if (intent.action != Intent.ACTION_ASSIST || intent.component != VOICE_SERVICE) return
                             if (!LspConfig.isAssistantNativeCircleEnabledXposed()) return
+                            if (!isTrustedGestureCaller()) return
                             // Only the launcher's gestures set to Circle to Search; XiaoAi keeps everything else.
                             val route = runCatching {
                                 if (intent.getStringExtra(TRIGGER_FROM) == LAUNCHER) route(intent) else null

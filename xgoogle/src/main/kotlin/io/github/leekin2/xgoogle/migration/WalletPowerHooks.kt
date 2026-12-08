@@ -1,12 +1,12 @@
 package io.github.leekin2.xgoogle.migration
 
 import android.app.Activity
-import android.app.Application
+import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.os.Bundle
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.UserHandle
@@ -17,10 +17,11 @@ import io.github.leekin2.xgoogle.migration.AssistantRuntime.installedHooks
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook
 import io.github.leekin2.xgoogle.migration.compat.ModernReflect
 import java.lang.reflect.Method
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** Native wallet route; member bindings are resolved once per process. */
 internal object WalletPowerHooks {
+    private const val XAPPS_PACKAGE = "io.github.leekin2.xapps"
+    private const val KEYGUARD_BRIDGE = "io.github.leekin2.xgoogle.KeyguardLaunchActivity"
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val startActivityAsUserMethod: Method by lazy {
         Context::class.java.getMethod("startActivityAsUser", Intent::class.java, UserHandle::class.java)
@@ -29,80 +30,33 @@ internal object WalletPowerHooks {
         Class.forName("android.app.ActivityThread").getMethod("currentApplication")
     }
     fun hookPackage(packageName: String, loader: ClassLoader) {
-        if (packageName != "com.google.android.apps.walletnfcrel") return
-        showOverLockScreen()
-    }
-
-    /**
-     * On HyperOS the tap-to-pay screen opened by the power key waits behind the lock screen until
-     * it is unlocked. Show it over the lock screen like on Pixel; paying still needs Google's own
-     * verification.
-     */
-    private fun showOverLockScreen() {
-        val key = "wallet:show-over-lockscreen"
-        if (!installedHooks.add(key)) return
-        runCatching {
-            ModernReflect.findAndHookMethod(android.app.Instrumentation::class.java, "callActivityOnCreate",
-                Activity::class.java, android.os.Bundle::class.java,
-                object : ModernMethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val activity = param.args.firstOrNull() as? Activity ?: return
-                        if (!FeatureConfig.enabled(FeaturePolicy.WALLET)) return
-                        val className = activity.componentName?.className ?: return
-                        if (!WalletPowerPolicy.isQuickDrawPreview(className, activity.intent?.action)) return
-                        activity.setShowWhenLocked(true)
-                        activity.setTurnScreenOn(true)
-                        // Not still over the lock screen the next time the phone wakes; always clean up on destroy.
-                        val done = AtomicBoolean(false)
-                        val offReceiver = object : android.content.BroadcastReceiver() {
-                            override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
-                                if (done.compareAndSet(false, true)) {
-                                    runCatching { activity.unregisterReceiver(this) }
-                                }
-                                activity.finish()
-                            }
-                        }
-                        activity.registerReceiver(offReceiver,
-                            android.content.IntentFilter(android.content.Intent.ACTION_SCREEN_OFF),
-                            android.content.Context.RECEIVER_EXPORTED)
-                        activity.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
-                            override fun onActivityCreated(a: Activity, s: Bundle?) = Unit
-                            override fun onActivityStarted(a: Activity) = Unit
-                            override fun onActivityResumed(a: Activity) = Unit
-                            override fun onActivityPaused(a: Activity) = Unit
-                            override fun onActivityStopped(a: Activity) = Unit
-                            override fun onActivitySaveInstanceState(a: Activity, s: Bundle) = Unit
-                            override fun onActivityDestroyed(a: Activity) {
-                                if (a === activity) {
-                                    if (done.compareAndSet(false, true)) {
-                                        runCatching { activity.unregisterReceiver(offReceiver) }
-                                    }
-                                    runCatching { activity.unregisterActivityLifecycleCallbacks(this) }
-                                }
-                            }
-                        })
-                    }
-                },
-            )
-            HookLog.i("WalletPowerHooks", "Tap-to-pay screen shows over the lock screen")
-        }.onFailure {
-            installedHooks.remove(key)
-            HookLog.w("WalletPowerHooks", "Tap-to-pay screen stays behind the lock screen", it)
-        }
+        // Do not force Google Wallet's preview screen over the lock screen:
+        // locked devices must authenticate first via KeyguardLaunchActivity.
     }
 
     fun hook(loader: ClassLoader) {
         hookHyperOs(loader)
     }
 
-    /** Google Wallet's tap-to-pay screen; it shows over the lock screen and asks for the lock itself. */
-    private fun openGoogleWallet(context: Context, user: Int): Boolean {
+    /**
+     * Opens Google Wallet when unlocked; when the device is locked, launches XGoogle's transparent
+     * keyguard bridge so HyperOS prompts for fingerprint/PIN first and only opens Wallet after unlock.
+     */
+    private fun openGoogleWallet(context: Context, user: Int, afterUnlock: Boolean = false): Boolean {
         runCatching { context.packageManager.getPackageInfo(WalletPowerPolicy.WALLET_PACKAGE, 0) }.getOrNull() ?: return false
-        val intent = Intent(WalletPowerPolicy.QUICKDRAW_ACTION)
-            .setClassName(WalletPowerPolicy.WALLET_PACKAGE, WalletPowerPolicy.QUICKDRAW_ACTIVITY)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                // It shows over the lock screen: close it once it is left or the screen goes off.
-                or Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        val locked = keyguard != null && if (afterUnlock) keyguard.isDeviceLocked else (keyguard.isKeyguardLocked || keyguard.isDeviceLocked)
+        val intent = if (locked) {
+            Intent(Intent.ACTION_VIEW, Uri.parse("xgoogle://keyguard/wallet"))
+                .setClassName(XAPPS_PACKAGE, KEYGUARD_BRIDGE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    or Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+        } else {
+            Intent(WalletPowerPolicy.QUICKDRAW_ACTION)
+                .setClassName(WalletPowerPolicy.WALLET_PACKAGE, WalletPowerPolicy.QUICKDRAW_ACTIVITY)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    or Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+        }
         return try {
             startActivityAsUserMethod.invoke(context, intent, UserHandle.getUserHandleForUid(user * 100000))
             true
@@ -115,44 +69,35 @@ internal object WalletPowerHooks {
     private fun currentUser(): Int = AssistantRuntime.resolveCurrentUserId()
 
     /**
-     * HyperOS 4 opens the wallet role holder's quick access wallet on a double press of the power
-     * key. Google's quick access wallet lives in Play services, not in Google Wallet, so HyperOS
-     * finds no wallet and only shows "Can't open the default wallet". Open Google Wallet instead.
+     * Allow XGoogle's transparent KeyguardLaunchActivity bridge (not Wallet itself) to wake and
+     * request unlock over the HyperOS lock screen even if HyperOS's "Show on lock screen" op is off.
      */
-    /**
-     * HyperOS has its own "Show on lock screen" app permission, and a reinstalled Google Wallet
-     * starts without it: the tap-to-pay screen then stays behind the lock screen. Let that one
-     * screen show over the lock screen while the Wallet switch is on.
-     */
-    private fun showQuickDrawWhenLocked(loader: ClassLoader) {
-        val key = "wallet:show-quickdraw-when-locked"
+    private fun allowKeyguardBridgeWhenLocked(loader: ClassLoader) {
+        val key = "wallet:show-bridge-when-locked"
         if (!installedHooks.add(key)) return
         runCatching {
             val record = ModernReflect.findClass("com.android.server.wm.ActivityRecord", loader)
             val component = ModernReflect.findField(record, "mActivityComponent")
-            val intentField = ModernReflect.findField(record, "intent")
             ModernReflect.findAndHookMethod(record, "canShowWhenLocked", object : ModernMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.result == true) return
                     val recordObj = param.thisObject ?: return
                     val name = component.get(recordObj) as? android.content.ComponentName ?: return
-                    if (name.packageName != WalletPowerPolicy.WALLET_PACKAGE) return
-                    val action = (intentField.get(recordObj) as? Intent)?.action
-                    if (!WalletPowerPolicy.isQuickDrawPreview(name.className, action)) return
-                    // Only while the switch is on. Not gated on mShowWhenLocked: with the permission
-                    // off HyperOS never records the screen's own request (XGoogle's Wallet hook makes it).
-                    if (FeatureConfig.enabled(FeaturePolicy.WALLET)) param.result = true
+                    if (name.packageName == XAPPS_PACKAGE && name.className == KEYGUARD_BRIDGE
+                        && (FeatureConfig.enabled(FeaturePolicy.WALLET) || FeatureConfig.enabled(FeaturePolicy.QUICK_ENTRIES))) {
+                        param.result = true
+                    }
                 }
             })
-            HookLog.i("WalletPowerHooks", "Tap-to-pay screen may show over the HyperOS lock screen")
+            HookLog.i("WalletPowerHooks", "Keyguard unlock bridge allowed over the HyperOS lock screen")
         }.onFailure {
             installedHooks.remove(key)
-            HookLog.w("WalletPowerHooks", "Tap-to-pay screen left to HyperOS's lock screen permission", it)
+            HookLog.w("WalletPowerHooks", "Keyguard unlock bridge left to HyperOS lock screen permission", it)
         }
     }
 
     private fun hookHyperOs(loader: ClassLoader) {
-        showQuickDrawWhenLocked(loader)
+        allowKeyguardBridgeWhenLocked(loader)
         val key = "wallet:hyperos-default-wallet"
         if (installedHooks.add(key)) {
             runCatching {
@@ -228,7 +173,7 @@ internal object WalletPowerHooks {
                 val app = currentApplicationMethod.invoke(null) as Context
                 app.registerReceiver(object : BroadcastReceiver() {
                     override fun onReceive(c: Context, intent: Intent) {
-                        resultCode = if (FeatureConfig.enabled(FeaturePolicy.WALLET) && openGoogleWallet(c, currentUser())) 1 else 0
+                        resultCode = if (FeatureConfig.enabled(FeaturePolicy.WALLET) && openGoogleWallet(c, currentUser(), afterUnlock = true)) 1 else 0
                     }
                 }, IntentFilter(SHOW_WALLET), AssistantShortcutReceiver.PERMISSION, null, Context.RECEIVER_EXPORTED)
             }.onFailure {
