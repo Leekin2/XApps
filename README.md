@@ -4,6 +4,8 @@
 
 [Türkçe aşağıda](#türkçe)
 
+<p align="center"><img src="assets/xapps-overview-en.jpg" alt="XApps 1.0.9 Overview" width="720"></p>
+
 ## What is inside
 
 | Part | What it does |
@@ -76,6 +78,8 @@ AGPL-3.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Not affiliated with Xiaom
 ## Türkçe
 
 **XGoogle, XSecurity ve XNotify tek uygulama ve tek root modülünde, Xiaomi HyperOS Çin ROM'u için.**
+
+<p align="center"><img src="assets/xapps-overview-tr.jpg" alt="XApps 1.0.9 Özellikler" width="720"></p>
 
 | Bölüm | Ne yapar |
 |---|---|
