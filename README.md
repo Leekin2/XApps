@@ -1,36 +1,34 @@
 # XApps for HyperOS
 
-**XGoogle, XSecurity and XNotify in one app and one root module, for the Xiaomi HyperOS China ROM.**
+**XGoogle, XSecurity, XAod and XNotify in one app and one root module, for Xiaomi HyperOS.**
 
 [Türkçe aşağıda](#türkçe)
 
-<p align="center"><img src="assets/xapps-overview-en.jpg" alt="XApps 1.0.9 Overview" width="720"></p>
+<p align="center"><img src="assets/xapps-overview-en.jpg" alt="XApps 1.0.9 Overview" width="680"></p>
 
 ## What is inside
 
 | Part | What it does |
 |---|---|
-| **XGoogle** | Google Assistant / Gemini on the power key, Circle to Search, Hey Google, Lens, live translate, Wallet, Android Auto, GMS China restriction removed and more |
-| **XSecurity** | Security app unlocks, Game Turbo extras, battery health, VoLTE / VoNR icons and system tweaks |
-| **XNotify** | Phone notifications on the Xiaomi tablet, and Xiaomi's reply box for every app (the former XReply) |
+| **XGoogle** | Google Assistant / Gemini on the power key, Circle to Search, screen-off hardware DSP Hey Google, Google Photos unlimited backup & device spoofing, Gemini file uploads on China ROMs, Lens, live translate, Wallet, Passkey, Android Auto, GMS China restriction removal and more |
+| **XSecurity** | Backup Calling (Cross-SIM Wi-Fi Calling), Anti-Peep privacy protection, Live Network Speed indicator, Bubbles for all apps, 2-column plain sidebar with quick tools, 3D home screen cube, Security app unlocks, Game Turbo & live Qualcomm GPP Super Resolution / Frame Insertion, Video toolbox extras, Core Patch, battery health, VoLTE / VoNR icons, Find Device fix and system tweaks |
+| **XAod** | Lock screen glass kits (date, weather, alarm, battery, UV, air quality, steps, earbuds/device battery) and Always-on Display controls (grayscale AOD, lunar date, full-screen AOD, flagship effects, burn-in shift, edge glow, smart AOD and darkness timeout) |
+| **XNotify** | Super Island live charging power and music spectrum bars, phone notifications on Xiaomi tablets, Xiaomi's inline reply box for every app, pop-up action spacing & reply padding, and particle clear animation |
 
 Each part can be turned on or off on the XApps home screen. A part that is off is not loaded at all, so it costs nothing. Each part keeps its own settings screen.
 
-## New in 1.0.5
+## What's new in 1.0.9
 
-- **Video sound with screen off:** a new XSecurity switch, off by default. Shows "Play video sound with screen off" in the video toolbox on Global ROMs and on devices where Xiaomi hid it, when the system supports it.
-- **Extend Unlock (Smart Lock):** the lock screen now takes the trusted state straight from Android. If you use Smart Lock, please tell us whether a trusted device or place keeps the phone unlocked.
-- **Clock seconds:** no wrong minute for a moment when the minute changes, and no refresh while the screen is off.
-- Fixes for moving from the old apps, for removing the module and for the experimental Google map. See the [changelog](CHANGELOG.md).
+- **XGoogle:** Unified Google Photos unlimited backup and device spoofing with per-feature toggles, folder backup support, Android 15–17 compatibility, and 11 languages; added a dedicated "Hey Google" hardware DSP toggle with reliable boot detection and foreground-safe refresh; fixed Gemini non-image file uploads on CN HyperOS; fixed Google Wallet lock-screen unlock flow, Passkey compatibility (#3), power-key Wallet on CN HyperOS 3 (#2), and LSPosed 2.x parasitic manager launching.
+- **XSecurity & XAod:** Added Backup Calling (Cross-SIM Wi-Fi Calling, off by default), Anti-Peep privacy protection, Live Network Speed indicator, Bubbles for all apps, 2-column plain sidebar with 2×2 quick tools, 3D home screen cube effect, and live Video toolbox heads-up switching; improved Lock Screen Kits, Core Patch toggles, Daily Data Limit reset handling, and Always-on Display darkness timeout preservation.
+- **XNotify:** Applied extra action-button spacing only to floating pop-up notifications, padded the inline reply box, and removed empty collapsed thumbnail strips (#1); secured local-network icon sync with authenticated tokens and package filtering, and improved Super Island charging power, music spectrum, particle clear, inline reply, and HyperOS Settings stability.
+- **XApps & Module:** Eliminated all runtime bind-mounts in live game whitelist syncing, tightened internal provider and APK signature checks, improved backup/restore across rotation and per-switch rollback tracking, and added optional custom release signing support.
 
-## Earlier
-
-- **1.0.4:** seconds on the status bar clock, Extend Unlock (Smart Lock), experimental Google map in Find Device. All off by default.
-- **1.0.2:** Find Device fix (see below), Google Lens button in the camera, hide the home screen icon, remove the high volume warning, short notification vibration.
+See the full [changelog](CHANGELOG.md).
 
 ## Find Device (Xiaomi Find Device fix)
 
-Find your device with its street address, usually in 5-10 seconds, from **[i.mi.com/find](https://i.mi.com/find)** or your other Xiaomi devices. Works worldwide, including where stock Find Device shows "Unknown location". The switch is at the very top of XSecurity and is on by default.
+Find your device with its street address, usually in 5–10 seconds, from **[i.mi.com/find](https://i.mi.com/find)** or your other Xiaomi devices. Works worldwide, including where stock Find Device shows "Unknown location". The switch is at the very top of XSecurity and is on by default.
 
 - **Real address on the server:** the device's report now carries its street address, so the website and your other devices show it even while the app is closed.
 - **Right location:** correct on devices without GPS too, such as tablets.
@@ -39,23 +37,23 @@ Find your device with its street address, usually in 5-10 seconds, from **[i.mi.
 - **Route:** opens Google Maps directly. Without Google Maps, it asks which map app to open.
 - **Google map (experimental, separate switch, off by default):** the map inside Find Device shows Google's map, without Baidu's labels and logo. It uses an unofficial Google address; if Google can't be reached, Baidu's map comes back.
 
-The map inside the app is still Xiaomi's Baidu map. A device needs internet to send a new location, and Find Device must be on with your Xiaomi account. The address comes from the phone's geocoding service and goes to Xiaomi with the location it already reports. A tablet without GPS uses Wi-Fi location, so 10-30 m of drift is normal.
+The map inside the app is still Xiaomi's Baidu map. A device needs internet to send a new location, and Find Device must be on with your Xiaomi account. The address comes from the phone's geocoding service and goes to Xiaomi with the location it already reports. A tablet without GPS uses Wi-Fi location, so 10–30 m of drift is normal.
 
 ## Requirements
 
-- Xiaomi HyperOS China ROM, Android 15 or newer
-- Root: KernelSU / SukiSU (Magisk and APatch supported, untested)
-- LSPosed (API 102)
-- On newer KernelSU builds a mount module such as Hybrid Mount, for XGoogle's system parts
+- Xiaomi HyperOS (China & Global ROM, Android 15–17)
+- Root: KernelSU / SukiSU / Magisk / APatch
+- LSPosed 1.x / 2.x (API 102)
+- On newer KernelSU builds, a mount module such as Hybrid Mount for XGoogle's system parts
 - For XGoogle: the Google app from the Play Store
 
 ## Installation
 
-1. Download **XApps-x.y.zip** from the [latest release](https://github.com/Leekin2/XApps/releases/latest).
-2. Install it as a module in KernelSU / Magisk / APatch.
+1. Download **XApps-x.y.z.zip** from the [latest release](https://github.com/Leekin2/XApps/releases/latest).
+2. Install it as a module in KernelSU / SukiSU / Magisk / APatch.
 3. Reboot.
 
-That is all. The module installs the XApps app, enables it in LSPosed with its whole scope, and moves your settings over from the separate XGoogle, XSecurity and XNotify modules, which it then uninstalls.
+That is all. The module installs the XApps app, enables it in LSPosed with its whole scope, and moves your settings over from the separate XGoogle, XSecurity, XAod and XNotify modules, which it then retires.
 
 Only the APK installed? Enable XApps in LSPosed, tick the recommended apps, then install the root module from XApps → XGoogle.
 
@@ -67,7 +65,7 @@ Install the new zip over the old one (KernelSU shows updates itself), then reboo
 
 ## Removing
 
-Remove the **XApps** module in your root manager and reboot. The app goes with it, and the power key and navigation handle get their previous functions back.
+Remove the **XApps** module in your root manager and reboot. The app goes with it, and the power key, navigation handle, and restored system preferences go back to their previous values.
 
 ## License
 
@@ -77,33 +75,31 @@ AGPL-3.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Not affiliated with Xiaom
 
 ## Türkçe
 
-**XGoogle, XSecurity ve XNotify tek uygulama ve tek root modülünde, Xiaomi HyperOS Çin ROM'u için.**
+**XGoogle, XSecurity, XAod ve XNotify tek uygulama ve tek root modülünde, Xiaomi HyperOS için.**
 
-<p align="center"><img src="assets/xapps-overview-tr.jpg" alt="XApps 1.0.9 Özellikler" width="720"></p>
+<p align="center"><img src="assets/xapps-overview-tr.jpg" alt="XApps 1.0.9 Özellikler" width="680"></p>
 
 | Bölüm | Ne yapar |
 |---|---|
-| **XGoogle** | Güç tuşunda Google Asistan / Gemini, Daire Çizerek Arama, Hey Google, Lens, canlı çeviri, Wallet, Android Auto, GMS Çin kısıtlamasının kaldırılması ve dahası |
-| **XSecurity** | Güvenlik uygulaması kilitleri, Oyun Turbo ekstraları, pil sağlığı, VoLTE / VoNR simgeleri ve sistem ayarları |
-| **XNotify** | Telefon bildirimleri Xiaomi tablette ve her uygulamaya Xiaomi yanıt kutusu (eski XReply) |
+| **XGoogle** | Güç tuşunda Google Asistan / Gemini, Daire Çizerek Arama, ekran kapalı donanım DSP Hey Google, Google Fotoğraflar sınırsız yedekleme ve cihaz taklidi, Çin ROM'larında Gemini dosya yükleme, Lens, canlı çeviri, Wallet, Passkey, Android Auto, GMS Çin kısıtlamasının kaldırılması ve dahası |
+| **XSecurity** | Yedek Arama (Çift SIM VoWiFi), Gözetleme Koruması (Anti-Peep), Canlı Ağ Hızı göstergesi, tüm uygulamalar için Baloncuklar, hızlı araçlı 2 sütunlu sade kenar çubuğu, 3B ana ekran küpü, Güvenlik uygulaması kilitleri, Oyun Turbo ve canlı Qualcomm GPP Süper Çözünürlük / Kare Ekleme, Video araç kutusu ekstraları, Core Patch, pil sağlığı, VoLTE / VoNR simgeleri, Cihazı Bul düzeltmesi ve sistem ayarları |
+| **XAod** | Kilit ekranı cam kitleri (tarih, hava durumu, alarm, pil, UV, hava kalitesi, adım, kulaklık/cihaz pili) ve Her Zaman Açık Ekran (AOD) kontrolleri (gri tonlama, ay takvimi, tam ekran AOD, amiral gemisi efektleri, yanma önleyici kaydırma, kenar parlaması, akıllı AOD ve karanlıkta kapanma) |
+| **XNotify** | Süper Ada canlı şarj gücü ve müzik spektrum çubukları, Xiaomi tablete telefon bildirimleri, her uygulamaya Xiaomi satır içi yanıt kutusu, açılır bildirim aksiyon boşluğu ve yanıt kutusu kenar boşluğu, parçacık temizleme animasyonu |
 
 Her bölüm XApps ana ekranından açılıp kapanır. Kapalı bölüm hiç yüklenmez. Her bölümün kendi ayar ekranı vardır.
 
-### 1.0.5'te yeni
+### 1.0.9'da yeni
 
-- **Ekran kapalıyken video sesi:** XSecurity'de yeni bir anahtar, varsayılan kapalı. Video araç kutusundaki "Ekran kapalıyken video sesi" kısayolunu Global ROM'da ve Xiaomi'nin gizlediği cihazlarda da gösterir; sistem desteklemiyorsa eklenmez.
-- **Genişletilmiş Kilit Açma (Smart Lock):** kilit ekranı güvenilir durumu artık doğrudan Android'den alıyor. Smart Lock kullanıyorsanız, güvenilir cihaz veya yerde telefonun kilitsiz kalıp kalmadığını bize bildirin.
-- **Saatte saniye:** dakika değişirken bir an yanlış dakika görünmez, ekran kapalıyken saat yenilenmez.
-- Eski uygulamalardan geçiş, modülü kaldırma ve deneysel Google haritası için düzeltmeler. Ayrıntılar [değişiklik notunda](CHANGELOG.md).
+- **XGoogle:** Google Fotoğraflar sınırsız yedekleme ve cihaz taklidi özellik bazlı anahtarlar, klasör yedekleme, Android 15–17 uyumluluğu ve 11 dil desteğiyle birleştirildi; kararlı açılış algılamalı ve aktif oturumları kesmeyen "Hey Google" donanım DSP anahtarı eklendi; Çin HyperOS'ta Gemini'ye resim dışı dosya yükleme sorunu çözüldü; kilit ekranı Google Wallet akışı, Passkey uyumluluğu (#3), Çin HyperOS 3'te güç tuşuyla Wallet (#2) ve LSPosed 2.x parazit yöneticisi açılışı düzeltildi.
+- **XSecurity ve XAod:** Yedek Arama (Çift SIM VoWiFi, varsayılan kapalı), Gözetleme Koruması (Anti-Peep), Canlı Ağ Hızı göstergesi, tüm uygulamalar için Baloncuklar, 2×2 hızlı araçlı 2 sütunlu sade kenar çubuğu, 3B ana ekran küpü ve canlı Video araç kutusu üst bildirim geçişi eklendi; kilit ekranı kitleri, Core Patch anahtarları, Günlük Veri Limiti sıfırlama ve AOD karanlıkta kapanma süresi iyileştirildi.
+- **XNotify:** Ekstra aksiyon düğmesi boşluğu artık yalnızca açılır (yüzen) bildirimlere uygulanıyor, satır içi yanıt kutusuna kenar boşluğu eklendi ve daraltılmış bildirimlerdeki boş küçük resim şeritleri kaldırıldı (#1); yerel ağ simge aktarımı kimlik doğrulamalı belirteç ve paket filtresiyle güvenceye alındı, Süper Ada şarj gücü, müzik spektrumu, parçacık temizleme, satır içi yanıt ve HyperOS Ayarlar kararlılığı iyileştirildi.
+- **XApps ve Modül:** Canlı oyun beyaz listesi eşitlemesindeki tüm çalışma zamanı bind-mount işlemleri kaldırıldı, modül içi sağlayıcı ve APK imza doğrulaması sıkılaştırıldı, döndürmede ayar geri yükleme, anahtar bazlı geri alma takibi ve isteğe bağlı özel sürüm imzalama desteği eklendi.
 
-### Önceki sürümler
-
-- **1.0.4:** durum çubuğu saatinde saniye, Genişletilmiş Kilit Açma (Smart Lock), Cihazı Bul'da deneysel Google haritası. Hepsi varsayılan kapalı.
-- **1.0.2:** Cihazı Bul düzeltmesi (aşağıda), kamerada Google Lens düğmesi, ana ekran simgesini gizleme, yüksek ses uyarısını kaldırma, kısa bildirim titreşimi.
+Tüm ayrıntılar için [değişiklik notuna](CHANGELOG.md) bakın.
 
 ### Cihazı Bul (Xiaomi Cihazı Bul düzeltmesi)
 
-Cihazınızı **[i.mi.com/find](https://i.mi.com/find)** adresinden veya diğer Xiaomi cihazlarınızdan genelde 5-10 saniyede, açık adresiyle bulun. Dünyanın her yerinde çalışır, normal Cihazı Bul'un "Bilinmeyen konum" gösterdiği yerlerde de. Anahtar XSecurity'nin en üstünde ve varsayılan olarak açık.
+Cihazınızı **[i.mi.com/find](https://i.mi.com/find)** adresinden veya diğer Xiaomi cihazlarınızdan genelde 5–10 saniyede, açık adresiyle bulun. Dünyanın her yerinde çalışır, normal Cihazı Bul'un "Bilinmeyen konum" gösterdiği yerlerde de. Anahtar XSecurity'nin en üstünde ve varsayılan olarak açık.
 
 - **Sunucuda gerçek adres:** cihazın raporu artık açık adresi de taşıyor. Uygulama kapalıyken bile site ve diğer cihazlarınız adresi gösterir.
 - **Doğru konum:** tablet gibi GPS'i olmayan cihazlarda da konum doğru çıkar.
@@ -112,23 +108,23 @@ Cihazınızı **[i.mi.com/find](https://i.mi.com/find)** adresinden veya diğer 
 - **Rota:** doğrudan Google Haritalar'ı açar. Google Haritalar yoksa hangi harita uygulamasının açılacağını sorar.
 - **Google haritası (deneysel, ayrı anahtar, varsayılan kapalı):** Cihazı Bul'un içindeki harita, Baidu'nun yazıları ve logosu olmadan Google haritasını gösterir. Resmî olmayan bir Google adresi kullanır; Google'a ulaşılamazsa Baidu haritası geri gelir.
 
-Uygulamanın içindeki harita yine Xiaomi'nin Baidu haritasıdır. Yeni konum göndermek için cihazda internet gerekir, Cihazı Bul da Xiaomi hesabınızla açık olmalıdır. Adres telefonun adres hizmetinden alınır ve zaten bildirilen konumla birlikte Xiaomi'ye gider. GPS'i olmayan tablet Wi-Fi konumu kullanır, 10-30 metre sapma normaldir.
+Uygulamanın içindeki harita yine Xiaomi'nin Baidu haritasıdır. Yeni konum göndermek için cihazda internet gerekir, Cihazı Bul da Xiaomi hesabınızla açık olmalıdır. Adres telefonun adres hizmetinden alınır ve zaten bildirilen konumla birlikte Xiaomi'ye gider. GPS'i olmayan tablet Wi-Fi konumu kullanır, 10–30 metre sapma normaldir.
 
 ### Gereksinimler
 
-- Xiaomi HyperOS Çin ROM'u, Android 15 veya üstü
-- Root: KernelSU / SukiSU (Magisk ve APatch destekli, denenmedi)
-- LSPosed (API 102)
+- Xiaomi HyperOS (Çin ve Global ROM, Android 15–17)
+- Root: KernelSU / SukiSU / Magisk / APatch
+- LSPosed 1.x / 2.x (API 102)
 - Yeni KernelSU sürümlerinde XGoogle'ın sistem parçaları için Hybrid Mount gibi bir mount modülü
 - XGoogle için Play Store'dan Google uygulaması
 
 ### Kurulum
 
-1. [Son sürümden](https://github.com/Leekin2/XApps/releases/latest) **XApps-x.y.zip** dosyasını indirin.
-2. KernelSU / Magisk / APatch'te modül olarak kurun.
+1. [Son sürümden](https://github.com/Leekin2/XApps/releases/latest) **XApps-x.y.z.zip** dosyasını indirin.
+2. KernelSU / SukiSU / Magisk / APatch'te modül olarak kurun.
 3. Yeniden başlatın.
 
-Bu kadar. Modül XApps uygulamasını kurar, LSPosed'da kapsamıyla birlikte etkinleştirir, ayrı XGoogle, XSecurity ve XNotify modüllerinizin ayarlarını taşır ve onları kaldırır.
+Bu kadar. Modül XApps uygulamasını kurar, LSPosed'da kapsamıyla birlikte etkinleştirir, ayrı XGoogle, XSecurity, XAod ve XNotify modüllerinizin ayarlarını taşır ve onları devreden çıkarır.
 
 Sadece APK mı kurdunuz? XApps'i LSPosed'da etkinleştirip önerilen uygulamaları işaretleyin, sonra root modülünü XApps → XGoogle'dan kurun.
 
@@ -140,7 +136,7 @@ Yeni zip'i eskisinin üzerine kurun (KernelSU güncellemeyi kendisi gösterir) v
 
 ### Kaldırma
 
-Root yöneticisinde **XApps** modülünü kaldırıp yeniden başlatın. Uygulama da kaldırılır; güç tuşu ve gezinme çubuğu eski işlevlerine döner.
+Root yöneticisinde **XApps** modülünü kaldırıp yeniden başlatın. Uygulama da kaldırılır; güç tuşu, gezinme çubuğu ve sistem tercihleri önceki değerlerine döner.
 
 ### Lisans
 
