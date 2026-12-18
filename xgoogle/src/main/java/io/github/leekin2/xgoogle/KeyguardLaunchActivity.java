@@ -27,6 +27,7 @@ public final class KeyguardLaunchActivity extends Activity {
     private static final String SHOW_WALLET = "io.github.leekin2.xgoogle.SHOW_WALLET";
     private static final int PER_USER_RANGE = 100_000;
     private static final Set<String> TRUSTED_CALLER_PACKAGES = Set.of(
+            "android",
             "com.android.systemui",
             "com.miui.aod",
             "com.miui.home",
@@ -43,7 +44,7 @@ public final class KeyguardLaunchActivity extends Activity {
         KeyguardManager keyguard = getSystemService(KeyguardManager.class);
         if (keyguard == null || !keyguard.isKeyguardLocked()) { open(target); return; }
         // Gemini's panel shows over the lock screen, as after "Hey Google"; so do the Home controls.
-        if (SHOW_ASSISTANT.equals(target.getAction())) { showAssistant(); return; }
+        if (SHOW_ASSISTANT.equals(target.getAction())) { showAssistant(keyguard); return; }
         if (SHOW_HOME_CONTROLS.equals(target.getAction())) { showHomeControls(keyguard); return; }
         // Lens shows over the lock screen (XGoogle marks it in the Google app), like a camera.
         if (Intent.ACTION_VIEW.equals(target.getAction())) {
@@ -63,7 +64,7 @@ public final class KeyguardLaunchActivity extends Activity {
             return;
         }
         keyguard.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
-            @Override public void onDismissSucceeded() { open(target); }
+            @Override public void onDismissSucceeded() { if (!isFinishing() && !isDestroyed()) open(target); }
             @Override public void onDismissCancelled() { finish(); }
             @Override public void onDismissError() { finish(); }
         });
@@ -114,20 +115,38 @@ public final class KeyguardLaunchActivity extends Activity {
      * that session, so ask XGoogle's SystemUI hook. Without it, open the Gemini app (or the Google
      * app's assistant screen when Gemini is not installed).
      */
-    private void showAssistant() {
+    private void showAssistant(KeyguardManager keyguard) {
         Intent ask = new Intent(SHOW_ASSISTANT).setPackage("com.android.systemui");
-        sendOrderedBroadcast(ask, null, new android.content.BroadcastReceiver() {
-            @Override public void onReceive(android.content.Context context, Intent intent) {
-                if (isFinishing() || isDestroyed()) return;
-                if (getResultCode() != 1) {
+        try {
+            sendOrderedBroadcast(ask, null, new android.content.BroadcastReceiver() {
+                @Override public void onReceive(android.content.Context context, Intent intent) {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (getResultCode() == 1) { finish(); return; }
                     Intent gemini = getPackageManager().getLaunchIntentForPackage("com.google.android.apps.bard");
                     Intent app = gemini != null ? gemini : new Intent(Intent.ACTION_ASSIST).setPackage(GOOGLE);
-                    try { startActivity(app.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
-                    catch (Exception e) { Log.w("XGoogle", "Assistant unavailable", e); }
+                    if (keyguard != null && keyguard.isKeyguardLocked()) {
+                        keyguard.requestDismissKeyguard(KeyguardLaunchActivity.this, new KeyguardManager.KeyguardDismissCallback() {
+                            @Override public void onDismissSucceeded() {
+                                if (!isFinishing() && !isDestroyed()) openAssistantFallback(app);
+                            }
+                            @Override public void onDismissCancelled() { finish(); }
+                            @Override public void onDismissError() { finish(); }
+                        });
+                        return;
+                    }
+                    openAssistantFallback(app);
                 }
-                finish();
-            }
-        }, null, 0, null, null);
+            }, null, 0, null, null);
+        } catch (Throwable failure) {
+            Log.w("XGoogle", "Assistant broadcast failed", failure);
+            finish();
+        }
+    }
+
+    private void openAssistantFallback(Intent app) {
+        try { startActivity(app.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+        catch (Exception e) { Log.w("XGoogle", "Assistant unavailable", e); }
+        finish();
     }
 
     /**
@@ -136,20 +155,25 @@ public final class KeyguardLaunchActivity extends Activity {
      * the lock.
      */
     private void showHomeControls(KeyguardManager keyguard) {
-        sendOrderedBroadcast(new Intent(SHOW_HOME_CONTROLS).setPackage("com.android.systemui"), null,
-                new android.content.BroadcastReceiver() {
-            @Override public void onReceive(android.content.Context context, Intent intent) {
-                if (isFinishing() || isDestroyed()) return;
-                if (getResultCode() == 1) { finish(); return; }
-                Intent app = getPackageManager().getLaunchIntentForPackage(HOME);
-                if (app == null) { finish(); return; }
-                keyguard.requestDismissKeyguard(KeyguardLaunchActivity.this, new KeyguardManager.KeyguardDismissCallback() {
-                    @Override public void onDismissSucceeded() { if (!isFinishing() && !isDestroyed()) open(app); }
-                    @Override public void onDismissCancelled() { finish(); }
-                    @Override public void onDismissError() { finish(); }
-                });
-            }
-        }, null, 0, null, null);
+        try {
+            sendOrderedBroadcast(new Intent(SHOW_HOME_CONTROLS).setPackage("com.android.systemui"), null,
+                    new android.content.BroadcastReceiver() {
+                @Override public void onReceive(android.content.Context context, Intent intent) {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (getResultCode() == 1) { finish(); return; }
+                    Intent app = getPackageManager().getLaunchIntentForPackage(HOME);
+                    if (app == null) { finish(); return; }
+                    keyguard.requestDismissKeyguard(KeyguardLaunchActivity.this, new KeyguardManager.KeyguardDismissCallback() {
+                        @Override public void onDismissSucceeded() { if (!isFinishing() && !isDestroyed()) open(app); }
+                        @Override public void onDismissCancelled() { finish(); }
+                        @Override public void onDismissError() { finish(); }
+                    });
+                }
+            }, null, 0, null, null);
+        } catch (Throwable failure) {
+            Log.w("XGoogle", "Home controls broadcast failed", failure);
+            finish();
+        }
     }
 
     /**
@@ -157,14 +181,19 @@ public final class KeyguardLaunchActivity extends Activity {
      * first to avoid HyperOS's chain-start prompt, falling back to direct startActivity.
      */
     private void showWalletUnlocked(Intent wallet) {
-        sendOrderedBroadcast(new Intent(SHOW_WALLET).setPackage("com.android.systemui"), null,
-                new android.content.BroadcastReceiver() {
-            @Override public void onReceive(android.content.Context context, Intent intent) {
-                if (isFinishing() || isDestroyed()) return;
-                if (getResultCode() == 1) { finish(); return; }
-                open(wallet);
-            }
-        }, null, 0, null, null);
+        try {
+            sendOrderedBroadcast(new Intent(SHOW_WALLET).setPackage("com.android.systemui"), null,
+                    new android.content.BroadcastReceiver() {
+                @Override public void onReceive(android.content.Context context, Intent intent) {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (getResultCode() == 1) { finish(); return; }
+                    open(wallet);
+                }
+            }, null, 0, null, null);
+        } catch (Throwable failure) {
+            Log.w("XGoogle", "Wallet broadcast failed", failure);
+            open(wallet);
+        }
     }
 
     private Intent target(Uri data) {
@@ -179,7 +208,7 @@ public final class KeyguardLaunchActivity extends Activity {
     }
 
     private void open(Intent target) {
-        if (SHOW_ASSISTANT.equals(target.getAction())) { showAssistant(); return; }
+        if (SHOW_ASSISTANT.equals(target.getAction())) { showAssistant(null); return; }
         if (SHOW_HOME_CONTROLS.equals(target.getAction())) {
             Intent app = getPackageManager().getLaunchIntentForPackage(HOME);
             if (app == null) { finish(); return; }

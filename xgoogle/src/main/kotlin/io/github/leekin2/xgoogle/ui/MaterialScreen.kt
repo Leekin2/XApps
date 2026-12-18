@@ -28,8 +28,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.foundation.border
 import androidx.compose.material.icons.rounded.BlurOn
+import androidx.compose.material.icons.rounded.BrightnessAuto
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.ui.draw.clip
 import top.yukonga.miuix.kmp.blur.BlendColorEntry
 import top.yukonga.miuix.kmp.blur.BlurColors
@@ -52,8 +56,8 @@ import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.luminance
@@ -104,6 +108,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -114,6 +119,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -121,6 +127,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.leekin2.xgoogle.BuildConfig
 import io.github.leekin2.xgoogle.FeaturePolicy
@@ -144,15 +151,30 @@ fun MaterialScreen(
     onRestore: () -> Unit,
     onEarthquake: () -> Unit,
     onGoogleMount: (Boolean) -> Unit,
+    onBack: () -> Unit,
     /** Kept by the caller, so switching between the two looks stays on the same tab. */
     tab: Int,
     onTab: (Int) -> Unit
 ) {
     val t = textsFor(LocalContext.current, state.language)
+    val isWideScreen = LocalConfiguration.current.screenWidthDp >= 600
+    val contentWidth = if (isWideScreen) Modifier.widthIn(max = 720.dp).fillMaxWidth() else Modifier.fillMaxWidth()
     val bar = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
+    LaunchedEffect(tab) {
+        bar.state.heightOffset = 0f
+        bar.state.contentOffset = 0f
+    }
     // Frosted bar: the list is recorded as a backdrop and blurred behind the floating bar.
-    val backdrop = rememberLayerBackdrop()
     val background = MaterialTheme.colorScheme.surfaceContainer
+    val backdrop = rememberLayerBackdrop(backgroundColor = background)
+    // Preserve expandable section states across tab switches.
+    var circleOpen by rememberSaveable { mutableStateOf(false) }
+    var lensOpen by rememberSaveable { mutableStateOf(false) }
+    var lockOpen by rememberSaveable { mutableStateOf(false) }
+    var gmsOpen by rememberSaveable { mutableStateOf(false) }
+    var unsupportedOpen by rememberSaveable { mutableStateOf(false) }
+    val homeScroll = rememberScrollState()
+    val settingsScroll = rememberScrollState()
     Scaffold(
         modifier = Modifier.nestedScroll(bar.nestedScrollConnection),
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
@@ -161,6 +183,11 @@ fun MaterialScreen(
             LargeFlexibleTopAppBar(
                 title = { Text(if (tab == 0) "XGoogle" else t.tabSettings) },
                 subtitle = { Text(if (tab == 0) t.subtitle else "XGoogle") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, t.tabHome)
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surfaceContainer,
                     scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -170,16 +197,23 @@ fun MaterialScreen(
         }
     ) { padding ->
         Box(Modifier.fillMaxSize()) {
-            // Switching tabs starts the new tab at its top.
-            key(tab) {
-                Column(Modifier.padding(padding)
-                    .then(if (state.look.blur) Modifier.layerBackdrop(backdrop).background(background) else Modifier)
-                    .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+            Column(Modifier.fillMaxSize().padding(padding)
+                .then(if (state.look.blur) Modifier.layerBackdrop(backdrop) else Modifier)
+                .verticalScroll(if (tab == 0) homeScroll else settingsScroll),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(contentWidth.padding(horizontal = 16.dp)) {
                     Spacer(Modifier.height(12.dp))
-                    if (tab == 0) HomeTab(state, t, onSetting, onAssistant, onStatus, onRestartApps, onRestore, onEarthquake, onGoogleMount)
+                    if (tab == 0) HomeTab(
+                        state, t, onSetting, onAssistant, onStatus, onRestartApps, onRestore, onEarthquake, onGoogleMount,
+                        circleOpen, { circleOpen = it },
+                        lensOpen, { lensOpen = it },
+                        lockOpen, { lockOpen = it },
+                        gmsOpen, { gmsOpen = it },
+                        unsupportedOpen, { unsupportedOpen = it },
+                    )
                     else SettingsTab(state, t, onIconVisibility, onAbout, onTelegram, onLanguage, onLook, onCheckUpdates, onSupport)
                     // Room for the floating bar.
-                    Spacer(Modifier.height(112.dp))
+                    Spacer(Modifier.height(128.dp))
                 }
             }
             FloatingTabs(t, tab, onTab, if (state.look.blur) backdrop else null, Modifier.align(Alignment.BottomCenter))
@@ -208,7 +242,7 @@ private fun FloatingTabs(t: Texts, selected: Int, onSelect: (Int) -> Unit, backd
                     Row(Modifier.padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(icon, null, Modifier.size(22.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text(label, style = MaterialTheme.typography.labelLarge)
+                        Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -269,8 +303,27 @@ private fun StatusCard(state: XGoogleState, t: Texts, onClick: () -> Unit) {
 }
 
 @Composable
-private fun HomeTab(state: XGoogleState, t: Texts, onSetting: (String, Boolean) -> Unit, onAssistant: () -> Unit,
-    onStatus: () -> Unit, onRestartApps: () -> Unit, onRestore: () -> Unit, onEarthquake: () -> Unit, onGoogleMount: (Boolean) -> Unit) {
+private fun HomeTab(
+    state: XGoogleState,
+    t: Texts,
+    onSetting: (String, Boolean) -> Unit,
+    onAssistant: () -> Unit,
+    onStatus: () -> Unit,
+    onRestartApps: () -> Unit,
+    onRestore: () -> Unit,
+    onEarthquake: () -> Unit,
+    onGoogleMount: (Boolean) -> Unit,
+    circleOpen: Boolean,
+    onCircleOpen: (Boolean) -> Unit,
+    lensOpen: Boolean,
+    onLensOpen: (Boolean) -> Unit,
+    lockOpen: Boolean,
+    onLockOpen: (Boolean) -> Unit,
+    gmsOpen: Boolean,
+    onGmsOpen: (Boolean) -> Unit,
+    unsupportedOpen: Boolean,
+    onUnsupportedOpen: (Boolean) -> Unit,
+) {
     StatusCard(state, t, onStatus)
     // While connecting, show the cached switches as usable; taps wait for the connection.
     val available = state.connected || state.loading
@@ -281,7 +334,7 @@ private fun HomeTab(state: XGoogleState, t: Texts, onSetting: (String, Boolean) 
         is AssistantInfo.App -> t.assistantCurrent(info.label)
     }
     Group(t.groupAssistant) {
-        val showDsp = state.features[FeaturePolicy.HEY_GOOGLE] == true && state.companion.installed
+        val showDsp = state.isSupported(FeaturePolicy.HEY_GOOGLE_DSP) && state.features[FeaturePolicy.HEY_GOOGLE] == true && state.companion.installed
         val assistantCount = 3 + (if (showDsp) 1 else 0) + (if (state.googleMountEnabled != null) 1 else 0)
         var row = 0
         SettingRow(row++, assistantCount, Icons.Rounded.RecordVoiceOver, t.defaultAssistant, assistant, onClick = onAssistant)
@@ -303,12 +356,12 @@ private fun HomeTab(state: XGoogleState, t: Texts, onSetting: (String, Boolean) 
     }
     Group(t.groupSearch) {
         // Circle to Search's own options fold under it, so the list stays short.
-        var circleOpen by rememberSaveable { mutableStateOf(false) }
-        var lensOpen by rememberSaveable { mutableStateOf(false) }
-        val extra = if (circleOpen) 5 else 0
+        val showCircleVibrate = state.isSupported(FeaturePolicy.CIRCLE_VIBRATE)
+        val circleChildCount = 4 + if (showCircleVibrate) 1 else 0
+        val extra = if (circleOpen) circleChildCount else 0
         val count = 2 + extra + if (lensOpen) 1 else 0
         val circleOn = state.features[FeaturePolicy.NAVIGATION] == true
-        SettingRow(0, count, Icons.Rounded.TouchApp, t.circle, t.circleSummary, { circleOpen = !circleOpen },
+        SettingRow(0, count, Icons.Rounded.TouchApp, t.circle, t.circleSummary, { onCircleOpen(!circleOpen) },
             modifier = Modifier.semantics { stateDescription = if (circleOn) t.switchOn else t.switchOff }) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val turn by animateFloatAsState(if (circleOpen) 180f else 0f, label = "circleOptions")
@@ -318,27 +371,30 @@ private fun HomeTab(state: XGoogleState, t: Texts, onSetting: (String, Boolean) 
         }
         AnimatedVisibility(circleOpen, enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(), exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                ToggleRow(t, 1, count, Icons.Rounded.Translate, t.liveTranslate, t.liveTranslateSummary,
+                var childRow = 1
+                ToggleRow(t, childRow++, count, Icons.Rounded.Translate, t.liveTranslate, t.liveTranslateSummary,
                     state.features[FeaturePolicy.LIVE_TRANSLATE] == true, available,
                     { onSetting(FeaturePolicy.LIVE_TRANSLATE, it) })
-                ToggleRow(t, 2, count, Icons.Rounded.Vibration, t.circleVibrate, t.circleVibrateSummary,
-                    state.features[FeaturePolicy.CIRCLE_VIBRATE] == true, available,
-                    { onSetting(FeaturePolicy.CIRCLE_VIBRATE, it) })
+                if (showCircleVibrate) {
+                    ToggleRow(t, childRow++, count, Icons.Rounded.Vibration, t.circleVibrate, t.circleVibrateSummary,
+                        state.features[FeaturePolicy.CIRCLE_VIBRATE] == true, available,
+                        { onSetting(FeaturePolicy.CIRCLE_VIBRATE, it) })
+                }
                 // Each gesture picks Circle to Search (on) or the XiaoAi function set in the system (off).
-                ToggleRow(t, 3, count, Icons.Rounded.PanTool, t.circleLongPress, if (state.features[FeaturePolicy.CIRCLE_LONG_PRESS] == true) t.circleLongPressOn else t.circleLongPressOff,
+                ToggleRow(t, childRow++, count, Icons.Rounded.PanTool, t.circleLongPress, if (state.features[FeaturePolicy.CIRCLE_LONG_PRESS] == true) t.circleLongPressOn else t.circleLongPressOff,
                     state.features[FeaturePolicy.CIRCLE_LONG_PRESS] == true, available && circleOn,
                     { onSetting(FeaturePolicy.CIRCLE_LONG_PRESS, it) })
-                ToggleRow(t, 4, count, Icons.Rounded.Swipe, t.circleSideHold, if (state.features[FeaturePolicy.CIRCLE_SIDE_HOLD] == true) t.circleSideHoldOn else t.circleSideHoldOff,
+                ToggleRow(t, childRow++, count, Icons.Rounded.Swipe, t.circleSideHold, if (state.features[FeaturePolicy.CIRCLE_SIDE_HOLD] == true) t.circleSideHoldOn else t.circleSideHoldOff,
                     state.features[FeaturePolicy.CIRCLE_SIDE_HOLD] == true, available && circleOn,
                     { onSetting(FeaturePolicy.CIRCLE_SIDE_HOLD, it) })
-                ToggleRow(t, 5, count, Icons.Rounded.Gesture, t.circleDoubleTap, if (state.features[FeaturePolicy.CIRCLE_DOUBLE_TAP] == true) t.circleDoubleTapOn else t.circleDoubleTapOff,
+                ToggleRow(t, childRow, count, Icons.Rounded.Gesture, t.circleDoubleTap, if (state.features[FeaturePolicy.CIRCLE_DOUBLE_TAP] == true) t.circleDoubleTapOn else t.circleDoubleTapOff,
                     state.features[FeaturePolicy.CIRCLE_DOUBLE_TAP] == true, available && circleOn,
                     { onSetting(FeaturePolicy.CIRCLE_DOUBLE_TAP, it) })
             }
         }
         // The camera's Lens folds under Lens.
         val lensOn = state.features[FeaturePolicy.LENS] == true
-        SettingRow(1 + extra, count, Icons.Rounded.CenterFocusStrong, t.lens, t.lensSummary, { lensOpen = !lensOpen },
+        SettingRow(1 + extra, count, Icons.Rounded.CenterFocusStrong, t.lens, t.lensSummary, { onLensOpen(!lensOpen) },
             modifier = Modifier.semantics { stateDescription = if (lensOn) t.switchOn else t.switchOff }) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val turn by animateFloatAsState(if (lensOpen) 180f else 0f, label = "lensOptions")
@@ -352,30 +408,33 @@ private fun HomeTab(state: XGoogleState, t: Texts, onSetting: (String, Boolean) 
         }
     }
     Group(t.groupLock) {
-        // The power-key Wallet folds under the lock screen shortcuts.
-        var lockOpen by rememberSaveable { mutableStateOf(false) }
-        val lockCount = if (lockOpen) 2 else 1
         val lockOn = state.features[FeaturePolicy.QUICK_ENTRIES] == true
-        SettingRow(0, lockCount, Icons.Rounded.DashboardCustomize, t.lockShortcuts, t.lockShortcutsSummary, { lockOpen = !lockOpen },
-            modifier = Modifier.semantics { stateDescription = if (lockOn) t.switchOn else t.switchOff }) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                val turn by animateFloatAsState(if (lockOpen) 180f else 0f, label = "lockOptions")
-                Icon(Icons.Rounded.ExpandMore, t.lockOptions, Modifier.padding(end = 8.dp).rotate(turn))
-                SettingSwitch(lockOn, available) { onSetting(FeaturePolicy.QUICK_ENTRIES, it) }
+        if (state.isSupported(FeaturePolicy.WALLET)) {
+            // The power-key Wallet folds under the lock screen shortcuts.
+            val lockCount = if (lockOpen) 2 else 1
+            SettingRow(0, lockCount, Icons.Rounded.DashboardCustomize, t.lockShortcuts, t.lockShortcutsSummary, { onLockOpen(!lockOpen) },
+                modifier = Modifier.semantics { stateDescription = if (lockOn) t.switchOn else t.switchOff }) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val turn by animateFloatAsState(if (lockOpen) 180f else 0f, label = "lockOptions")
+                    Icon(Icons.Rounded.ExpandMore, t.lockOptions, Modifier.padding(end = 8.dp).rotate(turn))
+                    SettingSwitch(lockOn, available) { onSetting(FeaturePolicy.QUICK_ENTRIES, it) }
+                }
             }
-        }
-        AnimatedVisibility(lockOpen, enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(), exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()) {
-            ToggleRow(t, 1, lockCount, Icons.Rounded.AccountBalanceWallet, t.wallet, t.walletSummary,
-                state.features[FeaturePolicy.WALLET] == true, available, { onSetting(FeaturePolicy.WALLET, it) })
+            AnimatedVisibility(lockOpen, enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(), exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()) {
+                ToggleRow(t, 1, lockCount, Icons.Rounded.AccountBalanceWallet, t.wallet, t.walletSummary,
+                    state.features[FeaturePolicy.WALLET] == true, available, { onSetting(FeaturePolicy.WALLET, it) })
+            }
+        } else {
+            ToggleRow(t, 0, 1, Icons.Rounded.DashboardCustomize, t.lockShortcuts, t.lockShortcutsSummaryNoWallet,
+                lockOn, available, { onSetting(FeaturePolicy.QUICK_ENTRIES, it) })
         }
     }
     Group(t.groupSystem) {
         // The Google features that need Play services fold under the GMS switch.
-        var gmsOpen by rememberSaveable { mutableStateOf(false) }
         val gmsExtra = if (gmsOpen) 6 else 0
-        val systemCount = 4 + gmsExtra
+        val systemCount = 5 + gmsExtra
         val gmsOn = state.features[FeaturePolicy.GMS] == true
-        SettingRow(0, systemCount, Icons.Rounded.LockOpen, t.gms, t.gmsSummary, { gmsOpen = !gmsOpen },
+        SettingRow(0, systemCount, Icons.Rounded.LockOpen, t.gms, t.gmsSummary, { onGmsOpen(!gmsOpen) },
             modifier = Modifier.semantics { stateDescription = if (gmsOn) t.switchOn else t.switchOff }) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val turn by animateFloatAsState(if (gmsOpen) 180f else 0f, label = "gmsOptions")
@@ -387,7 +446,16 @@ private fun HomeTab(state: XGoogleState, t: Texts, onSetting: (String, Boolean) 
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 ToggleRow(t, 1, systemCount, Icons.Rounded.Settings, t.googleEntry, t.googleEntrySummary,
                     state.features[FeaturePolicy.GOOGLE_ENTRY] == true, available, { onSetting(FeaturePolicy.GOOGLE_ENTRY, it) })
-                ToggleRow(t, 2, systemCount, Icons.Rounded.Timeline, t.timeline, t.timelineSummary + "\n" + t.integrityScopeNote,
+                val timelineSummary = buildString {
+                    append(t.timelineSummary)
+                    if (state.showTimelineNoGpsNote) {
+                        append('\n')
+                        append(t.timelineNoGpsNote)
+                    }
+                    append('\n')
+                    append(t.integrityScopeNote)
+                }
+                ToggleRow(t, 2, systemCount, Icons.Rounded.Timeline, t.timeline, timelineSummary,
                     state.features[FeaturePolicy.TIMELINE] == true, available, { onSetting(FeaturePolicy.TIMELINE, it) })
                 ToggleRow(t, 3, systemCount, Icons.Rounded.Key, t.passkey, t.passkeySummary,
                     state.features[FeaturePolicy.PASSKEY] == true, available, { onSetting(FeaturePolicy.PASSKEY, it) })
@@ -399,11 +467,48 @@ private fun HomeTab(state: XGoogleState, t: Texts, onSetting: (String, Boolean) 
                     state.features[FeaturePolicy.LOCATION] == true, available, { onSetting(FeaturePolicy.LOCATION, it) })
             }
         }
-        SettingRow(1 + gmsExtra, systemCount, Icons.Rounded.SettingsBackupRestore, t.restoreBackup, t.restoreBackupSummary,
+        ToggleRow(t, 1 + gmsExtra, systemCount, Icons.Rounded.RecordVoiceOver, t.googleTts, t.googleTtsSummary,
+            state.features[FeaturePolicy.GOOGLE_TTS] == true, available, { onSetting(FeaturePolicy.GOOGLE_TTS, it) })
+        SettingRow(2 + gmsExtra, systemCount, Icons.Rounded.SettingsBackupRestore, t.restoreBackup, t.restoreBackupSummary,
             onClick = onRestore, enabled = !state.restoreOpening)
-        SettingRow(2 + gmsExtra, systemCount, Icons.Rounded.Sensors, t.earthquake, t.earthquakeSummary, onClick = onEarthquake)
-        SettingRow(3 + gmsExtra, systemCount, Icons.Rounded.RestartAlt, t.restartApps, t.restartAppsSummary,
+        SettingRow(3 + gmsExtra, systemCount, Icons.Rounded.Sensors, t.earthquake, t.earthquakeSummary, onClick = onEarthquake)
+        SettingRow(4 + gmsExtra, systemCount, Icons.Rounded.RestartAlt, t.restartApps, t.restartAppsSummary,
             onClick = onRestartApps, enabled = state.connected && !state.restarting)
+    }
+    UnsupportedSectionMaterial(state.unsupportedEntries, t, unsupportedOpen, onUnsupportedOpen)
+}
+
+@Composable
+private fun UnsupportedSectionMaterial(
+    entries: List<Pair<String, String>>,
+    t: Texts,
+    open: Boolean,
+    onOpen: (Boolean) -> Unit,
+) {
+    if (entries.isEmpty()) return
+    val turn by animateFloatAsState(if (open) 180f else 0f, label = "unsupportedMaterial")
+    val totalRows = 1 + if (open) entries.size else 0
+    Column(Modifier.padding(top = 24.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        SettingRow(
+            index = 0,
+            count = totalRows,
+            icon = Icons.Rounded.Info,
+            title = t.unsupportedSectionTitle(entries.size),
+            summary = entries.joinToString(", ") { t.featureTitle(it.first) },
+            onClick = { onOpen(!open) },
+        ) {
+            Icon(Icons.Rounded.ExpandMore, null, Modifier.rotate(turn))
+        }
+        AnimatedVisibility(open,
+            enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
+            exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                entries.forEachIndexed { idx, (key, reasonCode) ->
+                    ToggleRow(t, idx + 1, totalRows, featureIcon(key), t.featureTitle(key),
+                        t.unsupportedReason(reasonCode), checked = false, enabled = false, onChange = {})
+                }
+            }
+        }
     }
 }
 
@@ -412,10 +517,11 @@ private fun SettingsTab(state: XGoogleState, t: Texts, onIconVisibility: (Boolea
     onTelegram: () -> Unit, onLanguage: (AppLanguage) -> Unit, onLook: (Look) -> Unit, onCheckUpdates: () -> Unit,
     onSupport: () -> Unit) {
     Group(t.groupLook) {
-        LanguageRow(0, 3, state.language, t, onLanguage)
-        ToggleRow(t, 1, 3, Icons.Rounded.Palette, t.hyperStyle, t.hyperStyleSummary,
+        LanguageRow(0, 4, state.language, t, onLanguage)
+        ThemeRowMaterial(1, 4, state.look, t, onLook)
+        ToggleRow(t, 2, 4, Icons.Rounded.Palette, t.hyperStyle, t.hyperStyleSummary,
             false, true, { onLook(state.look.copy(hyper = it)) })
-        ToggleRow(t, 2, 3, Icons.Rounded.BlurOn, t.blur, t.blurSummary,
+        ToggleRow(t, 3, 4, Icons.Rounded.BlurOn, t.blur, t.blurSummary,
             state.look.blur, true, { onLook(state.look.copy(blur = it)) })
     }
     Group(t.groupApp) {
@@ -431,6 +537,29 @@ private fun SettingsTab(state: XGoogleState, t: Texts, onIconVisibility: (Boolea
             state.iconHidden, true, onIconVisibility)
         SettingRow(3, 4, Icons.Rounded.Info, t.about, t.aboutSummary(BuildConfig.VERSION_NAME),
             onClick = onTelegram)
+    }
+}
+
+@Composable
+private fun ThemeRowMaterial(index: Int, count: Int, look: Look, t: Texts, onLook: (Look) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    val options = listOf(t.themeSystem, t.themeLight, t.themeDark)
+    val icon = when (look.theme) {
+        1 -> Icons.Rounded.LightMode
+        2 -> Icons.Rounded.DarkMode
+        else -> Icons.Rounded.BrightnessAuto
+    }
+    Box {
+        SettingRow(index, count, icon, t.theme, options.getOrElse(look.theme) { t.themeSystem }, onClick = { open = true })
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            options.forEachIndexed { optionIndex, label ->
+                DropdownMenuItem(
+                    text = { Text(label) },
+                    trailingIcon = if (optionIndex == look.theme) { { Icon(Icons.Rounded.Check, null) } } else null,
+                    onClick = { open = false; onLook(look.copy(theme = optionIndex)) }
+                )
+            }
+        }
     }
 }
 
@@ -476,9 +605,10 @@ private fun SettingRow(index: Int, count: Int, icon: ImageVector, title: String,
         onClick = onClick,
         verticalAlignment = Alignment.CenterVertically,
         leadingContent = {
-            Box(Modifier.size(40.dp).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f), CircleShape),
+            val iconAlpha = if (enabled) 1f else 0.38f
+            Box(Modifier.size(40.dp).background(MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 0.06f else 0.03f), CircleShape),
                 contentAlignment = Alignment.Center) {
-                Icon(icon, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Icon(icon, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = iconAlpha))
             }
         },
         trailingContent = trailing ?: { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null) },

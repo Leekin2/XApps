@@ -1,5 +1,7 @@
 package io.github.leekin2.xgoogle.ui
 
+import android.content.Context
+import io.github.leekin2.xapps.common.DeviceCapabilities
 import io.github.leekin2.xgoogle.FeaturePolicy
 
 enum class CompanionState(val installed: Boolean = false) {
@@ -32,11 +34,17 @@ sealed interface AssistantInfo {
  * How the settings screen looks. [hyper] picks the Miuix (HyperOS-style) screen; the other
  * options only apply to it. [theme]: 0 follows the system, 1 light, 2 dark.
  */
-data class Look(val hyper: Boolean = false, val theme: Int = 0, val monet: Boolean = false, val blur: Boolean = false)
+data class Look(val hyper: Boolean = true, val theme: Int = 0, val monet: Boolean = false, val blur: Boolean = false)
 
 data class XGoogleState(
     val connected: Boolean = false,
     val features: Map<String, Boolean> = featureKeys.associateWith(FeaturePolicy::defaultValue),
+    /** Unsupported feature key -> DeviceCapabilities.REASON_* code on this device. */
+    val unsupportedFeatures: Map<String, String> = emptyMap(),
+    /** Whether this device is detected as a tablet form-factor. */
+    val isTablet: Boolean = false,
+    /** Whether GPS/GNSS hardware is present on this device. */
+    val hasGps: Boolean = true,
     val busy: Boolean = false,
     /** Root restart of the scope apps is running. */
     val restarting: Boolean = false,
@@ -60,11 +68,33 @@ data class XGoogleState(
     /** True until the LSPosed service answers, so cached values are shown instead of defaults. */
     val loading: Boolean = true,
 ) {
+    fun isSupported(key: String): Boolean = key !in unsupportedFeatures
+
+    val supportedFeatureKeys: List<String>
+        get() = featureKeys.filter(::isSupported)
+
+    val enabledSupportedCount: Int
+        get() = supportedFeatureKeys.count { features[it] == true }
+
+    val showTimelineNoGpsNote: Boolean
+        get() = isTablet && !hasGps
+
+    val unsupportedEntries: List<Pair<String, String>>
+        get() = featureKeys.mapNotNull { key -> unsupportedFeatures[key]?.let { key to it } }
+
     companion object {
         val featureKeys = listOf(FeaturePolicy.HEY_GOOGLE, FeaturePolicy.HEY_GOOGLE_DSP, FeaturePolicy.GMS, FeaturePolicy.GOOGLE_ENTRY,
             FeaturePolicy.NAVIGATION, FeaturePolicy.LENS,
             FeaturePolicy.WALLET, FeaturePolicy.QUICK_ENTRIES, FeaturePolicy.LIVE_TRANSLATE,
             FeaturePolicy.CIRCLE_VIBRATE, FeaturePolicy.CAMERA_LENS,
-            FeaturePolicy.CIRCLE_LONG_PRESS, FeaturePolicy.CIRCLE_SIDE_HOLD, FeaturePolicy.CIRCLE_DOUBLE_TAP, FeaturePolicy.TIMELINE, FeaturePolicy.PASSKEY, FeaturePolicy.PHOTOS_UNLIMITED, FeaturePolicy.PHOTOS_DCIM, FeaturePolicy.POWER_KEY, FeaturePolicy.LOCATION)
+            FeaturePolicy.CIRCLE_LONG_PRESS, FeaturePolicy.CIRCLE_SIDE_HOLD, FeaturePolicy.CIRCLE_DOUBLE_TAP, FeaturePolicy.TIMELINE, FeaturePolicy.PASSKEY, FeaturePolicy.PHOTOS_UNLIMITED, FeaturePolicy.PHOTOS_DCIM, FeaturePolicy.POWER_KEY, FeaturePolicy.LOCATION, FeaturePolicy.GOOGLE_TTS)
+
+        fun detectUnsupportedFeatures(context: Context?): Map<String, String> = buildMap {
+            for (key in featureKeys) {
+                if (!DeviceCapabilities.isFeatureSupported(context, DeviceCapabilities.MODULE_XGOOGLE, key)) {
+                    put(key, DeviceCapabilities.unsupportedReasonCode(context, DeviceCapabilities.MODULE_XGOOGLE, key) ?: "")
+                }
+            }
+        }
     }
 }

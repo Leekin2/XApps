@@ -41,28 +41,49 @@ internal object AssistantShortcutReceiver {
     fun install() {
         val key = "assistant-shortcut-receiver"
         if (!installedHooks.add(key)) return
-        mainHandler.post {
-            runCatching {
-                val context = Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null) as Context
-                context.registerReceiver(object : BroadcastReceiver() {
-                    override fun onReceive(c: Context, intent: Intent) {
-                        resultCode = if (intent.action == CIRCLE_ACTION) circleToSearch(c) else if (showAssistant()) 1 else 0
-                    }
-                }, IntentFilter(ACTION).apply { addAction(CIRCLE_ACTION) }, PERMISSION, null, Context.RECEIVER_EXPORTED)
-            }.onFailure { installedHooks.remove(key); log("Assistant shortcut receiver unavailable", it) }
-        }
+        AssistantRuntime.runWithApplication(
+            handler = mainHandler,
+            action = { context ->
+                context.registerReceiver(
+                    object : BroadcastReceiver() {
+                        override fun onReceive(c: Context, intent: Intent) {
+                            resultCode = runCatching {
+                                when (intent.action) {
+                                    CIRCLE_ACTION -> circleToSearch(c)
+                                    ACTION -> if (showAssistant()) 1 else 0
+                                    else -> 0
+                                }
+                            }.onFailure { log("Assistant shortcut broadcast failed", it) }.getOrDefault(0)
+                        }
+                    },
+                    IntentFilter(ACTION).apply { addAction(CIRCLE_ACTION) },
+                    PERMISSION,
+                    null,
+                    Context.RECEIVER_EXPORTED,
+                )
+            },
+            onFailure = {
+                installedHooks.remove(key)
+                log("Assistant shortcut receiver unavailable", it)
+            },
+        )
     }
 
     private fun circleToSearch(context: Context): Int {
         if (!LspConfig.isAssistantNativeCircleEnabledXposed()) return 0
         runCatching {
             val statusBar = context.getSystemService("statusbar") ?: return@runCatching
-            val collapse = collapsePanelsMethod ?: statusBar.javaClass.getMethod("collapsePanels")
-                .also { collapsePanelsMethod = it }
+            val cached = collapsePanelsMethod
+            val collapse = if (cached != null && cached.declaringClass.isInstance(statusBar)) {
+                cached
+            } else {
+                statusBar.javaClass.getMethod("collapsePanels").also { collapsePanelsMethod = it }
+            }
             collapse.invoke(statusBar)
         }.onFailure { log("Control center not collapsed", it) }
         mainHandler.postDelayed({
-            ContextualSearchHooks.triggerCircleToSearch()
+            runCatching { ContextualSearchHooks.triggerCircleToSearch() }
+                .onFailure { log("Delayed Circle to Search trigger failed", it) }
         }, CIRCLE_DELAY_MS)
         return 1
     }
@@ -70,9 +91,17 @@ internal object AssistantShortcutReceiver {
     private fun showAssistant(): Boolean = runCatching {
         val binder = getServiceMethod.invoke(null, "voiceinteraction") as? IBinder ?: return@runCatching false
         val service = asVoiceServiceMethod.invoke(null, binder) ?: return@runCatching false
-        val show = showSessionMethod ?: service.javaClass.methods.first {
-            it.name == "showSessionForActiveService" && it.parameterTypes.size == 5
-        }.also { showSessionMethod = it }
+        val cached = showSessionMethod
+        val show = if (cached != null && cached.declaringClass.isInstance(service)) {
+            cached
+        } else {
+            service.javaClass.methods.first {
+                it.name == "showSessionForActiveService" &&
+                    it.parameterTypes.size == 5 &&
+                    it.parameterTypes[0] == Bundle::class.java &&
+                    it.parameterTypes[1] == Int::class.javaPrimitiveType
+            }.also { showSessionMethod = it }
+        }
         val args = Bundle().apply { putInt("invocation_type", 1) }
         show.invoke(service, args, SHOW_SOURCE_ASSIST_GESTURE, null, null, null) as? Boolean ?: true
     }.getOrElse { log("Assistant session not shown", it); false }

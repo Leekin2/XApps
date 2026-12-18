@@ -49,6 +49,7 @@ final class IconServer {
     private static final int MAX_ACTIVE_TOKENS = 4;
     private static final int MAX_WORKERS = 2;
     private static final int MAX_QUEUE = 4;
+    private static final int MAX_CONSECUTIVE_ACCEPT_ERRORS = 20;
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private static final class TokenEntry {
@@ -100,7 +101,8 @@ final class IconServer {
 
         ServerSocket created = null;
         try {
-            if (server != null && !server.isClosed() && !host.equals(boundHost)) {
+            boolean expired = server != null && (expiresAtNanos - System.nanoTime()) <= 0L;
+            if (server != null && (server.isClosed() || expired || !host.equals(boundHost))) {
                 closeQuietly(server);
                 server = null;
                 boundHost = null;
@@ -112,16 +114,18 @@ final class IconServer {
                 server = created;
                 boundHost = host;
                 ensureWorkers();
+                expiresAtNanos = System.nanoTime() + LIFETIME_NS;
                 ServerSocket current = server;
                 Thread accept = new Thread(() -> acceptLoop(current), "xnotify-icons");
                 accept.setDaemon(true);
                 accept.start();
                 created = null;
+            } else {
+                expiresAtNanos = System.nanoTime() + LIFETIME_NS;
             }
             payload = bytes;
             while (tokens.size() >= MAX_ACTIVE_TOKENS) tokens.removeFirst();
             tokens.addLast(new TokenEntry(newToken.getBytes(StandardCharsets.US_ASCII), macKey));
-            expiresAtNanos = System.nanoTime() + LIFETIME_NS;
             return host + ":" + server.getLocalPort() + "/" + newToken + "#" + macHex;
         } catch (Exception e) {
             closeQuietly(created);
@@ -175,19 +179,43 @@ final class IconServer {
         }
     }
 
+    private static void detachServerLocked(ServerSocket socket, ThreadPoolExecutor[] poolOut,
+            ScheduledThreadPoolExecutor[] wdOut) {
+        if (server == socket) {
+            server = null;
+            boundHost = null;
+            payload = null;
+            tokens.clear();
+            expiresAtNanos = 0L;
+            poolOut[0] = workers;
+            workers = null;
+            wdOut[0] = writeWatchdog;
+            writeWatchdog = null;
+        }
+    }
+
     private static void acceptLoop(ServerSocket socket) {
+        ThreadPoolExecutor[] poolToStop = new ThreadPoolExecutor[1];
+        ScheduledThreadPoolExecutor[] wdToStop = new ScheduledThreadPoolExecutor[1];
+        int consecutiveIoErrors = 0;
         try {
             while (!socket.isClosed()) {
                 long remainingMs;
                 synchronized (IconServer.class) {
                     if (server != socket) break;
                     long remainingNs = expiresAtNanos - System.nanoTime();
-                    if (remainingNs <= 0L) break;
+                    if (remainingNs <= 0L) {
+                        // Atomically detach before releasing the lock so serveOn() can never
+                        // reuse a socket that acceptLoop is about to close (eliminates TOCTOU).
+                        detachServerLocked(socket, poolToStop, wdToStop);
+                        break;
+                    }
                     remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNs));
                 }
                 try {
                     socket.setSoTimeout((int) Math.min(Integer.MAX_VALUE, remainingMs));
                     Socket client = socket.accept();
+                    consecutiveIoErrors = 0;
                     ExecutorService pool;
                     synchronized (IconServer.class) {
                         pool = server == socket ? workers : null;
@@ -202,30 +230,28 @@ final class IconServer {
                         closeQuietly(client);
                     }
                 } catch (SocketTimeoutException idle) {
+                    consecutiveIoErrors = 0;
                     // Re-check absolute deadline on the next iteration (serve() may have extended it).
                 } catch (IOException e) {
                     if (socket.isClosed()) break;
+                    consecutiveIoErrors++;
+                    if (consecutiveIoErrors >= MAX_CONSECUTIVE_ACCEPT_ERRORS) break;
+                    long backoffMs = Math.min(2_000L, 50L << Math.min(consecutiveIoErrors - 1, 5));
+                    try {
+                        Thread.sleep(backoffMs);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
                 } catch (Exception ignored) { }
             }
         } finally {
-            closeQuietly(socket);
             synchronized (IconServer.class) {
-                if (server == socket) {
-                    server = null;
-                    boundHost = null;
-                    payload = null;
-                    tokens.clear();
-                    expiresAtNanos = 0L;
-                    if (workers != null) {
-                        workers.shutdown();
-                        workers = null;
-                    }
-                    if (writeWatchdog != null) {
-                        writeWatchdog.shutdown();
-                        writeWatchdog = null;
-                    }
-                }
+                detachServerLocked(socket, poolToStop, wdToStop);
             }
+            closeQuietly(socket);
+            if (poolToStop[0] != null) poolToStop[0].shutdown();
+            if (wdToStop[0] != null) wdToStop[0].shutdown();
         }
     }
 
@@ -283,11 +309,16 @@ final class IconServer {
     /** Reads a single LF/CRLF-terminated line up to {@code maxBytes} within {@code deadlineNanos}; returns null if exceeded or empty. */
     private static byte[] readBoundedLine(Socket socket, InputStream in, int maxBytes, long deadlineNanos, int maxReadTimeoutMs) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream(64);
+        int lastTimeoutMs = -1;
         int b;
         while (true) {
-            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
-            if (remainingMs <= 0L) return null;
-            socket.setSoTimeout((int) Math.min(maxReadTimeoutMs, Math.max(1L, remainingMs)));
+            long remainingNs = deadlineNanos - System.nanoTime();
+            if (remainingNs <= 0L) return null;
+            int timeoutMs = (int) Math.min(maxReadTimeoutMs, Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNs)));
+            if (lastTimeoutMs < 0 || Math.abs(lastTimeoutMs - timeoutMs) >= 100 || timeoutMs < lastTimeoutMs && timeoutMs <= 100) {
+                socket.setSoTimeout(timeoutMs);
+                lastTimeoutMs = timeoutMs;
+            }
             b = in.read();
             if (b == -1 || b == '\n') break;
             if (buf.size() >= maxBytes) return null;

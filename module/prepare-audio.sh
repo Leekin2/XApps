@@ -10,7 +10,7 @@ done
 [ -n "$BB" ] || BB=$(command -v busybox 2>/dev/null || true)
 
 AWK_BIN=""
-if [ -n "$BB" ]; then
+if [ -n "$BB" ] && "$BB" awk 'BEGIN { exit 0 }' > /dev/null 2>&1; then
     AWK_BIN="$BB awk"
 elif command -v awk > /dev/null 2>&1; then
     AWK_BIN="awk"
@@ -18,6 +18,30 @@ fi
 if [ -z "$AWK_BIN" ]; then
     echo 'unsupported' > "$MODDIR/audio-state"
     exit 0
+fi
+
+# Cleanly skip with 'unsupported' when the platform explicitly reports no audio DSP / SoundTrigger.
+qspa_audio=$(getprop ro.boot.vendor.qspa.audio 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+hotword_ops=$(getprop ro.xapps.hotword_signal_ops 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+if [ "$qspa_audio" = "disabled" ] || [ "$hotword_ops" = "none" ]; then
+    echo 'unsupported' > "$MODDIR/audio-state"
+    fp=$(getprop ro.build.fingerprint 2>/dev/null | tr -d '\r')
+    [ -n "$fp" ] && printf '%s\n' "$fp" > "$MODDIR/audio-fp" 2>/dev/null
+    exit 0
+fi
+
+SHA256_BIN=""
+if command -v sha256sum > /dev/null 2>&1; then
+    SHA256_BIN="sha256sum"
+elif [ -n "$BB" ]; then
+    SHA256_BIN="$BB sha256sum"
+fi
+
+CMP_BIN=""
+if command -v cmp > /dev/null 2>&1; then
+    CMP_BIN="cmp"
+elif [ -n "$BB" ]; then
+    CMP_BIN="$BB cmp"
 fi
 
 # The installed copy of this module, else the xgoogle_companion module it replaced.
@@ -35,7 +59,7 @@ done
 # otherwise scan all sku_* directories so newer SoCs (e.g. Xiaomi 17 / canoe) are never missed.
 CANDIDATES=""
 add_candidate() {
-    [ -r "$1" ] || return 0
+    [ -f "$1" ] && [ -r "$1" ] || return 0
     case " $CANDIDATES " in
         *" $1 "*) return 0 ;;
     esac
@@ -47,27 +71,49 @@ for f in /odm/etc/resourcemanager*.xml /vendor/etc/resourcemanager*.xml /odm/etc
 done
 
 SKU_FOUND=0
-for prop in ro.board.platform ro.boot.product.vendor.sku ro.hardware.chipname; do
-    sku=$(getprop "$prop" 2>/dev/null | tr '[:upper:]' '[:lower:]')
-    [ -n "$sku" ] || continue
-    for dir in /odm/etc/audio/sku_"$sku"* /vendor/etc/audio/sku_"$sku"*; do
+ODM_FOUND=0
+VENDOR_FOUND=0
+for prop in ro.board.platform ro.boot.product.vendor.sku ro.hardware.chipname ro.boot.hardware.sku; do
+    sku=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    case "$sku" in
+        ""|*[!a-z0-9_.-]*) continue ;;
+    esac
+    for dir in /odm/etc/audio/sku_"$sku"* /odm/etc/audio/"$sku"*; do
         [ -d "$dir" ] || continue
         for f in "$dir"/resourcemanager*.xml; do
-            [ -r "$f" ] || continue
+            [ -f "$f" ] && [ -r "$f" ] || continue
             add_candidate "$f"
             SKU_FOUND=1
+            ODM_FOUND=1
+        done
+    done
+    for dir in /vendor/etc/audio/sku_"$sku"* /vendor/etc/audio/"$sku"*; do
+        [ -d "$dir" ] || continue
+        for f in "$dir"/resourcemanager*.xml; do
+            [ -f "$f" ] && [ -r "$f" ] || continue
+            add_candidate "$f"
+            SKU_FOUND=1
+            VENDOR_FOUND=1
         done
     done
 done
 
-if [ "$SKU_FOUND" = "0" ]; then
-    for f in /odm/etc/audio/*/resourcemanager*.xml /vendor/etc/audio/*/resourcemanager*.xml; do
+# Always ensure /odm/etc/audio and /vendor/etc/audio subdirectories are scanned independently when unmatched.
+if [ "$ODM_FOUND" = "0" ]; then
+    for f in /odm/etc/audio/*/resourcemanager*.xml; do
+        add_candidate "$f"
+    done
+fi
+if [ "$VENDOR_FOUND" = "0" ]; then
+    for f in /vendor/etc/audio/*/resourcemanager*.xml; do
         add_candidate "$f"
     done
 fi
 
 if [ -z "$CANDIDATES" ]; then
-    echo 'missing' > "$MODDIR/audio-state"
+    echo 'unsupported' > "$MODDIR/audio-state"
+    fp=$(getprop ro.build.fingerprint 2>/dev/null | tr -d '\r')
+    [ -n "$fp" ] && printf '%s\n' "$fp" > "$MODDIR/audio-fp" 2>/dev/null
     exit 0
 fi
 
@@ -96,6 +142,90 @@ copy_context() {
     chcon "$ctx" "$dst" 2>/dev/null || { [ -n "$BB" ] && "$BB" chcon "$ctx" "$dst" 2>/dev/null; }
 }
 
+files_equal() {
+    if [ -n "$CMP_BIN" ]; then
+        $CMP_BIN -s "$1" "$2" 2>/dev/null
+        return $?
+    fi
+    if [ -n "$SHA256_BIN" ]; then
+        _fe1=$($SHA256_BIN "$1" 2>/dev/null); _fe1=${_fe1%% *}
+        _fe2=$($SHA256_BIN "$2" 2>/dev/null); _fe2=${_fe2%% *}
+        [ -n "$_fe1" ] && [ "$_fe1" = "$_fe2" ]
+        return $?
+    fi
+    return 1
+}
+
+prune_empty_dirs() {
+    _ped_dir="$1"
+    _ped_stop="$2"
+    while [ -n "$_ped_dir" ] && [ "$_ped_dir" != "$_ped_stop" ] && [ "$_ped_dir" != "/" ]; do
+        rmdir "$_ped_dir" 2>/dev/null || break
+        _ped_next=${_ped_dir%/*}
+        [ "$_ped_next" = "$_ped_dir" ] && break
+        _ped_dir="$_ped_next"
+    done
+}
+
+# Evaluates a single board mixer_paths file plus optional static/dynamic overlays.
+# Returns "fix" only when va-mic-mono-lpi uses unwired MSM_DMIC (without SWR_MIC) AND
+# va-mic-dmic-lpi is genuinely wired to SWR_MIC (directly or via <path name="va-mic-dmic" />).
+check_mixer_lpi_dmic_pair() {
+    $AWK_BIN '
+        {
+            line = $0
+            while (in_comment) {
+                c_end = index(line, "-->")
+                if (c_end > 0) {
+                    line = substr(line, c_end + 3)
+                    in_comment = 0
+                } else {
+                    line = ""
+                    break
+                }
+            }
+            while ((c_start = index(line, "<!--")) > 0) {
+                c_end = index(substr(line, c_start + 4), "-->")
+                if (c_end > 0) {
+                    line = substr(line, 1, c_start - 1) substr(line, c_start + 4 + c_end + 2)
+                } else {
+                    line = substr(line, 1, c_start - 1)
+                    in_comment = 1
+                    break
+                }
+            }
+            if (line ~ /<path[ \t]+[^>]*name=["\047]va-mic-mono-lpi["\047][^>]*>/ && line !~ /<path[ \t]+[^>]*name=["\047]va-mic-mono-lpi["\047][^>]*\/>/) {
+                in_mono = 1; mono_seen = 1; mono_dmic = 0; mono_swr = 0
+            }
+            if (in_mono && line ~ /MSM_DMIC/) mono_dmic = 1
+            if (in_mono && line ~ /SWR_MIC/) mono_swr = 1
+            if (in_mono && line ~ /<\/path>/) in_mono = 0
+
+            if (line ~ /<path[ \t]+[^>]*name=["\047]va-mic-dmic-lpi["\047][^>]*>/ && line !~ /<path[ \t]+[^>]*name=["\047]va-mic-dmic-lpi["\047][^>]*\/>/) {
+                in_dmic_lpi = 1; dmic_lpi_seen = 1; dmic_lpi_swr = 0; dmic_lpi_dmic = 0; dmic_lpi_ref_dmic = 0
+            }
+            if (in_dmic_lpi && line ~ /SWR_MIC/) dmic_lpi_swr = 1
+            if (in_dmic_lpi && line ~ /MSM_DMIC/) dmic_lpi_dmic = 1
+            if (in_dmic_lpi && line ~ /<path[ \t]+[^>]*name=["\047]va-mic-dmic["\047][^>]*\/>/) dmic_lpi_ref_dmic = 1
+            if (in_dmic_lpi && line ~ /<\/path>/) in_dmic_lpi = 0
+
+            if (line ~ /<path[ \t]+[^>]*name=["\047]va-mic-dmic["\047][^>]*>/ && line !~ /<path[ \t]+[^>]*name=["\047]va-mic-dmic["\047][^>]*\/>/) {
+                in_dmic = 1; dmic_swr = 0
+            }
+            if (in_dmic && line ~ /SWR_MIC/) dmic_swr = 1
+            if (in_dmic && line ~ /<\/path>/) in_dmic = 0
+        }
+        END {
+            if (!mono_seen) {
+                print "none"
+            } else {
+                dmic_lpi_ok = dmic_lpi_seen && !dmic_lpi_dmic && (dmic_lpi_swr || (dmic_lpi_ref_dmic && dmic_swr))
+                print (mono_dmic && !mono_swr && dmic_lpi_ok) ? "fix" : "ok"
+            }
+        }
+    ' "$@" 2>/dev/null
+}
+
 process_candidate() {
     src="$1"
     rel=${src#/}
@@ -111,9 +241,9 @@ process_candidate() {
             old_orig="$OLD/audio-original.xml"
             old_sha="$OLD/audio-patched.sha256"
         fi
-        if [ -r "$old_orig" ] && [ -r "$old_sha" ]; then
-            current=$(sha256sum "$src" 2>/dev/null); current=${current%% *}
-            previous=$(cat "$old_sha" 2>/dev/null)
+        if [ -r "$old_orig" ] && [ -r "$old_sha" ] && [ -n "$SHA256_BIN" ]; then
+            current=$($SHA256_BIN "$src" 2>/dev/null); current=${current%% *}
+            previous=$(cat "$old_sha" 2>/dev/null | tr -d '\r')
             [ -n "$current" ] && [ "$current" = "$previous" ] && orig_src="$old_orig"
         fi
     fi
@@ -122,33 +252,65 @@ process_candidate() {
     grep -Fq "HOTWORD_VOICE_UI" "$orig_src" 2>/dev/null || return 0
 
     # Detect devices (e.g. Xiaomi 17 Pro Max / canoe) where mixer_paths left va-mic-mono-lpi
-    # wired to an unpopulated MSM_DMIC while va-mic-dmic uses the real SWR_MIC analog mics.
-    # Read base mixer_paths*.xml first and overlay files last so overrides win cleanly.
+    # wired to an unpopulated MSM_DMIC while va-mic-dmic-lpi uses the real SWR_MIC analog mics.
+    # Match the board-specific mixer_paths file for $src (or evaluate each board file independently)
+    # so alphabetically later board variants (e.g. qrd) never overwrite the active board (e.g. mtp).
     fix_lpi_dmic=0
     src_dir=${src%/*}
-    mixer_files=""
-    for mf in "$src_dir"/mixer_paths*.xml; do
-        [ -r "$mf" ] || continue
-        case "${mf##*/}" in
-            mixer_paths_overlay_static.xml|mixer_paths_overlay_dynamic.xml) continue ;;
+    src_base=${src##*/}
+    rm_suffix=${src_base#resourcemanager}
+    ov_static=""
+    ov_dynamic=""
+    [ -f "$src_dir/mixer_paths_overlay_static.xml" ] && [ -r "$src_dir/mixer_paths_overlay_static.xml" ] && ov_static="$src_dir/mixer_paths_overlay_static.xml"
+    [ -f "$src_dir/mixer_paths_overlay_dynamic.xml" ] && [ -r "$src_dir/mixer_paths_overlay_dynamic.xml" ] && ov_dynamic="$src_dir/mixer_paths_overlay_dynamic.xml"
+
+    matched_mixer=""
+    if [ -n "$rm_suffix" ] && [ -f "$src_dir/mixer_paths${rm_suffix}" ] && [ -r "$src_dir/mixer_paths${rm_suffix}" ]; then
+        matched_mixer="$src_dir/mixer_paths${rm_suffix}"
+    else
+        case "$rm_suffix" in
+            *_*)
+                board_tail=${rm_suffix##*_}
+                if [ -f "$src_dir/mixer_paths_${board_tail}" ] && [ -r "$src_dir/mixer_paths_${board_tail}" ]; then
+                    matched_mixer="$src_dir/mixer_paths_${board_tail}"
+                fi
+                ;;
         esac
-        mixer_files="$mixer_files $mf"
-    done
-    [ -r "$src_dir/mixer_paths_overlay_static.xml" ] && mixer_files="$mixer_files $src_dir/mixer_paths_overlay_static.xml"
-    [ -r "$src_dir/mixer_paths_overlay_dynamic.xml" ] && mixer_files="$mixer_files $src_dir/mixer_paths_overlay_dynamic.xml"
-    if [ -n "$mixer_files" ]; then
-        # shellcheck disable=SC2086
-        fix_lpi_dmic=$($AWK_BIN '
-            /<path[ \t]+name="va-mic-mono-lpi"[^>]*>/ && !/\/>/ { in_mono=1; mono_dmic=0; mono_swr=0 }
-            in_mono && /MSM_DMIC/ { mono_dmic=1 }
-            in_mono && /SWR_MIC/ { mono_swr=1 }
-            in_mono && /<\/path>/ { in_mono=0 }
-            /<path[ \t]+name="va-mic-dmic"[^>]*>/ && !/\/>/ { in_dmic=1; dmic_swr=0 }
-            in_dmic && /SWR_MIC/ { dmic_swr=1 }
-            in_dmic && /<\/path>/ { in_dmic=0 }
-            END { print (mono_dmic && !mono_swr && dmic_swr) ? 1 : 0 }
-        ' $mixer_files 2>/dev/null)
-        [ "$fix_lpi_dmic" = "1" ] || fix_lpi_dmic=0
+    fi
+
+    if [ -n "$matched_mixer" ]; then
+        set -- "$matched_mixer"
+        [ -n "$ov_static" ] && set -- "$@" "$ov_static"
+        [ -n "$ov_dynamic" ] && set -- "$@" "$ov_dynamic"
+        [ "$(check_mixer_lpi_dmic_pair "$@")" = "fix" ] && fix_lpi_dmic=1
+    else
+        seen_fix=0
+        seen_ok=0
+        base_count=0
+        for mf in "$src_dir"/mixer_paths*.xml; do
+            [ -f "$mf" ] && [ -r "$mf" ] || continue
+            case "${mf##*/}" in
+                mixer_paths_overlay_static.xml|mixer_paths_overlay_dynamic.xml) continue ;;
+            esac
+            base_count=$((base_count + 1))
+            set -- "$mf"
+            [ -n "$ov_static" ] && set -- "$@" "$ov_static"
+            [ -n "$ov_dynamic" ] && set -- "$@" "$ov_dynamic"
+            case "$(check_mixer_lpi_dmic_pair "$@")" in
+                fix) seen_fix=1 ;;
+                ok) seen_ok=1 ;;
+            esac
+        done
+        if [ "$base_count" = "0" ] && [ -n "$ov_static$ov_dynamic" ]; then
+            set --
+            [ -n "$ov_static" ] && set -- "$@" "$ov_static"
+            [ -n "$ov_dynamic" ] && set -- "$@" "$ov_dynamic"
+            case "$(check_mixer_lpi_dmic_pair "$@")" in
+                fix) seen_fix=1 ;;
+                ok) seen_ok=1 ;;
+            esac
+        fi
+        [ "$seen_fix" = "1" ] && [ "$seen_ok" = "0" ] && fix_lpi_dmic=1
     fi
 
     tmp="$MODDIR/audio-patch.$$.tmp"
@@ -160,7 +322,7 @@ process_candidate() {
     fi
 
     # Only create an overlay if patch-audio.awk actually changed the XML.
-    if cmp -s "$orig_src" "$tmp" 2>/dev/null; then
+    if files_equal "$orig_src" "$tmp"; then
         rm -f "$tmp"
         ALREADY_TRUE_COUNT=$((ALREADY_TRUE_COUNT + 1))
         return 0
@@ -171,6 +333,9 @@ process_candidate() {
     sha_dir="$MODDIR/audio-patched/${rel%/*}"
     if ! mkdir -p "$target_dir" "$orig_dir" "$sha_dir" 2>/dev/null; then
         rm -f "$tmp"
+        prune_empty_dirs "$target_dir" "$MODDIR/system"
+        prune_empty_dirs "$orig_dir" "$MODDIR/audio-originals"
+        prune_empty_dirs "$sha_dir" "$MODDIR/audio-patched"
         FAILED_COUNT=$((FAILED_COUNT + 1))
         return 0
     fi
@@ -178,30 +343,44 @@ process_candidate() {
     orig_dst="$MODDIR/audio-originals/$rel"
     if { ! same_file "$orig_src" "$orig_dst" && ! cp -f "$orig_src" "$orig_dst" 2>/dev/null; } || ! mv -f "$tmp" "$target" 2>/dev/null; then
         rm -f "$tmp" "$target"
+        prune_empty_dirs "$target_dir" "$MODDIR/system"
+        prune_empty_dirs "$sha_dir" "$MODDIR/audio-patched"
         FAILED_COUNT=$((FAILED_COUNT + 1))
         return 0
     fi
 
     # Set permissions and SELinux contexts on each created directory up to $rel.
     walk=""
+    dir_label_ok=1
+    had_ifs=${IFS+1}
     old_ifs=$IFS
+    case $- in *f*) had_noglob=1 ;; *) had_noglob=0; set -f ;; esac
     IFS=/
     for part in ${rel%/*}; do
+        [ -n "$part" ] || continue
         walk="${walk:+$walk/}$part"
         chmod 0755 "$MODDIR/system/$walk" 2>/dev/null
-        [ -e "/$walk" ] && copy_context "/$walk" "$MODDIR/system/$walk"
+        if [ -e "/$walk" ] && ! copy_context "/$walk" "$MODDIR/system/$walk"; then
+            dir_label_ok=0
+            break
+        fi
     done
-    IFS=$old_ifs
+    if [ -n "$had_ifs" ]; then IFS=$old_ifs; else unset IFS; fi
+    [ "$had_noglob" = 0 ] && set +f
     chmod 0644 "$target" 2>/dev/null
-    if ! copy_context "$src" "$target"; then
+    if [ "$dir_label_ok" != "1" ] || ! copy_context "$src" "$target"; then
         rm -f "$target" "$MODDIR/audio-patched/$rel.sha256"
+        prune_empty_dirs "$target_dir" "$MODDIR/system"
+        prune_empty_dirs "$sha_dir" "$MODDIR/audio-patched"
         LABEL_FAILED_COUNT=$((LABEL_FAILED_COUNT + 1))
         FAILED_COUNT=$((FAILED_COUNT + 1))
         return 0
     fi
 
-    digest=$(sha256sum "$target" 2>/dev/null)
-    echo "${digest%% *}" > "$MODDIR/audio-patched/$rel.sha256" 2>/dev/null
+    if [ -n "$SHA256_BIN" ]; then
+        digest=$($SHA256_BIN "$target" 2>/dev/null)
+        [ -n "${digest%% *}" ] && printf '%s\n' "${digest%% *}" > "$MODDIR/audio-patched/$rel.sha256" 2>/dev/null
+    fi
     PATCHED_COUNT=$((PATCHED_COUNT + 1))
 }
 
@@ -236,6 +415,6 @@ elif [ "$FAILED_COUNT" -gt 0 ]; then
 else
     echo 'unsupported' > "$MODDIR/audio-state"
 fi
-fp=$(getprop ro.build.fingerprint 2>/dev/null)
+fp=$(getprop ro.build.fingerprint 2>/dev/null | tr -d '\r')
 [ -n "$fp" ] && printf '%s\n' "$fp" > "$MODDIR/audio-fp" 2>/dev/null
 exit 0

@@ -23,12 +23,22 @@ import java.util.List;
  * backup to /sdcard/Security. Written anew.
  */
 final class AppInfoMore {
-    private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
+    private static volatile android.os.Handler mainHandler;
+
+    private static android.os.Handler mainHandler() {
+        android.os.Handler h = mainHandler;
+        if (h == null) {
+            h = new android.os.Handler(android.os.Looper.getMainLooper());
+            mainHandler = h;
+        }
+        return h;
+    }
 
     private AppInfoMore() { }
 
     static List<String[]> rows(Context context, PackageInfo pkg, boolean tr) {
         List<String[]> rows = new ArrayList<>();
+        if (context == null || pkg == null) return rows;
         DateFormat date = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT);
         rows.add(new String[] {"xsecurity_installed", tr ? "Yüklenme" : "Installed", date.format(new Date(pkg.firstInstallTime))});
         rows.add(new String[] {"xsecurity_updated", tr ? "Son güncelleme" : "Last updated", date.format(new Date(pkg.lastUpdateTime))});
@@ -55,11 +65,17 @@ final class AppInfoMore {
 
     /** Handles a tap on one of our rows; false leaves it to the default (copy the value). */
     static boolean click(Context context, PackageInfo pkg, String key, boolean tr) {
+        return click(context, pkg, key, tr, null);
+    }
+
+    /** Handles a tap on one of our rows, refreshing dynamic row summaries via {@code onDataLimitChanged}. */
+    static boolean click(Context context, PackageInfo pkg, String key, boolean tr, Runnable onDataLimitChanged) {
+        if (context == null || pkg == null || key == null) return false;
         switch (key) {
             case "xsecurity_perms": permissions(context, pkg.packageName, tr); return true;
             case "xsecurity_activities": activities(context, pkg.packageName, tr); return true;
             case "xsecurity_backup": backup(context, pkg, tr); return true;
-            case "xsecurity_data_limit": DailyDataLimit.showDialog(context, pkg, tr, null); return true;
+            case "xsecurity_data_limit": DailyDataLimit.showDialog(context, pkg, tr, onDataLimitChanged); return true;
             default: return false;
         }
     }
@@ -116,7 +132,13 @@ final class AppInfoMore {
         }
     }
 
+    private static boolean isContextDead(Context context) {
+        return context == null
+                || (context instanceof android.app.Activity act && (act.isFinishing() || act.isDestroyed()));
+    }
+
     private static void permissions(Context context, String name, boolean tr) {
+        if (isContextDead(context)) return;
         PackageInfo info = full(context, name, PackageManager.GET_PERMISSIONS);
         List<String> granted = new ArrayList<>();
         if (info != null && info.requestedPermissions != null && info.requestedPermissionsFlags != null) {
@@ -125,36 +147,50 @@ final class AppInfoMore {
                 if ((info.requestedPermissionsFlags[i] & PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0) granted.add(info.requestedPermissions[i]);
             }
         }
-        if (granted.isEmpty()) granted.add(tr ? "Verilmiş izin yok" : "No granted permissions");
-        String[] items = granted.toArray(new String[0]);
-        new AlertDialog.Builder(context)
+        AlertDialog.Builder builder = new AlertDialog.Builder(context)
                 .setTitle(tr ? "Verilen izinler" : "Granted permissions")
-                .setItems(items, (d, which) -> copy(context, items[which], tr))
-                .setPositiveButton(android.R.string.ok, null)
-                .show();
+                .setPositiveButton(android.R.string.ok, null);
+        if (granted.isEmpty()) {
+            builder.setMessage(tr ? "Verilmiş izin yok" : "No granted permissions");
+        } else {
+            String[] items = granted.toArray(new String[0]);
+            builder.setItems(items, (d, which) -> copy(context, items[which], tr));
+        }
+        try {
+            builder.show();
+        } catch (Throwable ignored) { }
     }
 
     private static void activities(Context context, String name, boolean tr) {
+        if (isContextDead(context)) return;
         PackageInfo info = full(context, name, PackageManager.GET_ACTIVITIES);
         ActivityInfo[] all = info == null || info.activities == null ? new ActivityInfo[0] : info.activities;
-        String[] items = new String[all.length];
-        for (int i = 0; i < all.length; i++) {
-            String actName = all[i].name == null ? "" : all[i].name;
-            String short_ = actName.startsWith(name) ? actName.substring(name.length()) : actName;
-            items[i] = (all[i].exported ? "▶ " : "") + short_;
+        AlertDialog.Builder builder = new AlertDialog.Builder(context)
+                .setTitle(tr ? "Aktiviteler ([+] açılabilir)" : "Activities ([+] exported)")
+                .setPositiveButton(android.R.string.ok, null);
+        if (all.length == 0) {
+            builder.setMessage(tr ? "Aktivite bulunamadı" : "No activities found");
+        } else {
+            String[] items = new String[all.length];
+            String pkgPrefix = name + ".";
+            for (int i = 0; i < all.length; i++) {
+                String actName = all[i].name == null ? "" : all[i].name;
+                String short_ = actName.startsWith(pkgPrefix) ? actName.substring(name.length()) : actName;
+                items[i] = (all[i].exported ? "[+] " : "") + short_;
+            }
+            builder.setItems(items, (d, which) -> {
+                if (all[which].name == null || all[which].name.isEmpty()) return;
+                try {
+                    // Security runs as the system user, so non-exported pages open too.
+                    context.startActivity(new Intent().setClassName(name, all[which].name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                } catch (Throwable t) {
+                    Toast.makeText(context, tr ? "Açılamadı" : "Could not open", Toast.LENGTH_SHORT).show();
+                }
+            });
         }
-        new AlertDialog.Builder(context)
-                .setTitle(tr ? "Aktiviteler (▶ açılabilir)" : "Activities (▶ can open)")
-                .setItems(items, (d, which) -> {
-                    try {
-                        // Security runs as the system user, so non-exported pages open too.
-                        context.startActivity(new Intent().setClassName(name, all[which].name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                    } catch (Throwable t) {
-                        Toast.makeText(context, tr ? "Açılamadı" : "Could not open", Toast.LENGTH_SHORT).show();
-                    }
-                })
-                .setPositiveButton(android.R.string.ok, null)
-                .show();
+        try {
+            builder.show();
+        } catch (Throwable ignored) { }
     }
 
     private static void backup(Context context, PackageInfo pkg, boolean tr) {
@@ -169,7 +205,8 @@ final class AppInfoMore {
                 }
                 CharSequence label = app.getPackageManager().getApplicationLabel(pkg.applicationInfo);
                 String ver = pkg.versionName != null ? pkg.versionName : String.valueOf(pkg.getLongVersionCode());
-                String base = (label + "_" + ver).replaceAll("[^\\p{L}\\p{N}._-]+", "_");
+                String base = (label + "_" + ver).replaceAll("[^\\p{L}\\p{N}._-]+", "_").replaceAll("^\\.+", "");
+                if (base.isEmpty()) base = pkg.packageName;
                 File dir = new File("/sdcard/Security");
                 if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("Cannot create " + dir);
                 String[] splits = pkg.applicationInfo.splitSourceDirs;
@@ -183,6 +220,7 @@ final class AppInfoMore {
                     if (!folder.isDirectory() && !folder.mkdirs()) throw new java.io.IOException("Cannot create " + folder);
                     java.nio.file.Files.copy(new File(pkg.applicationInfo.sourceDir).toPath(), new File(folder, "base.apk").toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                     for (String split : splits) {
+                        if (split == null) continue;
                         File source = new File(split);
                         java.nio.file.Files.copy(source.toPath(), new File(folder, source.getName()).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                     }
@@ -196,7 +234,7 @@ final class AppInfoMore {
             }
             boolean done = ok;
             String path = where;
-            MAIN.post(() -> Toast.makeText(app,
+            mainHandler().post(() -> Toast.makeText(app,
                     done ? (tr ? "Kaydedildi: " : "Saved: ") + path : (tr ? "Yedeklenemedi: " : "Backup failed: ") + path,
                     Toast.LENGTH_LONG).show());
         }, "XSecurity-backup").start();

@@ -14,10 +14,19 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** One process listener; activities are never retained by the framework service. */
 final class SettingsConnection {
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static volatile Handler mainHandler;
     private static final AtomicBoolean registered = new AtomicBoolean();
     private static WeakReference<MainActivity> activity = new WeakReference<>(null);
     private static volatile XposedService service;
+
+    private static Handler main() {
+        Handler h = mainHandler;
+        if (h == null) {
+            h = new Handler(Looper.getMainLooper());
+            mainHandler = h;
+        }
+        return h;
+    }
 
     /** Scopes added after the first release; LSPosed does not add them to existing installs. */
     private static final String[] LATER_SCOPES = {"com.miui.securitycore", "com.android.camera"};
@@ -25,7 +34,10 @@ final class SettingsConnection {
 
     /** From the application: connect early so missing scopes are offered even without the UI. */
     static void start(Context context) {
-        app = context.getApplicationContext();
+        if (context != null) {
+            Context appCtx = context.getApplicationContext();
+            app = appCtx != null ? appCtx : context;
+        }
         register();
     }
 
@@ -66,7 +78,11 @@ final class SettingsConnection {
             requestLaterScopes(value);
             dropIntegrityScopes(value, null);
         }
-        if (target != null) target.runOnUiThread(() -> target.onFrameworkChanged(value));
+        if (target != null && !target.isDestroyed() && !target.isFinishing()) {
+            target.runOnUiThread(() -> {
+                if (!target.isDestroyed() && !target.isFinishing()) target.onFrameworkChanged(value);
+            });
+        }
     }
 
     /** Copies the settings saved under the old group name to the current one, once, then clears the old group. */
@@ -74,6 +90,7 @@ final class SettingsConnection {
         try {
             SharedPreferences current = value.getRemotePreferences(FeatureConfig.GROUP);
             SharedPreferences old = value.getRemotePreferences(FeatureConfig.OLD_GROUP);
+            if (current == null || old == null) return;
             java.util.Map<String, ?> saved = old.getAll();
             if (saved.isEmpty()) return;
             if (current.getAll().isEmpty()) {
@@ -109,6 +126,7 @@ final class SettingsConnection {
             Context context = app;
             if (context == null) return;
             List<String> scope = value.getScope();
+            if (scope == null) scope = List.of();
             List<String> missing = new ArrayList<>();
             for (String s : LATER_SCOPES) {
                 if (scope.contains(s)) continue;
@@ -135,10 +153,17 @@ final class SettingsConnection {
         XposedService current = value != null ? value : service;
         if (current == null) return;
         try {
-            boolean on = timeline != null ? timeline : current.getRemotePreferences(FeatureConfig.GROUP)
-                    .getBoolean(FeaturePolicy.TIMELINE, FeaturePolicy.defaultValue(FeaturePolicy.TIMELINE));
+            boolean on;
+            if (timeline != null) {
+                on = timeline;
+            } else {
+                SharedPreferences prefs = current.getRemotePreferences(FeatureConfig.GROUP);
+                if (prefs == null) return;
+                on = prefs.getBoolean(FeaturePolicy.TIMELINE, FeaturePolicy.defaultValue(FeaturePolicy.TIMELINE));
+            }
             if (on) return;
             List<String> scope = current.getScope();
+            if (scope == null) return;
             List<String> drop = new ArrayList<>();
             for (String name : new String[]{TimelineHooks.GMS, TimelineHooks.GSF}) if (scope.contains(name)) drop.add(name);
             if (drop.isEmpty()) return;
@@ -158,9 +183,10 @@ final class SettingsConnection {
      */
     static void requestScopes(Context context, String feature, java.util.function.Consumer<ScopeResult> done) {
         XposedService current = service;
-        if (current == null) { Log.i("XGoogle", "Scope check for " + feature + " skipped: LSPosed not connected"); return; }
+        if (current == null || context == null) { Log.i("XGoogle", "Scope check for " + feature + " skipped: LSPosed not connected"); return; }
         try {
             List<String> scope = current.getScope();
+            if (scope == null) scope = List.of();
             boolean systemMissing = false;
             List<String> missing = new ArrayList<>();
             for (String name : FeatureScopes.required(feature)) {
@@ -171,15 +197,15 @@ final class SettingsConnection {
             }
             ScopeResult after = systemMissing ? ScopeResult.SYSTEM_MISSING : ScopeResult.OK;
             Log.i("XGoogle", "Scope check for " + feature + ": missing=" + missing + " systemMissing=" + systemMissing);
-            if (missing.isEmpty()) { if (systemMissing) MAIN.post(() -> done.accept(after)); return; }
+            if (missing.isEmpty()) { if (systemMissing && done != null) main().post(() -> done.accept(after)); return; }
             current.requestScope(missing, new XposedService.OnScopeEventListener() {
                 @Override public void onScopeRequestApproved(List<String> approved) {
                     Log.i("XGoogle", "Scope request approved: " + approved);
-                    MAIN.post(() -> done.accept(after));
+                    if (done != null) main().post(() -> done.accept(after));
                 }
                 @Override public void onScopeRequestFailed(String message) {
                     Log.w("XGoogle", "Scope request failed: " + message);
-                    MAIN.post(() -> done.accept(ScopeResult.DENIED));
+                    if (done != null) main().post(() -> done.accept(ScopeResult.DENIED));
                 }
             });
         } catch (Throwable t) {

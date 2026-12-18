@@ -20,4 +20,7 @@
     <string name="settings_custom_carrier">Custom carrier label</string>
     <string name="settings_custom_carrier_summary">Use your own carrier label on the lock screen and in the notification and control centers.</string>
     <string name="settings_carrier_text">Carrier text</string>
+    <string name="settings_custom_carrier_tablet">Custom status bar / network label</string>
+    <string name="settings_custom_carrier_summary_tablet">Replaces the network label shown on the lock screen and panels (on Wi-Fi tablets, visibility depends on the ROM\'s status bar layout).</string>
+    <string name="settings_carrier_text_tablet">Status bar label text</string>
 </resources>

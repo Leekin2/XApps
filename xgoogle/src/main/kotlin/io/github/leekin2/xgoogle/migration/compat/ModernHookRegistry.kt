@@ -19,7 +19,9 @@ internal object ModernHookRegistry {
         val installed = ModernHookRuntime.requireModule().hook(executable)
             .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
             .intercept(callback)
-        return handles.putIfAbsent(key, installed)?.also { installed.unhook() } ?: installed
+        return handles.putIfAbsent(key, installed)?.also {
+            try { installed.unhook() } catch (_: Throwable) {}
+        } ?: installed
     }
 
     fun installCompat(
@@ -29,12 +31,14 @@ internal object ModernHookRegistry {
     ): XposedInterface.HookHandle {
         handles[key]?.let { return it }
         val installed = ModernHookBridge.hookMethod(executable, callback)
-        return handles.putIfAbsent(key, installed)?.also { installed.unhook() } ?: installed
+        return handles.putIfAbsent(key, installed)?.also {
+            try { installed.unhook() } catch (_: Throwable) {}
+        } ?: installed
     }
 
     fun unhook(key: String): Boolean {
         val handle = handles.remove(key) ?: return false
-        handle.unhook()
+        try { handle.unhook() } catch (_: Throwable) {}
         return true
     }
 

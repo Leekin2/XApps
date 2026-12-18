@@ -50,13 +50,12 @@ final class PhotosFolderHooks {
     /** One scan per Photos build; the found method is kept next to Photos' data. */
     private static Method cached(HookInstaller hooks, ClassLoader loader, String apkPath, String dataDir) throws Exception {
         File apk = new File(apkPath);
-        String key = apkPath + ":" + apk.lastModified() + ":" + apk.length();
+        String key = "v2:" + BuildConfig.VERSION_NAME + ":" + apkPath + ":" + apk.lastModified() + ":" + apk.length();
         File cache = dataDir == null ? null : new File(dataDir, "xgoogle_photos_dcim.cache");
-        if (cache != null && cache.isFile()) {
+        if (cache != null && cache.isFile() && cache.length() < 65536) {
             try {
                 String[] stored = new String(Files.readAllBytes(cache.toPath()), StandardCharsets.UTF_8).split("\n", -1);
-                if (stored.length == 2 && stored[0].equals(key)) {
-                    if (stored[1].isEmpty()) return null;
+                if (stored.length == 2 && stored[0].equals(key) && !stored[1].isEmpty()) {
                     Method method = new DexMethod(stored[1]).getMethodInstance(loader);
                     if (fits(method)) return method;
                 }
@@ -65,13 +64,13 @@ final class PhotosFolderHooks {
             }
         }
         Method found = find(loader, apkPath);
-        if (cache != null) {
+        if (found != null && cache != null) {
             File parent = cache.getParentFile();
             if (parent != null && parent.isDirectory()) {
                 File temporary = null;
                 try {
                     temporary = File.createTempFile("xgoogle_photos_dcim", ".tmp", parent);
-                    Files.write(temporary.toPath(), (key + "\n" + (found == null ? "" : new DexMethod(found).serialize()))
+                    Files.write(temporary.toPath(), (key + "\n" + new DexMethod(found).serialize())
                             .getBytes(StandardCharsets.UTF_8));
                     Files.move(temporary.toPath(), cache.toPath(), StandardCopyOption.REPLACE_EXISTING);
                 } catch (IOException | RuntimeException unwritable) {

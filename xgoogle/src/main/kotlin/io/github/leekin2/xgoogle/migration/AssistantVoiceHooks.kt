@@ -5,11 +5,11 @@ import android.app.role.RoleManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Binder
-import android.os.Handler
-import android.os.Looper
 import android.provider.Settings
+import io.github.leekin2.xapps.common.DeviceCapabilities
 import java.util.concurrent.ConcurrentHashMap
 import io.github.leekin2.xgoogle.migration.compat.ModernHookBridge as XposedBridge
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook as XC_MethodHook
@@ -27,7 +27,7 @@ import io.github.leekin2.xgoogle.migration.AssistantRuntime.installedHooks
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.systemContext
 
 internal object AssistantVoiceHooks {
-    private val roleHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val roleHandler get() = AssistantRuntime.bgHandler
     private val roleReconciliationTokens = ConcurrentHashMap<Int, Any>()
     private val userHandleClass by lazy { Class.forName("android.os.UserHandle") }
     private val userHandleOf by lazy { userHandleClass.getMethod("of", Integer.TYPE) }
@@ -61,19 +61,22 @@ internal object AssistantVoiceHooks {
         val key = "$packageName:voice-interaction-service-repair:${cls.name}"
         if (!installedHooks.add(key)) return
         runCatching {
-            XposedBridge.hookAllMethods(
+            val handles = XposedBridge.hookAllMethods(
                 cls,
                 "systemRunning",
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.throwable != null) return
                         voiceInteractionManagerStub = param.thisObject
                         val context = systemContext ?: findContext(param.thisObject) ?: return
+                        val appContext = context.applicationContext ?: context
                         val userId = resolveCurrentUserId()
-                        reconcileAssistantRoleState(context, userId)
-                        scheduleAssistantRoleReconciliation(context, userId)
+                        roleHandler.post { reconcileAssistantRoleState(appContext, userId) }
+                        scheduleAssistantRoleReconciliation(appContext, userId)
                     }
                 },
             )
+            check(handles.isNotEmpty()) { "${cls.name}.systemRunning was not found" }
             log("Hooked voice-interaction service restoration")
         }.onFailure {
             installedHooks.remove(key)
@@ -85,24 +88,28 @@ internal object AssistantVoiceHooks {
             classLoader,
         ) ?: return
         val unlockKey = "$packageName:voice-interaction-service-user-unlock"
-        if (!installedHooks.add(unlockKey)) return
-        runCatching {
-            XposedBridge.hookAllMethods(
-                serviceClass,
-                "onUserUnlocking",
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val context = systemContext ?: findContext(param.thisObject) ?: return
-                        val userId = extractUserId(param.args.firstOrNull())
-                            ?: resolveCurrentUserId()
-                        reconcileAssistantRoleState(context, userId)
-                        scheduleAssistantRoleReconciliation(context, userId)
-                    }
-                },
-            )
-        }.onFailure {
-            installedHooks.remove(unlockKey)
-            log("Failed to restore the voice-interaction service after user unlock", it)
+        if (installedHooks.add(unlockKey)) {
+            runCatching {
+                val handles = XposedBridge.hookAllMethods(
+                    serviceClass,
+                    "onUserUnlocking",
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            if (param.throwable != null) return
+                            val context = systemContext ?: findContext(param.thisObject) ?: return
+                            val appContext = context.applicationContext ?: context
+                            val userId = extractUserId(param.args.firstOrNull())
+                                ?: resolveCurrentUserId()
+                            roleHandler.post { reconcileAssistantRoleState(appContext, userId) }
+                            scheduleAssistantRoleReconciliation(appContext, userId)
+                        }
+                    },
+                )
+                if (handles.isEmpty()) installedHooks.remove(unlockKey)
+            }.onFailure {
+                installedHooks.remove(unlockKey)
+                log("Failed to restore the voice-interaction service after user unlock", it)
+            }
         }
 
         val roleObserverClass = XposedHelpers.findClassIfExists(
@@ -113,20 +120,23 @@ internal object AssistantVoiceHooks {
         val roleKey = "$packageName:assistant-role-reconciliation"
         if (!installedHooks.add(roleKey)) return
         runCatching {
-            XposedBridge.hookAllMethods(
+            val handles = XposedBridge.hookAllMethods(
                 roleObserverClass,
                 "onRoleHoldersChanged",
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.throwable != null) return
                         if (param.args.firstOrNull() != ASSISTANT_ROLE) return
                         val context = systemContext ?: findContext(param.thisObject) ?: return
+                        val appContext = context.applicationContext ?: context
                         val userId = extractUserId(param.args.getOrNull(1))
                             ?: resolveCurrentUserId()
-                        reconcileAssistantRoleState(context, userId)
-                        scheduleAssistantRoleReconciliation(context, userId)
+                        roleHandler.post { reconcileAssistantRoleState(appContext, userId) }
+                        scheduleAssistantRoleReconciliation(appContext, userId)
                     }
                 },
             )
+            check(handles.isNotEmpty()) { "${roleObserverClass.name}.onRoleHoldersChanged was not found" }
             log("Hooked the Assistant Role state reconciliation")
         }.onFailure {
             installedHooks.remove(roleKey)
@@ -197,19 +207,24 @@ internal object AssistantVoiceHooks {
     private fun reconcileAssistantRoleState(context: Context, userId: Int): Boolean {
         val token = Binder.clearCallingIdentity()
         return try {
-            val user = userHandleOf.invoke(null, userId)
-            val userContext = createContextAsUser.invoke(context, user, 0) as Context
+            val user = userHandleOf.invoke(null, userId) ?: return false
+            val userContext = createContextAsUser.invoke(context, user, 0) as? Context ?: return false
             val roleManager = context.getSystemService(RoleManager::class.java)
                 ?: return false
             if (!roleManager.isRoleAvailable(ASSISTANT_ROLE)) return false
 
             @Suppress("UNCHECKED_CAST")
-            val holders = getRoleHoldersAsUser.invoke(roleManager, ASSISTANT_ROLE, user) as? List<String>
+            val holders = getRoleHoldersAsUser.invoke(roleManager, ASSISTANT_ROLE, user) as? List<String?>
                 ?: emptyList()
-            val target = if (holders.isEmpty()) {
+            val primaryHolder = holders.firstOrNull()?.takeIf { it.isNotBlank() }
+            if (primaryHolder == null && !DeviceCapabilities.isUserUnlocked(userContext)) {
+                // During Direct Boot RoleManager can temporarily report no holders; never wipe saved assistant.
+                return false
+            }
+            val target = if (primaryHolder == null) {
                 AssistantSecureState("", "")
             } else {
-                resolveRoleAssistantState(userContext, holders.first())
+                resolveRoleAssistantState(userContext, primaryHolder)
                     ?: return false
             }
 
@@ -274,9 +289,9 @@ internal object AssistantVoiceHooks {
                 ?: return@forEach
             if (!capability.supportsAssist) return@forEach
 
-            // Match AOSP RoleObserver exactly: a supports-assist service without a declared
-            // RecognitionService is cleared to avoid a boot loop on older service implementations.
-            val component = if (capability.hasRecognitionService) {
+            // On Android 14+ (API 34+) RecognitionService is no longer required for supports-assist
+            // VoiceInteractionService implementations (e.g. modern Google/Gemini).
+            val component = if (capability.hasRecognitionService || Build.VERSION.SDK_INT >= 34) {
                 ComponentName(serviceInfo.packageName, serviceInfo.name).flattenToShortString()
             } else {
                 ""
@@ -309,18 +324,22 @@ internal object AssistantVoiceHooks {
     }
     /** Refresh the active assistant binding. */
     fun refreshLiveAssistantBinding(context: Context, userId: Int) {
+        val appContext = context.applicationContext ?: context
         roleHandler.post {
-            reconcileAssistantRoleState(context, userId)
+            reconcileAssistantRoleState(appContext, userId)
             val stub = voiceInteractionManagerStub
             if (stub == null) {
                 log("Skipped live Assistant Role refresh because VIMS is not ready")
                 return@post
             }
-            runCatching {
+            val token = Binder.clearCallingIdentity()
+            try {
                 XposedHelpers.callMethod(stub, "switchImplementationIfNeeded", true)
                 log("Refreshed the live Assistant Role binding for user $userId")
-            }.onFailure {
-                log("Failed to refresh the live Assistant Role binding for user $userId", it)
+            } catch (error: Throwable) {
+                log("Failed to refresh the live Assistant Role binding for user $userId", error)
+            } finally {
+                Binder.restoreCallingIdentity(token)
             }
         }
     }

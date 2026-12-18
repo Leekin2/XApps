@@ -1,5 +1,6 @@
 package io.github.leekin2.xgoogle.migration
 
+import io.github.leekin2.xgoogle.FeaturePolicy
 import io.github.leekin2.xgoogle.migration.compat.ModernHookBridge as XposedBridge
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook as XC_MethodHook
 import io.github.leekin2.xgoogle.migration.compat.ModernReflect as XposedHelpers
@@ -18,16 +19,24 @@ import java.lang.reflect.Method
 internal object AssistantKeepAliveHooks {
     private const val INTERACTOR = "$GOOGLE_APP_PACKAGE:interactor"
 
+    internal fun isEnabled(): Boolean =
+        LspConfig.isEnabled(FeaturePolicy.HEY_GOOGLE) ||
+            LspConfig.isEnabled(FeaturePolicy.NAVIGATION) ||
+            LspConfig.isEnabled(FeaturePolicy.POWER_KEY) ||
+            LspConfig.isEnabled(FeaturePolicy.LENS) ||
+            LspConfig.isEnabled(FeaturePolicy.LIVE_TRANSLATE)
+
     fun install(classLoader: ClassLoader) {
         val cls = XposedHelpers.findClassIfExists("com.android.server.am.ProcessCleanerBase", classLoader) ?: return
         val key = "keepalive:${cls.name}"
         if (!installedHooks.add(key)) return
         runCatching {
-            XposedBridge.hookAllMethods(
+            val handles = XposedBridge.hookAllMethods(
                 cls,
                 "killOnce",
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!isEnabled()) return
                         val app = param.args.firstOrNull() ?: return
                         val processName = runCatching {
                             XposedHelpers.getObjectField(app, "processName") as? String
@@ -35,22 +44,29 @@ internal object AssistantKeepAliveHooks {
                         if (processName != GOOGLE_APP_PACKAGE && !processName.startsWith("$GOOGLE_APP_PACKAGE:")) return
                         // The voice interaction service and its sandboxed Hey Google detector;
                         // neither is restarted by the system once killed.
-                        if (processName == INTERACTOR || processName.contains("hotword_detector")) {
+                        if (processName == INTERACTOR || processName.contains("hotword")) {
                             val returnType = (param.method as? Method)?.returnType
                             param.result = when (returnType) {
-                                java.lang.Boolean.TYPE -> false
-                                java.lang.Integer.TYPE -> 0
-                                java.lang.Long.TYPE -> 0L
+                                Boolean::class.javaPrimitiveType, Boolean::class.javaObjectType -> false
+                                Int::class.javaPrimitiveType, Int::class.javaObjectType -> 0
+                                Long::class.javaPrimitiveType, Long::class.javaObjectType -> 0L
                                 else -> null
                             }
                             return
                         }
                         // killOnce(app, policy, reason, canForceStop, ...): kill this process only,
                         // never force-stop the package (that would take the assistant down too).
-                        if (param.args.size > 3 && param.args[3] is Boolean) param.args[3] = false
+                        val method = param.method as? Method
+                        val forceStopIdx = method?.parameterTypes?.indexOfFirst {
+                            it == Boolean::class.javaPrimitiveType || it == Boolean::class.javaObjectType
+                        }?.takeIf { it >= 0 } ?: 3
+                        if (forceStopIdx < param.args.size && param.args[forceStopIdx] is Boolean) {
+                            param.args[forceStopIdx] = false
+                        }
                     }
                 },
             )
+            check(handles.isNotEmpty()) { "${cls.name}.killOnce was not found" }
             log("Kept the Google assistant process out of HyperOS one-key clean")
         }.onFailure {
             installedHooks.remove(key)

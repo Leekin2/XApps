@@ -23,9 +23,9 @@ final class AssistantSelection {
             try {
                 PackageManager manager = context.getPackageManager();
                 name = manager.getApplicationLabel(manager.getApplicationInfo(name, 0)).toString();
-            } catch (PackageManager.NameNotFoundException ignored) { }
+            } catch (PackageManager.NameNotFoundException | RuntimeException ignored) { }
             return name;
-        } catch (SecurityException failure) {
+        } catch (RuntimeException failure) {
             return null;
         }
     }
@@ -35,7 +35,10 @@ final class AssistantSelection {
                 "com.android.settings.Settings$DefaultAssistPickerActivity"));
         try { activity.startActivity(picker); }
         catch (ActivityNotFoundException | SecurityException unavailable) {
-            activity.startActivity(new Intent(Settings.ACTION_VOICE_INPUT_SETTINGS));
+            try { activity.startActivity(new Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)); }
+            catch (ActivityNotFoundException | SecurityException fallbackUnavailable) {
+                activity.startActivity(new Intent(Settings.ACTION_SETTINGS));
+            }
         }
     }
     private AssistantSelection() { }

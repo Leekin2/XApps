@@ -4,25 +4,25 @@
 
 [Türkçe aşağıda](#türkçe)
 
-<p align="center"><img src="assets/xapps-overview-en.jpg" alt="XApps 1.0.9 Overview" width="680"></p>
+<p align="center"><img src="assets/xapps-overview-en.jpg" alt="XApps 1.0.10 Overview" width="680"></p>
 
 ## What is inside
 
 | Part | What it does |
 |---|---|
-| **XGoogle** | Google Assistant / Gemini on the power key, Circle to Search, screen-off hardware DSP Hey Google, Google Photos unlimited backup & device spoofing, Gemini file uploads on China ROMs, Lens, live translate, Wallet, Passkey, Android Auto, GMS China restriction removal and more |
-| **XSecurity** | Backup Calling (Cross-SIM Wi-Fi Calling), Anti-Peep privacy protection, Live Network Speed indicator, Bubbles for all apps, 2-column plain sidebar with quick tools, 3D home screen cube, Security app unlocks, Game Turbo & live Qualcomm GPP Super Resolution / Frame Insertion, Video toolbox extras, Core Patch, battery health, VoLTE / VoNR icons, Find Device fix and system tweaks |
-| **XAod** | Lock screen glass kits (date, weather, alarm, battery, UV, air quality, steps, earbuds/device battery) and Always-on Display controls (grayscale AOD, lunar date, full-screen AOD, flagship effects, burn-in shift, edge glow, smart AOD and darkness timeout) |
-| **XNotify** | Super Island live charging power and music spectrum bars, phone notifications on Xiaomi tablets, Xiaomi's inline reply box for every app, pop-up action spacing & reply padding, and particle clear animation |
+| **XGoogle** | Google Assistant / Gemini on the power key, Circle to Search, screen-off hardware DSP Hey Google with call/Bluetooth protection, Google Text-to-Speech routing, Google Photos unlimited backup & device spoofing, Gemini file uploads on China ROMs, Lens, live translate, Wallet, Passkey, Android Auto, GMS China restriction removal and more |
+| **XSecurity** | Backup Calling (Cross-SIM Wi-Fi Calling), Anti-Peep privacy protection, Live Network Speed indicator, Network Acceleration for all apps with search, Xiaomi Backup search, Home screen Google search, Night Eye Protection, Bubbles for all apps, 2-column plain sidebar with quick tools, 3D home screen cube, Security app unlocks, Game Turbo & Qualcomm GPP Super Resolution / Frame Interpolation, Video toolbox extras, Core Patch, battery health, VoLTE / VoNR icons, Find Device fix and system tweaks |
+| **XAod** | Lock screen glass kits (date, weather, alarm, battery, UV, air quality, steps with Global Mi Fitness hardware sensor bridge, earbuds/device battery) and Always-on Display controls (grayscale AOD, lunar date, full-screen AOD, flagship effects, burn-in shift, edge glow, smart AOD and darkness timeout) |
+| **XNotify** | Super Island live charging power and rebuilt real-time music spectrum sync, phone notifications on Xiaomi tablets, Xiaomi's inline reply box for every app, pop-up action spacing & reply padding, and particle clear animation |
 
-Each part can be turned on or off on the XApps home screen. A part that is off is not loaded at all, so it costs nothing. Each part keeps its own settings screen.
+Each part can be turned on or off on the XApps home screen, alongside a built-in **FreePPS** fast-charging toggle right next to the title. A part that is off is not loaded at all, so it costs nothing. Each part keeps its own settings screen, and Xiaomi / Redmi / POCO tablets automatically hide hardware-unsupported options while phones keep the full feature set.
 
-## What's new in 1.0.9
+## What's new in 1.0.10
 
-- **XGoogle:** Unified Google Photos unlimited backup and device spoofing with per-feature toggles, folder backup support, Android 15–17 compatibility, and 11 languages; added a dedicated "Hey Google" hardware DSP toggle with reliable boot detection and foreground-safe refresh; fixed Gemini non-image file uploads on CN HyperOS; fixed Google Wallet lock-screen unlock flow, Passkey compatibility (#3), power-key Wallet on CN HyperOS 3 (#2), and LSPosed 2.x parasitic manager launching.
-- **XSecurity & XAod:** Added Backup Calling (Cross-SIM Wi-Fi Calling, off by default), Anti-Peep privacy protection, Live Network Speed indicator, Bubbles for all apps, 2-column plain sidebar with 2×2 quick tools, 3D home screen cube effect, and live Video toolbox heads-up switching; improved Lock Screen Kits, Core Patch toggles, Daily Data Limit reset handling, and Always-on Display darkness timeout preservation.
-- **XNotify:** Applied extra action-button spacing only to floating pop-up notifications, padded the inline reply box, and removed empty collapsed thumbnail strips (#1); secured local-network icon sync with authenticated tokens and package filtering, and improved Super Island charging power, music spectrum, particle clear, inline reply, and HyperOS Settings stability.
-- **XApps & Module:** Eliminated all runtime bind-mounts in live game whitelist syncing, tightened internal provider and APK signature checks, improved backup/restore across rotation and per-switch rollback tracking, and added optional custom release signing support.
+- **XApps & Module:** Added built-in **FreePPS** fast-charging unlock with a live on/off toggle next to the XApps title; added automatic Xiaomi / Redmi / POCO tablet detection and 2-column tablet layouts while keeping phones completely unfiltered; expanded HyperOS 4.1 (Android 17), EEA Global, Xiaomi 18 Pro Max, and Xiaomi Pad 9 Pro Max compatibility (with XRING and MediaTek hardware protection); added GitHub/Telegram links and bundled license notices in the ZIP.
+- **XGoogle:** Added **Google Text-to-Speech (TTS)** routing; added call/Bluetooth audio protection for hardware "Hey Google"; fixed lock-screen power-key Google Wallet launching, Lock Screen Lens Talk, Quick Share chooser handling, Passkey multi-user/EEA support, and critical Google Photos Video Boost / cache / Storage Reclaim / Safe Mode issues.
+- **XSecurity & XAod:** Added **Network Acceleration for all apps + search**, **Xiaomi Backup search**, **Home screen Google search**, and **Night Eye Protection**; improved Game Turbo / Smart Frame Rate stability and XRING/MediaTek safety; fixed 5G SA **VoNR** vs **HD+** icons (including EEA Global and HyperOS 4.1), Enhanced Keyboard on Global/tablets, Android 17 Flagship mode, EEA Theme verification, and **AOD hardware step counter** support for Global Play Store Mi Fitness across reboots and midnight rollovers.
+- **XNotify:** Rebuilt **Music Island** live audio sync (true silence/mute idle state, silent intro/buffering and Bluetooth/USB output recovery, live album-art colors); reduced Charging Island UI overhead, fixed HyperOS Settings third-party keyboard crash, expanded HyperOS 4.0/4.1 Distributed Files and tablet remote-control support, and fixed Turkish character search.
 
 See the full [changelog](CHANGELOG.md).
 
@@ -77,23 +77,23 @@ AGPL-3.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Not affiliated with Xiaom
 
 **XGoogle, XSecurity, XAod ve XNotify tek uygulama ve tek root modülünde, Xiaomi HyperOS için.**
 
-<p align="center"><img src="assets/xapps-overview-tr.jpg" alt="XApps 1.0.9 Özellikler" width="680"></p>
+<p align="center"><img src="assets/xapps-overview-tr.jpg" alt="XApps 1.0.10 Özellikler" width="680"></p>
 
 | Bölüm | Ne yapar |
 |---|---|
-| **XGoogle** | Güç tuşunda Google Asistan / Gemini, Daire Çizerek Arama, ekran kapalı donanım DSP Hey Google, Google Fotoğraflar sınırsız yedekleme ve cihaz taklidi, Çin ROM'larında Gemini dosya yükleme, Lens, canlı çeviri, Wallet, Passkey, Android Auto, GMS Çin kısıtlamasının kaldırılması ve dahası |
-| **XSecurity** | Yedek Arama (Çift SIM VoWiFi), Gözetleme Koruması (Anti-Peep), Canlı Ağ Hızı göstergesi, tüm uygulamalar için Baloncuklar, hızlı araçlı 2 sütunlu sade kenar çubuğu, 3B ana ekran küpü, Güvenlik uygulaması kilitleri, Oyun Turbo ve canlı Qualcomm GPP Süper Çözünürlük / Kare Ekleme, Video araç kutusu ekstraları, Core Patch, pil sağlığı, VoLTE / VoNR simgeleri, Cihazı Bul düzeltmesi ve sistem ayarları |
-| **XAod** | Kilit ekranı cam kitleri (tarih, hava durumu, alarm, pil, UV, hava kalitesi, adım, kulaklık/cihaz pili) ve Her Zaman Açık Ekran (AOD) kontrolleri (gri tonlama, ay takvimi, tam ekran AOD, amiral gemisi efektleri, yanma önleyici kaydırma, kenar parlaması, akıllı AOD ve karanlıkta kapanma) |
-| **XNotify** | Süper Ada canlı şarj gücü ve müzik spektrum çubukları, Xiaomi tablete telefon bildirimleri, her uygulamaya Xiaomi satır içi yanıt kutusu, açılır bildirim aksiyon boşluğu ve yanıt kutusu kenar boşluğu, parçacık temizleme animasyonu |
+| **XGoogle** | Güç tuşunda Google Asistan / Gemini, Daire Çizerek Arama, arama/Bluetooth korumalı ekran kapalı donanım DSP Hey Google, Google Metin Okuma (TTS), Google Fotoğraflar sınırsız yedekleme ve cihaz taklidi, Çin ROM'larında Gemini dosya yükleme, Lens, canlı çeviri, Wallet, Passkey, Android Auto, GMS Çin kısıtlamasının kaldırılması ve dahası |
+| **XSecurity** | Yedek Arama (Çift SIM VoWiFi), Gözetleme Koruması (Anti-Peep), Canlı Ağ Hızı göstergesi, tüm uygulamalar için Ağ Hızlandırma + arama, Xiaomi Yedekleme içi arama, Ana Ekrandan Google Arama, Gece Göz Koruması, tüm uygulamalar için Baloncuklar, hızlı araçlı 2 sütunlu sade kenar çubuğu, 3B ana ekran küpü, Güvenlik uygulaması kilit açmaları, Oyun Turbo ve Qualcomm GPP Süper Çözünürlük / Kare Ekleme, Video araç kutusu ekstraları, Core Patch, pil sağlığı, VoLTE / VoNR simgeleri, Cihazı Bul düzeltmesi ve sistem ayarları |
+| **XAod** | Kilit ekranı cam kitleri (tarih, hava durumu, alarm, pil, UV, hava kalitesi, Global Mi Fitness uyumlu donanım adım sayacı, kulaklık/cihaz pili) ve Her Zaman Açık Ekran (AOD) kontrolleri (gri tonlama, ay takvimi, tam ekran AOD, amiral gemisi efektleri, yanma önleyici kaydırma, kenar parlaması, akıllı AOD ve karanlıkta kapanma) |
+| **XNotify** | Süper Ada canlı şarj gücü ve yenilenmiş gerçek zamanlı müzik spektrum çubukları, Xiaomi tablete telefon bildirimleri, her uygulamaya Xiaomi satır içi yanıt kutusu, açılır bildirim aksiyon boşluğu ve yanıt kutusu kenar boşluğu, parçacık temizleme animasyonu |
 
-Her bölüm XApps ana ekranından açılıp kapanır. Kapalı bölüm hiç yüklenmez. Her bölümün kendi ayar ekranı vardır.
+Her bölüm XApps ana ekranından açılıp kapanır; başlığın hemen sağında yerleşik **FreePPS** hızlı şarj anahtarı bulunur. Kapalı bölüm hiç yüklenmez. Her bölümün kendi ayar ekranı vardır; Xiaomi, Redmi ve POCO tabletler donanımsız seçenekleri otomatik gizlerken telefonlar tüm özellikleri eksiksiz alır.
 
-### 1.0.9'da yeni
+### 1.0.10'da yeni
 
-- **XGoogle:** Google Fotoğraflar sınırsız yedekleme ve cihaz taklidi özellik bazlı anahtarlar, klasör yedekleme, Android 15–17 uyumluluğu ve 11 dil desteğiyle birleştirildi; kararlı açılış algılamalı ve aktif oturumları kesmeyen "Hey Google" donanım DSP anahtarı eklendi; Çin HyperOS'ta Gemini'ye resim dışı dosya yükleme sorunu çözüldü; kilit ekranı Google Wallet akışı, Passkey uyumluluğu (#3), Çin HyperOS 3'te güç tuşuyla Wallet (#2) ve LSPosed 2.x parazit yöneticisi açılışı düzeltildi.
-- **XSecurity ve XAod:** Yedek Arama (Çift SIM VoWiFi, varsayılan kapalı), Gözetleme Koruması (Anti-Peep), Canlı Ağ Hızı göstergesi, tüm uygulamalar için Baloncuklar, 2×2 hızlı araçlı 2 sütunlu sade kenar çubuğu, 3B ana ekran küpü ve canlı Video araç kutusu üst bildirim geçişi eklendi; kilit ekranı kitleri, Core Patch anahtarları, Günlük Veri Limiti sıfırlama ve AOD karanlıkta kapanma süresi iyileştirildi.
-- **XNotify:** Ekstra aksiyon düğmesi boşluğu artık yalnızca açılır (yüzen) bildirimlere uygulanıyor, satır içi yanıt kutusuna kenar boşluğu eklendi ve daraltılmış bildirimlerdeki boş küçük resim şeritleri kaldırıldı (#1); yerel ağ simge aktarımı kimlik doğrulamalı belirteç ve paket filtresiyle güvenceye alındı, Süper Ada şarj gücü, müzik spektrumu, parçacık temizleme, satır içi yanıt ve HyperOS Ayarlar kararlılığı iyileştirildi.
-- **XApps ve Modül:** Canlı oyun beyaz listesi eşitlemesindeki tüm çalışma zamanı bind-mount işlemleri kaldırıldı, modül içi sağlayıcı ve APK imza doğrulaması sıkılaştırıldı, döndürmede ayar geri yükleme, anahtar bazlı geri alma takibi ve isteğe bağlı özel sürüm imzalama desteği eklendi.
+- **XApps ve Modül:** Başlığın hemen yanında canlı aç/kapa düğmesiyle yerleşik **FreePPS** hızlı şarj eklendi; Xiaomi / Redmi / POCO tabletler için otomatik uyumluluk ve 2 sütunlu düzen eklendi (telefonlarda sıfır filtreleme); HyperOS 4.1 (Android 17), EEA Global, Xiaomi 18 Pro Max ve Xiaomi Pad 9 Pro Max uyumu (XRING/MediaTek korumalarıyla) genişletildi; ana ekrana GitHub/Telegram bağlantıları ve ZIP içine lisans dosyaları eklendi.
+- **XGoogle:** **Google Metin Okuma (TTS)** yönlendirmesi ve donanım "Hey Google" için telefon/Bluetooth arama koruması eklendi; kilit ekranında güç tuşuyla Google Cüzdan açma, kilit ekranı Lens Talk, Quick Share, çoklu kullanıcı/Global Passkey ve Google Fotoğraflar Video Boost / önbellek / depolama açma / Güvenli Mod sorunları giderildi.
+- **XSecurity ve XAod:** **Tüm uygulamalar için Ağ Hızlandırma + arama**, **Xiaomi Yedekleme içi arama**, **Ana Ekrandan Google Arama** ve **Gece Göz Koruması** eklendi; Oyun Turbo ve Akıllı Çerçeve Oranı kararlılığı artırıldı; 5G SA **VoNR** / **HD+** simgeleri (Global/EEA ve HyperOS 4.1 dahil), Global/tablet Gelişmiş Klavye, Android 17 Amiral Gemisi modu, EEA Tema doğrulaması ve Global Mi Fitness ile çalışan **donanım AOD adım sayacı** düzeltildi.
+- **XNotify:** **Müzik Adası** canlı ses senkronizasyonu baştan yenilendi (sessizde sahte dalga yok, sessiz giriş/tamponlama ve Bluetooth/USB geçişinde donmama, canlı kapak renkleri); Şarj Adası takılmaları, 3. parti klavyede Ayarlar çökmesi, HyperOS 4.0/4.1 Dağıtık Dosyalar / tablet uzaktan kontrol ve Türkçe karakter araması düzeltildi.
 
 Tüm ayrıntılar için [değişiklik notuna](CHANGELOG.md) bakın.
 

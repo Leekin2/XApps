@@ -1,0 +1,17 @@
+[package]
+name = "xapps-freepps"
+version = "1.7.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+authors = ["Seyud", "Leekin"]
+description = "Event-driven public USB PD PPS unlock daemon for XApps, derived from Seyud/FreePPS v1.7.0 (GPL-3.0-or-later)"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

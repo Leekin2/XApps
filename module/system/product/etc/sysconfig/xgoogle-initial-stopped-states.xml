@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Official EEA Global (madrid OS4.0.7.0.XEOEUXM) google-initial-package-stopped-states.xml:
+     keeps core Google system packages unstopped on initial scan when config_stopSystemPackagesByDefault=true. -->
+<config>
+    <initial-package-state package="com.android.chrome" stopped="false" />
+    <initial-package-state package="com.android.vending" stopped="false" />
+    <initial-package-state package="com.google.android.apps.docs" stopped="false" />
+    <initial-package-state package="com.google.android.apps.maps" stopped="false" />
+    <initial-package-state package="com.google.android.apps.messaging" stopped="false" />
+    <initial-package-state package="com.google.android.apps.nbu.files" stopped="false" />
+    <initial-package-state package="com.google.android.apps.photos" stopped="false" />
+    <initial-package-state package="com.google.android.apps.youtube.music" stopped="false" />
+    <initial-package-state package="com.google.android.calendar" stopped="false" />
+    <initial-package-state package="com.google.android.contacts" stopped="false" />
+    <initial-package-state package="com.google.android.gm" stopped="false" />
+    <initial-package-state package="com.google.android.googlequicksearchbox" stopped="false" />
+    <initial-package-state package="com.google.android.videos" stopped="false" />
+    <initial-package-state package="com.google.android.youtube" stopped="false" />
+</config>

@@ -30,11 +30,17 @@ internal object ContextualSearchHooks {
             val key = "$packageName:contextual-search-config:${cls.name}"
             if (!installedHooks.add(key)) return@let
             runCatching {
-                XposedHelpers.findAndHookMethod(
+                val method = XposedHelpers.findMethodExact(
                     cls,
                     "deviceHasConfigString",
-                    Context::class.java,
-                    Int::class.javaPrimitiveType,
+                    arrayOf(Context::class.java, Int::class.javaPrimitiveType!!),
+                )
+                XposedBridge.deoptimize(method)
+                cls.declaredMethods
+                    .filter { it.name == "startOtherServices" && !Modifier.isAbstract(it.modifiers) }
+                    .forEach { XposedBridge.deoptimize(it) }
+                XposedBridge.hookMethod(
+                    method,
                     object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             if (!isCircleFeatureEnabled()) return
@@ -106,8 +112,15 @@ internal object ContextualSearchHooks {
         }
     }
     private object ContextualSearchIdentityHook : XC_MethodHook() {
+        private const val PER_USER_RANGE = 100_000
+
         override fun beforeHookedMethod(param: MethodHookParam) {
             if (!isCircleFeatureEnabled() || !isTrustedContextualSearchCaller()) return
+            // Only clear calling identity for User 0. For Second Space / secondary users, clearing
+            // identity flattens Binder.getCallingUserHandle() to User 0; enforcePermission is
+            // already bypassed above and AOSP switches to clean identity after capturing userId.
+            val callingUserId = Binder.getCallingUid() / PER_USER_RANGE
+            if (callingUserId != 0) return
             // Store per-invocation token on MethodHookParam so nested startContextualSearch
             // overloads never clobber or leak the outer caller's Binder identity.
             param.extra = Binder.clearCallingIdentity()
@@ -163,14 +176,21 @@ internal object ContextualSearchHooks {
     }
     private fun isTrustedContextualSearchCaller(): Boolean {
         val uid = Binder.getCallingUid()
-        if (uid == Process.SYSTEM_UID) return true
-        return runCatching {
-            val context = systemContext ?: findSystemContext() ?: return@runCatching false
-            val packages = context.packageManager.getPackagesForUid(uid) ?: return@runCatching false
-            // HyperOS routes the nav-handle long press through XiaoAi (see XiaoAiNavRedirectHooks).
-            packages.contains(SYSTEM_UI_PACKAGE) ||
-                packages.contains(XiaoAiNavRedirectHooks.XIAOAI_PACKAGE)
-        }.getOrDefault(false)
+        if (uid < 0) return false
+        val appId = uid % 100_000
+        if (appId == Process.SYSTEM_UID || appId == Process.ROOT_UID) return true
+        val token = Binder.clearCallingIdentity()
+        return try {
+            runCatching {
+                val context = systemContext ?: findSystemContext() ?: return@runCatching false
+                val packages = context.packageManager.getPackagesForUid(uid) ?: return@runCatching false
+                // HyperOS routes the nav-handle long press through XiaoAi (see XiaoAiNavRedirectHooks).
+                packages.contains(SYSTEM_UI_PACKAGE) ||
+                    packages.contains(XiaoAiNavRedirectHooks.XIAOAI_PACKAGE)
+            }.getOrDefault(false)
+        } finally {
+            Binder.restoreCallingIdentity(token)
+        }
     }
     @Volatile
     private var contextualSearchConfigId: Int? = null

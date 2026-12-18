@@ -20,6 +20,7 @@
         <package android:name="com.miui.home" />
         <package android:name="com.miui.aod" />
         <package android:name="com.miui.screenshot" />
+        <package android:name="com.miui.backup" />
         <package android:name="com.miui.mediaeditor" />
         <package android:name="com.miui.gallery" />
         <package android:name="com.xiaomi.aicr" />

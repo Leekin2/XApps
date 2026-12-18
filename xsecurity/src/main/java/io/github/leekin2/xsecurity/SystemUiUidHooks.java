@@ -31,7 +31,23 @@ final class SystemUiUidHooks {
         Class<?> pkg = packageClass();
         Class<?> parser = parserClass();
         Method find = method(settings, "getPackageLPr", String.class);
-        Method sharedUser = method(settings, "getSharedUserSettingLPr", String.class);
+        Method sharedUserByPkg = null;
+        try { sharedUserByPkg = method(settings, "getSharedUserSettingLPr", setting); }
+        catch (NoSuchMethodException ignored) { }
+        Method sharedUserByName = null;
+        try { sharedUserByName = method(settings, "getSharedUserSettingLPr", String.class); }
+        catch (NoSuchMethodException ignored) { }
+        if (sharedUserByPkg == null && sharedUserByName == null) {
+            throw new NoSuchMethodException("Settings.getSharedUserSettingLPr");
+        }
+        Method pkgSharedUid = null;
+        if (sharedUserByPkg == null) {
+            try { pkgSharedUid = method(setting, "getSharedUserId"); }
+            catch (NoSuchMethodException ignored) { }
+        }
+        final Method resolveSharedByPkg = sharedUserByPkg;
+        final Method resolveSharedByName = sharedUserByName;
+        final Method readPkgSharedUid = pkgSharedUid;
         Method system = method(setting, "isSystem");
         Field uidName = shared.getDeclaredField("name");
         if (uidName.getType() != String.class || Modifier.isStatic(uidName.getModifiers())) {
@@ -65,7 +81,15 @@ final class SystemUiUidHooks {
                 try {
                     Object old = find.invoke(chain.getThisObject(), SYSTEM_UI);
                     if (old != null && Boolean.TRUE.equals(system.invoke(old))) {
-                        Object user = sharedUser.invoke(chain.getThisObject(), SYSTEM_UI);
+                        Object user = null;
+                        if (resolveSharedByPkg != null) {
+                            user = resolveSharedByPkg.invoke(chain.getThisObject(), old);
+                        } else if (resolveSharedByName != null && readPkgSharedUid != null) {
+                            Object suid = readPkgSharedUid.invoke(old);
+                            if (suid instanceof String s && !s.isBlank()) {
+                                user = resolveSharedByName.invoke(chain.getThisObject(), s);
+                            }
+                        }
                         Object name = user == null ? null : uidName.get(user);
                         if (name instanceof String text && !text.isBlank()) installedSharedUid = text;
                     }

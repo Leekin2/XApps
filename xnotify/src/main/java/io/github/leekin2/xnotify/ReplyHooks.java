@@ -37,6 +37,7 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -78,27 +79,19 @@ final class ReplyHooks {
 
     /** Cached MIUI blur methods so ROMs without them do not fail reflection on every view. */
     private static volatile boolean blurResolved;
-    private static Method blurBgMode, blurBgRadius, blurViewMode;
+    private static volatile Method blurBgMode, blurBgRadius, blurViewMode;
 
     /** Cached System UI action chip resource IDs: [bg, text, size, pad]. */
     private static volatile int[] actionResIds;
+    private static final int[][] CHIP_STEPS = {{14, 10}, {12, 8}, {10, 8}, {9, 6}, {8, 6}, {7, 5}, {6, 4}};
 
-    private static final Field MISSING_FIELD;
-    static {
-        try {
-            MISSING_FIELD = ReplyHooks.class.getDeclaredField("TAG");
-        } catch (NoSuchFieldException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
-
-    private static final ClassValue<Field> COLLAPSIBLE_INDENT_FIELD = new ClassValue<>() {
+    private static final ClassValue<Optional<Field>> COLLAPSIBLE_INDENT_FIELD = new ClassValue<>() {
         @Override
-        protected Field computeValue(Class<?> type) {
+        protected Optional<Field> computeValue(Class<?> type) {
             try {
-                return field(type, "mCollapsibleIndentDimen");
+                return Optional.of(field(type, "mCollapsibleIndentDimen"));
             } catch (NoSuchFieldException ignored) {
-                return MISSING_FIELD;
+                return Optional.empty();
             }
         }
     };
@@ -137,8 +130,12 @@ final class ReplyHooks {
         // miui_remote_input otherwise; remote_input is inflated nowhere else.
         Method inflate = LayoutInflater.class.getDeclaredMethod("inflate", int.class, ViewGroup.class, boolean.class);
         hook(inflate).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-            int id = (int) chain.getArg(0);
-            int[] ids = layouts((LayoutInflater) chain.getThisObject());
+            if (!(chain.getArg(0) instanceof Integer idVal)) return chain.proceed();
+            int id = idVal;
+            int[] cached = layouts;
+            if (cached != null && (cached[0] == 0 || id != cached[0])) return chain.proceed();
+            if (!(chain.getThisObject() instanceof LayoutInflater inflater)) return chain.proceed();
+            int[] ids = layouts(inflater);
             if (ids == null || id != ids[0]) return chain.proceed();
             Object[] args = chain.getArgs().toArray();
             args[0] = ids[1];
@@ -146,7 +143,9 @@ final class ReplyHooks {
         });
 
         // Animations, margins and the box background follow this check; keep them on Xiaomi's side.
-        Method showMiuiStyle = Class.forName(INJECTOR, false, loader)
+        // Initialize injector class before hooking so ART <clinit>/FixupStaticTrampolines finishes first.
+        Class<?> injectorClass = Class.forName(INJECTOR, true, loader);
+        Method showMiuiStyle = injectorClass
                 .getDeclaredMethod("showMiuiStyle", Class.forName(ROW, false, loader));
         boolean staticMiuiStyle = Modifier.isStatic(showMiuiStyle.getModifiers());
         AtomicBoolean miuiStyleInited = new AtomicBoolean(!staticMiuiStyle);
@@ -156,6 +155,13 @@ final class ReplyHooks {
             }
             return true;
         });
+        // Deoptimize callers on RemoteInputViewInjectorImp so ART 16/17 cannot inline showMiuiStyle().
+        for (Method m : injectorClass.getDeclaredMethods()) {
+            if (!"showMiuiStyle".equals(m.getName())
+                    && !Modifier.isAbstract(m.getModifiers()) && !Modifier.isNative(m.getModifiers())) {
+                try { xposed.deoptimize(m); } catch (Throwable ignored) { }
+            }
+        }
 
         // With the Xiaomi style the box fades out the action row by System UI's own id, which
         // Android's templates do not have; fall back to the framework's row.
@@ -165,7 +171,8 @@ final class ReplyHooks {
         hook(actions).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object found = chain.proceed();
             if (found != null || frameworkRow == 0) return found;
-            ViewParent parent = ((View) chain.getThisObject()).getParent();
+            if (!(chain.getThisObject() instanceof View self)) return null;
+            ViewParent parent = self.getParent();
             return parent instanceof ViewGroup group ? group.findViewById(frameworkRow) : null;
         });
 
@@ -186,8 +193,8 @@ final class ReplyHooks {
         Method tint = remoteInputView.getDeclaredMethod("setBackgroundTintColor", int.class, boolean.class);
         hook(tint).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object result = chain.proceed();
-            View view = (View) chain.getThisObject();
-            Context context = view == null ? null : view.getContext();
+            if (!(chain.getThisObject() instanceof View view)) return result;
+            Context context = view.getContext();
             if (context == null) return result;
             view.setBackground(null);
             // HyperOS picks white or black text per notification (lock screen, wallpaper colours),
@@ -195,8 +202,8 @@ final class ReplyHooks {
             boolean light = lightInk(view, night(context));
             Object injector = injectorField.get(view);
             if (injector != null) reshapeBox(miuiBgField.get(injector), context, light);
-            View content = (View) contentField.get(view);
-            if (content != null) reshapeBox(content.getBackground(), context, light);
+            Object rawContent = contentField.get(view);
+            if (rawContent instanceof View content) reshapeBox(content.getBackground(), context, light);
             Object edit = editField.get(view);
             if (edit instanceof TextView tv) {
                 tv.setTextColor(light ? 0xE6FFFFFF : 0xE6000000);
@@ -222,16 +229,19 @@ final class ReplyHooks {
         // larger grey send button.
         hook(finish).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object result = chain.proceed();
-            View view = (View) chain.getThisObject();
-            Context context = view == null ? null : view.getContext();
+            if (!(chain.getThisObject() instanceof View view)) return result;
+            Context context = view.getContext();
             if (context == null) return result;
             boolean isNight = night(context);
             Object injector = injectorField.get(view);
             if (injector != null) reshapeBox(miuiBgField.get(injector), context, isNight);
-            View content = (View) contentField.get(view);
+            Object rawContent = contentField.get(view);
+            View content = rawContent instanceof View v ? v : null;
             if (content != null) reshapeBox(content.getBackground(), context, isNight);
-            View send = (View) sendField.get(view);
-            View progress = (View) progressField.get(view);
+            Object rawSend = sendField.get(view);
+            View send = rawSend instanceof View v ? v : null;
+            Object rawProgress = progressField.get(view);
+            View progress = rawProgress instanceof View v ? v : null;
             if (send instanceof ImageView iv) {
                 iv.setImageDrawable(planeIcon(context));
                 iv.setScaleType(ImageView.ScaleType.CENTER);
@@ -254,6 +264,9 @@ final class ReplyHooks {
     }
 
     private static boolean night(Context context) {
+        if (context == null || context.getResources() == null || context.getResources().getConfiguration() == null) {
+            return false;
+        }
         return (context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
     }
@@ -481,9 +494,10 @@ final class ReplyHooks {
         Field uriField = field(entryClass, "remoteInputUri");
         Field spinningField = field(inputControllerField.getType(), "mSpinning");
 
-        Class<?> sendTask = Class.forName(SB + "policy.RemoteInputViewControllerImpl$onSendRemoteInputListener$1", false, loader);
-        Field outer = sendTask.getDeclaredField("this$0");
-        outer.setAccessible(true);
+        Class<?> sendTask = resolveSendRemoteInputTaskClass(controllerImpl, loader);
+        if (sendTask == null) throw new ClassNotFoundException("RemoteInputViewControllerImpl send listener");
+        Field outer = resolveOuterControllerField(sendTask, controllerImpl);
+        if (outer == null) throw new NoSuchFieldException(sendTask.getName() + ".this$0");
         Handler main = new Handler(Looper.getMainLooper());
         hook(sendTask.getDeclaredMethod("run")).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object result = chain.proceed();
@@ -492,19 +506,27 @@ final class ReplyHooks {
             Object entry = impl == null ? null : entryField.get(impl);
             Object inputController = impl == null ? null : inputControllerField.get(impl);
             if (entry == null || inputController == null) return result;
-            String key = (String) keyField.get(entry);
-            CharSequence rawText = (CharSequence) textField.get(entry);
-            if (key == null || rawText == null || rawText.length() == 0) return result;
+            Object rawKey = keyField.get(entry);
+            Object rawTextObj = textField.get(entry);
+            if (!(rawKey instanceof String key) || !(rawTextObj instanceof CharSequence rawText) || rawText.length() == 0) {
+                return result;
+            }
             String text = rawText.toString();
-            Map<?, ?> spinningAtSend = (Map<?, ?>) spinningField.get(inputController);
-            Object token = spinningAtSend == null ? null : spinningAtSend.get(key);
+            Object rawSpinningAtSend = spinningField.get(inputController);
+            Object token = rawSpinningAtSend instanceof Map<?, ?> m ? m.get(key) : null;
             if (token == null) return result;
             // Capture attachment metadata immediately before entry fields are cleared.
             Object mime = mimeField.get(entry);
             Object uri = uriField.get(entry);
+            WeakReference<Object> entryRef = new WeakReference<>(entry);
+            WeakReference<Object> controllerRef = new WeakReference<>(inputController);
             main.postDelayed(() -> {
                 try {
-                    Map<?, ?> spinning = (Map<?, ?>) spinningField.get(inputController);
+                    Object liveEntry = entryRef.get();
+                    Object liveController = controllerRef.get();
+                    if (liveEntry == null || liveController == null) return;
+                    Object rawSpinning = spinningField.get(liveController);
+                    Map<?, ?> spinning = rawSpinning instanceof Map<?, ?> m ? m : null;
                     WeakReference<Object> ref = coordinatorRef;
                     Object owner = ref == null ? null : ref.get();
                     // The app answered (WhatsApp reposts with the reply) or a newer reply replaced it: nothing to do.
@@ -522,7 +544,8 @@ final class ReplyHooks {
                         update = method(updater.getClass(), "onInternalNotificationUpdate", 2);
                         cachedUpdate = update;
                     }
-                    Object sbn = rebuild.invoke(rebuilder, entry, text, false, mime, uri);
+                    if (rebuild.getParameterCount() != 5 || update.getParameterCount() != 2) return;
+                    Object sbn = rebuild.invoke(rebuilder, liveEntry, text, false, mime, uri);
                     if (sbn != null) {
                         update.invoke(updater, sbn, "XNotify: reply sent, app did not update");
                         info("Reply shown in the notification (app did not update it)");
@@ -534,6 +557,62 @@ final class ReplyHooks {
             return result;
         });
         info("Sent replies: shown in the notification when the app does not update it");
+    }
+
+    /**
+     * Resolves the Runnable class backing {@code RemoteInputViewControllerImpl.onSendRemoteInputListener}
+     * without assuming the Kotlin compiler's {@code $1} suffix never shifts across SystemUI updates.
+     */
+    static Class<?> resolveSendRemoteInputTaskClass(Class<?> controllerImpl, ClassLoader loader) {
+        if (controllerImpl == null) return null;
+        try {
+            Field f = controllerImpl.getDeclaredField("onSendRemoteInputListener");
+            Class<?> fieldType = f.getType();
+            if (!fieldType.isInterface() && !Modifier.isAbstract(fieldType.getModifiers())
+                    && Runnable.class.isAssignableFrom(fieldType)) {
+                return fieldType;
+            }
+        } catch (NoSuchFieldException ignored) { }
+        Class<?> match = null;
+        try {
+            for (Class<?> inner : controllerImpl.getDeclaredClasses()) {
+                if (inner.isInterface() || Modifier.isAbstract(inner.getModifiers())) continue;
+                if (!Runnable.class.isAssignableFrom(inner)) continue;
+                if (inner.getName().contains("$onSendRemoteInputListener$")) {
+                    if (match != null) return null;
+                    match = inner;
+                }
+            }
+        } catch (Throwable ignored) { }
+        if (match != null) return match;
+        if (loader != null) {
+            try {
+                Class<?> fallback = Class.forName(controllerImpl.getName() + "$onSendRemoteInputListener$1", false, loader);
+                if (Runnable.class.isAssignableFrom(fallback)) return fallback;
+            } catch (ClassNotFoundException ignored) { }
+        }
+        return null;
+    }
+
+    /** Locates the enclosing controller reference on the send-listener Runnable. */
+    static Field resolveOuterControllerField(Class<?> taskClass, Class<?> controllerImpl) {
+        if (taskClass == null || controllerImpl == null) return null;
+        try {
+            Field f = taskClass.getDeclaredField("this$0");
+            if (controllerImpl.isAssignableFrom(f.getType())) {
+                f.setAccessible(true);
+                return f;
+            }
+        } catch (NoSuchFieldException ignored) { }
+        Field match = null;
+        for (Field f : taskClass.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers())) continue;
+            if (!controllerImpl.isAssignableFrom(f.getType())) continue;
+            if (match != null) return null;
+            match = f;
+        }
+        if (match != null) match.setAccessible(true);
+        return match;
     }
 
     private static Field field(Class<?> owner, String name) throws NoSuchFieldException {
@@ -610,8 +689,8 @@ final class ReplyHooks {
             Object result = chain.proceed();
             Object self = chain.getThisObject();
             Object holder = self == null ? null : injector.get(self);
-            View bubble = holder == null ? null : (View) button.get(holder);
-            if (bubble != null) bubble.setVisibility(View.GONE);
+            Object rawBubble = holder == null ? null : button.get(holder);
+            if (rawBubble instanceof View bubble) bubble.setVisibility(View.GONE);
             return result;
         });
         info("Bubble button hidden");
@@ -649,7 +728,7 @@ final class ReplyHooks {
                 systemRes.getIdentifier("conversation_image_message_container", "id", "android"),
                 systemRes.getIdentifier("right_icon", "id", "android")
         };
-        Method isHeadsUp = findNoArgBoolMethod(row, "isHeadsUp");
+        Method isHeadsUp = findNoArgBoolMethod(row, "isHeadsUpState", "isHeadsUp");
         Method isPinned = findNoArgBoolMethod(row, "isPinned");
 
         Method updated = wrapper.getDeclaredMethod("onContentUpdated", row);
@@ -657,9 +736,9 @@ final class ReplyHooks {
             Object result = chain.proceed();
             Object self = chain.getThisObject();
             if (self == null || !Boolean.TRUE.equals(isNative.invoke(null, self))) return result;
-            View content = (View) viewField.get(self);
-            View rowView = (View) chain.getArg(0);
-            if (content == null || rowView == null) return result;
+            Object rawContent = viewField.get(self);
+            Object rawRow = chain.getArg(0);
+            if (!(rawContent instanceof View content) || !(rawRow instanceof View rowView)) return result;
             // Coalesce rapid updates before the next frame.
             Object prev = content.getTag(TAG_STYLE_TASK);
             if (prev instanceof Runnable prevTask) content.removeCallbacks(prevTask);
@@ -789,35 +868,41 @@ final class ReplyHooks {
         return false;
     }
 
-    private static Method findNoArgBoolMethod(Class<?> owner, String name) {
-        try {
-            Method m = owner.getMethod(name);
-            if (m.getParameterCount() == 0 && (m.getReturnType() == boolean.class || m.getReturnType() == Boolean.class)) {
-                m.setAccessible(true);
-                return m;
-            }
-        } catch (Throwable ignored) { }
-        for (Class<?> c = owner; c != null; c = c.getSuperclass()) {
+    static Method findNoArgBoolMethod(Class<?> owner, String... names) {
+        if (owner == null || names == null) return null;
+        for (String name : names) {
+            if (name == null) continue;
             try {
-                Method m = c.getDeclaredMethod(name);
-                if (m.getReturnType() == boolean.class || m.getReturnType() == Boolean.class) {
+                Method m = owner.getMethod(name);
+                if (m.getParameterCount() == 0 && (m.getReturnType() == boolean.class || m.getReturnType() == Boolean.class)) {
                     m.setAccessible(true);
                     return m;
                 }
-            } catch (NoSuchMethodException ignored) { }
+            } catch (Throwable ignored) { }
+            for (Class<?> c = owner; c != null; c = c.getSuperclass()) {
+                try {
+                    Method m = c.getDeclaredMethod(name);
+                    if (m.getReturnType() == boolean.class || m.getReturnType() == Boolean.class) {
+                        m.setAccessible(true);
+                        return m;
+                    }
+                } catch (NoSuchMethodException ignored) { }
+            }
         }
         return null;
     }
 
     /** True while the row is shown as a heads-up pop-up (the only place the handle is drawn). */
     private static boolean isPopUp(View row, Method isHeadsUp, Method isPinned) {
-        for (Method m : new Method[] {isHeadsUp, isPinned}) {
-            if (m == null) continue;
+        if (isHeadsUp != null) {
             try {
-                if (Boolean.TRUE.equals(m.invoke(row))) return true;
-            } catch (Throwable ignored) {
-                // Not on this System UI build; try the next, else treat as not a pop-up.
-            }
+                if (Boolean.TRUE.equals(isHeadsUp.invoke(row))) return true;
+            } catch (Throwable ignored) { }
+        }
+        if (isPinned != null) {
+            try {
+                if (Boolean.TRUE.equals(isPinned.invoke(row))) return true;
+            } catch (Throwable ignored) { }
         }
         return false;
     }
@@ -855,12 +940,20 @@ final class ReplyHooks {
         float dp = res.getDisplayMetrics().density;
         // Same as the reply box: follow the notification's own text colour, not the theme.
         View title = findTitle(list);
-        boolean light = title instanceof TextView tv
-                ? lightInk(tv.getCurrentTextColor())
-                : lightInk(systemUi.getColor(text));
+        boolean light;
+        if (title instanceof TextView tv) {
+            light = lightInk(tv.getCurrentTextColor());
+        } else {
+            int fallbackColor;
+            try { fallbackColor = systemUi.getColor(text); } catch (Throwable ignored) { fallbackColor = night(systemUi) ? 0xFFFFFFFF : 0xFF000000; }
+            light = lightInk(fallbackColor);
+        }
         int chipColor = surface(systemUi, light, 0x26FFFFFF, 0x33000000, 0x17000000);
         int textColor = light ? 0xE6FFFFFF : 0xCC000000;
-        float textSizePx = size != 0 ? res.getDimension(size) : 0f;
+        float textSizePx = 0f;
+        if (size != 0) {
+            try { textSizePx = res.getDimension(size); } catch (Throwable ignored) { }
+        }
         float textWidth = 0f;
         for (Button button : buttons) {
             GradientDrawable chip = new GradientDrawable();
@@ -869,7 +962,7 @@ final class ReplyHooks {
             button.setBackground(chip);
             button.setBackgroundTintList(null);
             button.setTextColor(textColor);
-            if (size != 0) button.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx);
+            if (textSizePx > 0f) button.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx);
             button.setMinHeight(0);
             button.setMinimumHeight(0);
             button.setMinWidth(0);
@@ -884,18 +977,20 @@ final class ReplyHooks {
         // Xiaomi's chips are wider than Android's. When the row no longer fits beside the text
         // column, Android drops its start indent and the row jumps to the card edge (WhatsApp's
         // three buttons); tighten the chips step by step until it fits again.
-        int[][] steps = {{14, 10}, {12, 8}, {10, 8}, {9, 6}, {8, 6}, {7, 5}, {6, 4}};
         int available = list.getWidth() - list.getPaddingLeft() - list.getPaddingRight() - collapsibleIndent(list);
         int horizontal = Math.round(14 * dp);
         int gap = Math.round(10 * dp);
-        for (int[] step : steps) {
+        for (int[] step : CHIP_STEPS) {
             horizontal = Math.round(step[0] * dp);
             gap = Math.round(step[1] * dp);
             int used = Math.round(textWidth) + buttons.size() * 2 * horizontal + Math.max(0, buttons.size() - 1) * gap;
             if (available <= 0 || used < available) break;
         }
 
-        int vertical = pad != 0 ? res.getDimensionPixelSize(pad) : Math.round(7 * dp);
+        int vertical = Math.round(7 * dp);
+        if (pad != 0) {
+            try { vertical = res.getDimensionPixelSize(pad); } catch (Throwable ignored) { }
+        }
         for (int i = 0; i < buttons.size(); i++) {
             Button button = buttons.get(i);
             button.setPadding(horizontal, vertical, horizontal, vertical);
@@ -910,10 +1005,10 @@ final class ReplyHooks {
 
     /** The start indent NotificationActionListLayout drops when the row does not fit. */
     private static int collapsibleIndent(View list) {
-        Field f = COLLAPSIBLE_INDENT_FIELD.get(list.getClass());
-        if (f == MISSING_FIELD) return 0;
+        Optional<Field> f = COLLAPSIBLE_INDENT_FIELD.get(list.getClass());
+        if (f.isEmpty()) return 0;
         try {
-            int dimen = f.getInt(list);
+            int dimen = f.get().getInt(list);
             return dimen == 0 ? 0 : list.getResources().getDimensionPixelOffset(dimen);
         } catch (Throwable t) {
             return 0;

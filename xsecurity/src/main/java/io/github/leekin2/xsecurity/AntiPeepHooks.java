@@ -11,12 +11,14 @@ import android.graphics.Bitmap;
 import android.graphics.ImageFormat;
 import android.graphics.Matrix;
 import android.graphics.PointF;
+import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.display.DisplayManager;
 import android.media.FaceDetector;
 import android.media.Image;
 import android.media.ImageReader;
@@ -25,6 +27,7 @@ import android.os.HandlerThread;
 import android.os.Looper;
 import android.util.Log;
 import android.util.Range;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.TextureView;
@@ -32,6 +35,7 @@ import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+import io.github.leekin2.xapps.common.DeviceCapabilities;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
@@ -65,7 +69,16 @@ final class AntiPeepHooks {
     private static final int FEAT_LEN = FEAT_DIM * FEAT_DIM;
     private static final int MAX_POSES = 3;
     private static final long POLL_INTERVAL_MS = 1200L;
-    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static volatile Handler mainHandler;
+
+    private static Handler mainHandler() {
+        Handler h = mainHandler;
+        if (h == null) {
+            h = new Handler(Looper.getMainLooper());
+            mainHandler = h;
+        }
+        return h;
+    }
 
     private static volatile boolean active;
     private static volatile boolean screenOff;
@@ -73,12 +86,14 @@ final class AntiPeepHooks {
     private static volatile boolean openingCamera;
     private static volatile Object activeAonManager;
     private static volatile Method cachedDispatch;
+    private static volatile Field cachedBoundField;
+    private static volatile Field cachedRunningField;
     private static volatile float[][] ownerTemplates;
     private static int strangerStreak;
 
     private static HandlerThread camThread;
     private static Handler camHandler;
-    private static CameraDevice camDevice;
+    private static volatile CameraDevice camDevice;
     private static CameraCaptureSession camSession;
     private static ImageReader imageReader;
     private static CaptureRequest singleCaptureReq;
@@ -89,6 +104,7 @@ final class AntiPeepHooks {
     private static Range<Integer> lowFpsRange;
     private static CameraManager.AvailabilityCallback availCallback;
     private static BroadcastReceiver screenReceiver;
+    private static volatile Context registeredCtx;
 
     private AntiPeepHooks() { }
 
@@ -118,13 +134,38 @@ final class AntiPeepHooks {
             List<Method> supportMethods = targets.inClassUsing("peep_utils_support", peepUtils, "boolean", 0, "supportAntiPeeping: not above os3 version");
             for (Method m : supportMethods) {
                 hooks.constant(m, true);
+                hooks.deoptimize(m);
             }
             List<Method> skip = new java.util.ArrayList<>(supportMethods);
             skip.addAll(targets.inClassUsing("peep_utils_enabled", peepUtils, "boolean", 0, "is_anti_peeping_enable"));
             skip.addAll(targets.inClassUsing("peep_utils_pixel", peepUtils, "boolean", 0, "ro.sf.support_privacy_shield"));
+            skip.addAll(targets.inClassUsing("peep_utils_v2_pixel", peepUtils, "boolean", 0, "supportAntiPeepingV2: not support pixel privacy"));
+            skip.addAll(targets.inClassUsing("peep_utils_v2_owner", peepUtils, "boolean", 0, "supportAntiPeepingV2: not owner"));
+            // Also exclude any 0-arg static boolean wrapper in PeepingUtils that directly delegates to a V2/pixel-privacy gate,
+            // and directly hook + deoptimize V1 support wrapper callers (e.g. t3.g.j -> t3.g.b) against ART inlining.
+            Set<Method> v2AndPixelGates = new LinkedHashSet<>(skip);
+            v2AndPixelGates.removeAll(supportMethods);
+            Set<Method> supportSet = new LinkedHashSet<>(supportMethods);
             for (Method m : peepUtils.getDeclaredMethods()) {
-                if (m.getReturnType() == boolean.class && m.getParameterCount() == 0
-                        && Modifier.isStatic(m.getModifiers()) && !skip.contains(m)) {
+                if (isPeepingFaceCheckCandidate(m, skip)) {
+                    try {
+                        for (Method invoked : targets.invokedBy("peep_utils_inv_" + m.getName(), m)) {
+                            if (v2AndPixelGates.contains(invoked)) {
+                                skip.add(m);
+                                break;
+                            }
+                            if (supportSet.contains(invoked)) {
+                                hooks.constant(m, true);
+                                hooks.deoptimize(m);
+                                skip.add(m);
+                                break;
+                            }
+                        }
+                    } catch (Throwable ignored) { }
+                }
+            }
+            for (Method m : peepUtils.getDeclaredMethods()) {
+                if (isPeepingFaceCheckCandidate(m, skip)) {
                     hooks.install(m, chain -> {
                         if (Boolean.TRUE.equals(chain.proceed())) return true;
                         Context ctx = currentApp();
@@ -164,14 +205,18 @@ final class AntiPeepHooks {
         }
         cachedDispatch = dispatch;
 
-        // m() = bind: no-op (no com.xiaomi.aon service on non-AON devices)
+        // m() = bind: no-op (no com.xiaomi.aon service on non-AON devices), mark bound field true
         List<Method> bindMethods = targets.inClassUsing("peep_aon_bind", aonCls, "void", 0, "bind: not supported");
-        for (Method m : bindMethods) {
-            hooks.install(m, chain -> null);
-        }
-        // isBound check: target only MiAONManager.isBound via DexKit so state queries like isRunning() stay intact.
         List<Method> startMethods = targets.inClassUsing("peep_aon_start", aonCls, "void", 3, "startAONFaceCheck: type ");
         List<Method> stopMethods = targets.inClassUsing("peep_aon_stop", aonCls, "int", 1, "endAONFaceCheck: type ");
+        resolveAonStateFields(targets, aonCls, bindMethods, startMethods);
+        for (Method m : bindMethods) {
+            hooks.install(m, chain -> {
+                setBoundFlag(chain.getThisObject(), true);
+                return null;
+            });
+        }
+        // isBound check: target only MiAONManager.isBound via DexKit so state queries like isRunning() stay intact.
         for (Method m : resolveIsBoundMethods(targets, aonCls, bindMethods, startMethods, stopMethods)) {
             hooks.constant(m, true);
         }
@@ -195,11 +240,78 @@ final class AntiPeepHooks {
         hooks.info("Anti-Peep front-camera engine ready");
     }
 
+    /**
+     * Resolves MiAONManager's boolean state fields version-independently:
+     * - boundField is referenced by BOTH bind() and startAONFaceCheck()
+     * - runningField is referenced by startAONFaceCheck() and NOT by bind()
+     */
+    private static void resolveAonStateFields(DexTargets targets, Class<?> aonCls,
+                                              List<Method> bindMethods, List<Method> startMethods) {
+        Field bound = null;
+        Field running = null;
+        try {
+            for (Field f : aonCls.getDeclaredFields()) {
+                if (f.getType() != boolean.class || Modifier.isStatic(f.getModifiers())) continue;
+                String fname = f.getName();
+                List<Method> users = targets.matching("peep_aon_field_" + fname, () ->
+                        MethodMatcher.create().declaredClass(aonCls.getName())
+                                .addUsingField(FieldMatcher.create().declaredClass(aonCls.getName())
+                                        .name(fname).type("boolean")));
+                boolean inBind = false, inStart = false;
+                for (Method u : users) {
+                    if (bindMethods.contains(u)) inBind = true;
+                    if (startMethods.contains(u)) inStart = true;
+                }
+                if (inBind && inStart && bound == null) {
+                    f.setAccessible(true);
+                    bound = f;
+                } else if (inStart && !inBind && running == null) {
+                    f.setAccessible(true);
+                    running = f;
+                }
+            }
+        } catch (Throwable ignored) { }
+        if (bound == null) {
+            try {
+                Field f = aonCls.getDeclaredField("c");
+                if (f.getType() == boolean.class) { f.setAccessible(true); bound = f; }
+            } catch (NoSuchFieldException ignored) { }
+        }
+        if (running == null) {
+            try {
+                Field f = aonCls.getDeclaredField("e");
+                if (f.getType() == boolean.class) { f.setAccessible(true); running = f; }
+            } catch (NoSuchFieldException ignored) { }
+        }
+        cachedBoundField = bound;
+        cachedRunningField = running;
+    }
+
     private static Set<Method> resolveIsBoundMethods(DexTargets targets, Class<?> aonCls,
                                                      List<Method> bindMethods, List<Method> startMethods,
                                                      List<Method> stopMethods) {
         Set<Method> out = new LinkedHashSet<>();
         try {
+            // 1. Primary: 0-arg instance boolean getter that reads the resolved boundField (e.g. MiAONManager.q()).
+            Field bound = cachedBoundField;
+            if (bound != null) {
+                Field running = cachedRunningField;
+                List<Method> runningReaders = running == null ? List.of() : targets.matching("peep_aon_run_readers", () ->
+                        MethodMatcher.create().declaredClass(aonCls.getName()).returnType("boolean").paramCount(0)
+                                .addUsingField(FieldMatcher.create().declaredClass(aonCls.getName())
+                                        .name(running.getName()).type("boolean")));
+                for (Method m : targets.matching("peep_aon_bound_readers", () ->
+                        MethodMatcher.create().declaredClass(aonCls.getName()).returnType("boolean").paramCount(0)
+                                .addUsingField(FieldMatcher.create().declaredClass(aonCls.getName())
+                                        .name(bound.getName()).type("boolean")))) {
+                    if (!Modifier.isStatic(m.getModifiers()) && !Modifier.isAbstract(m.getModifiers())
+                            && !runningReaders.contains(m)) {
+                        out.add(m);
+                    }
+                }
+                if (!out.isEmpty()) return out;
+            }
+
             for (Method m : targets.inClassUsing("peep_aon_isbound_str", aonCls, "boolean", 0, "isBound")) {
                 if (!Modifier.isStatic(m.getModifiers()) && !Modifier.isAbstract(m.getModifiers())) out.add(m);
             }
@@ -213,14 +325,6 @@ final class AntiPeepHooks {
             }
             if (!out.isEmpty()) return out;
 
-            // Exclude methods that read a boolean field (e.g. running flag `e`), keeping binder/service checks.
-            Set<Method> boolFieldReaders = new LinkedHashSet<>(targets.matching("peep_aon_bool_field", () ->
-                    MethodMatcher.create().declaredClass(aonCls.getName()).returnType("boolean").paramCount(0)
-                            .addUsingField(FieldMatcher.create().declaredClass(aonCls.getName()).type("boolean"))));
-            for (Method m : startInv) {
-                if (!boolFieldReaders.contains(m)) out.add(m);
-            }
-            if (!out.isEmpty()) return out;
             out.addAll(startInv);
         } catch (Throwable ignored) { }
         if (out.isEmpty()) {
@@ -248,7 +352,16 @@ final class AntiPeepHooks {
         return out;
     }
 
+    /** True only for 0-arg static boolean PeepingUtils helpers NOT excluded by support/enabled/V2 pixel-privacy guards. */
+    static boolean isPeepingFaceCheckCandidate(Method method, java.util.Collection<Method> excluded) {
+        if (method == null) return false;
+        if (method.getReturnType() != boolean.class || method.getParameterCount() != 0) return false;
+        if (!Modifier.isStatic(method.getModifiers()) || Modifier.isAbstract(method.getModifiers())) return false;
+        return excluded == null || !excluded.contains(method);
+    }
+
     private static boolean hasRealHardwareAon() {
+        if (DeviceCapabilities.hasHardwareAon()) return true;
         try {
             Class<?> fp = Class.forName("miui.util.FeatureParser");
             return Boolean.TRUE.equals(fp.getMethod("getBoolean", String.class, boolean.class)
@@ -258,13 +371,94 @@ final class AntiPeepHooks {
         }
     }
 
+    static int surfaceRotationToDegrees(int surfaceRotation) {
+        return switch (surfaceRotation) {
+            case Surface.ROTATION_90 -> 90;
+            case Surface.ROTATION_180 -> 180;
+            case Surface.ROTATION_270 -> 270;
+            default -> 0;
+        };
+    }
+
+    /**
+     * Computes clockwise rotation needed to orient a front-camera sensor frame upright for
+     * FaceDetector given the current {@link Display#getRotation()} value. Preserves the
+     * portrait phone behaviour ({@code sensorOrientation=270, ROTATION_0 -> 270}).
+     */
+    static int computeFrontCameraRotation(int sensorOri, int surfaceRotation) {
+        int deg = (sensorOri + surfaceRotationToDegrees(surfaceRotation)) % 360;
+        return deg < 0 ? deg + 360 : deg;
+    }
+
+    /** Rotation applied to a Camera2 TextureView preview buffer for the given display rotation. */
+    static int previewTransformRotationDegrees(int surfaceRotation) {
+        return switch (surfaceRotation) {
+            case Surface.ROTATION_90 -> -90;
+            case Surface.ROTATION_180 -> 180;
+            case Surface.ROTATION_270 -> 90;
+            default -> 0;
+        };
+    }
+
+    private static int currentDisplayRotation(Context ctx) {
+        if (ctx == null) return Surface.ROTATION_0;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                Display d = ctx.getDisplay();
+                if (d != null) return d.getRotation();
+            }
+        } catch (Throwable ignored) { }
+        try {
+            DisplayManager dm = ctx.getSystemService(DisplayManager.class);
+            Display d = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+            if (d != null) return d.getRotation();
+        } catch (Throwable ignored) { }
+        return Surface.ROTATION_0;
+    }
+
+    private static void configurePreviewTransform(TextureView preview, Context ctx,
+                                                  int viewWidth, int viewHeight,
+                                                  int bufferWidth, int bufferHeight) {
+        if (preview == null || viewWidth <= 0 || viewHeight <= 0 || bufferWidth <= 0 || bufferHeight <= 0) return;
+        int rotation = currentDisplayRotation(ctx);
+        int rotDeg = previewTransformRotationDegrees(rotation);
+        Matrix matrix = new Matrix();
+        if (rotDeg != 0) {
+            RectF viewRect = new RectF(0, 0, viewWidth, viewHeight);
+            boolean sensorPortrait = (sensorOrientation == 90 || sensorOrientation == 270);
+            float natW = sensorPortrait ? bufferHeight : bufferWidth;
+            float natH = sensorPortrait ? bufferWidth : bufferHeight;
+            RectF bufferRect = new RectF(0, 0, natW, natH);
+            float centerX = viewRect.centerX();
+            float centerY = viewRect.centerY();
+            if (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) {
+                bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY());
+                matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL);
+                float scale = Math.max((float) viewWidth / natH, (float) viewHeight / natW);
+                matrix.postScale(scale, scale, centerX, centerY);
+            }
+            matrix.postRotate(rotDeg, centerX, centerY);
+        }
+        preview.setTransform(matrix);
+    }
+
+    private static void setBoundFlag(Object mgr, boolean bound) {
+        Field f = cachedBoundField;
+        if (mgr == null || f == null) return;
+        try { f.setBoolean(mgr, bound); } catch (Throwable ignored) { }
+    }
+
     private static void setRunningFlag(Object mgr, boolean running) {
         if (mgr == null) return;
+        Field f = cachedRunningField;
+        if (f != null) {
+            try { f.setBoolean(mgr, running); return; } catch (Throwable ignored) { }
+        }
         try {
-            for (Field f : mgr.getClass().getDeclaredFields()) {
-                if (f.getType() == boolean.class && f.getName().equals("e")) {
-                    f.setAccessible(true);
-                    f.setBoolean(mgr, running);
+            for (Field cand : mgr.getClass().getDeclaredFields()) {
+                if (cand.getType() == boolean.class && cand.getName().equals("e")) {
+                    cand.setAccessible(true);
+                    cand.setBoolean(mgr, running);
                     return;
                 }
             }
@@ -321,7 +515,10 @@ final class AntiPeepHooks {
         ensureCamThread();
 
         if (screenReceiver == null) {
-            screenReceiver = new BroadcastReceiver() {
+            Context regCtx = ctx.getApplicationContext();
+            if (regCtx == null) regCtx = ctx;
+            registeredCtx = regCtx;
+            BroadcastReceiver receiver = new BroadcastReceiver() {
                 @Override public void onReceive(Context c, Intent intent) {
                     if (intent == null) return;
                     if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
@@ -329,7 +526,8 @@ final class AntiPeepHooks {
                         closeCameraAsync();
                     } else if (Intent.ACTION_USER_PRESENT.equals(intent.getAction())) {
                         screenOff = false;
-                        if (active && !cameraBusyExternal) openCameraAsync(c.getApplicationContext());
+                        Context app = c != null ? c.getApplicationContext() : currentApp();
+                        if (active && !cameraBusyExternal && app != null) openCameraAsync(app);
                     }
                 }
             };
@@ -338,15 +536,20 @@ final class AntiPeepHooks {
             f.addAction(Intent.ACTION_USER_PRESENT);
             try {
                 if (android.os.Build.VERSION.SDK_INT >= 33) {
-                    ctx.registerReceiver(screenReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+                    regCtx.registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED);
                 } else {
-                    ctx.registerReceiver(screenReceiver, f);
+                    regCtx.registerReceiver(receiver, f);
                 }
+                screenReceiver = receiver;
             } catch (Throwable ignored) { }
         }
 
         if (availCallback == null) {
-            availCallback = new CameraManager.AvailabilityCallback() {
+            if (registeredCtx == null) {
+                Context regCtx = ctx.getApplicationContext();
+                registeredCtx = regCtx != null ? regCtx : ctx;
+            }
+            CameraManager.AvailabilityCallback cb = new CameraManager.AvailabilityCallback() {
                 @Override public void onCameraUnavailable(String cameraId) {
                     if (cameraId.equals(frontCamId) && camDevice == null && !openingCamera) {
                         cameraBusyExternal = true;
@@ -359,7 +562,10 @@ final class AntiPeepHooks {
                     }
                 }
             };
-            try { cm.registerAvailabilityCallback(availCallback, camHandler); } catch (Throwable ignored) { }
+            try {
+                cm.registerAvailabilityCallback(cb, camHandler);
+                availCallback = cb;
+            } catch (Throwable ignored) { }
         }
         openCameraAsync(ctx);
     }
@@ -369,7 +575,7 @@ final class AntiPeepHooks {
         activeAonManager = null;
         strangerStreak = 0;
         closeCameraAsync();
-        Context ctx = currentApp();
+        Context ctx = registeredCtx != null ? registeredCtx : currentApp();
         if (ctx != null && availCallback != null) {
             try {
                 CameraManager cm = ctx.getSystemService(CameraManager.class);
@@ -381,6 +587,7 @@ final class AntiPeepHooks {
             try { ctx.unregisterReceiver(screenReceiver); } catch (Throwable ignored) { }
             screenReceiver = null;
         }
+        registeredCtx = null;
     }
 
     private static String findFrontCamera(CameraManager cm) {
@@ -414,7 +621,7 @@ final class AntiPeepHooks {
 
     private static void openCameraAsync(Context ctx) {
         Handler h = camHandler;
-        if (h == null) return;
+        if (h == null || ctx == null) return;
         h.post(() -> {
             if (!active || screenOff || camDevice != null || openingCamera
                     || frontCamId == null || cameraBusyExternal) return;
@@ -433,10 +640,14 @@ final class AntiPeepHooks {
                             warmupRemaining--;
                             return;
                         }
-                        Bitmap bmp = yuvToRgb565(img, sensorOrientation, true);
+                        int rot = computeFrontCameraRotation(sensorOrientation, currentDisplayRotation(ctx));
+                        Bitmap bmp = yuvToRgb565(img, rot, true);
                         if (bmp != null) {
-                            analyzeFrame(bmp);
-                            bmp.recycle();
+                            try {
+                                analyzeFrame(bmp);
+                            } finally {
+                                bmp.recycle();
+                            }
                         }
                     } catch (Throwable ignored) { }
                 }, h);
@@ -487,14 +698,15 @@ final class AntiPeepHooks {
                     }
                     @Override public void onDisconnected(CameraDevice camera) {
                         openingCamera = false;
-                        if (camDevice == null) {
+                        cameraBusyExternal = true;
+                        if (camDevice != camera) {
                             try { camera.close(); } catch (Throwable ignored) { }
                         }
                         closeCameraInternal();
                     }
                     @Override public void onError(CameraDevice camera, int error) {
                         openingCamera = false;
-                        if (camDevice == null) {
+                        if (camDevice != camera) {
                             try { camera.close(); } catch (Throwable ignored) { }
                         }
                         closeCameraInternal();
@@ -579,7 +791,7 @@ final class AntiPeepHooks {
         if (mgr == null || dispatch == null) return;
         int[] data = new int[14];
         data[6] = peepDetected ? 1 : 0;
-        MAIN_HANDLER.post(() -> {
+        mainHandler().post(() -> {
             try { dispatch.invoke(mgr, (Object) data); } catch (Throwable ignored) { }
         });
     }
@@ -632,18 +844,21 @@ final class AntiPeepHooks {
         if (right - left < 16 || bottom - top < 16) return null;
         Bitmap crop = Bitmap.createBitmap(bmp, left, top, right - left, bottom - top);
         Bitmap small = Bitmap.createScaledBitmap(crop, FEAT_DIM, FEAT_DIM, true);
-        crop.recycle();
+        if (small != crop) crop.recycle();
         float[] vec = new float[FEAT_LEN];
         double mean = 0;
-        for (int y = 0; y < FEAT_DIM; y++) {
-            for (int x = 0; x < FEAT_DIM; x++) {
-                int c = small.getPixel(x, y);
-                float lum = (0.299f * ((c >> 16) & 0xFF) + 0.587f * ((c >> 8) & 0xFF) + 0.114f * (c & 0xFF)) / 255f;
-                vec[y * FEAT_DIM + x] = lum;
-                mean += lum;
+        try {
+            for (int y = 0; y < FEAT_DIM; y++) {
+                for (int x = 0; x < FEAT_DIM; x++) {
+                    int c = small.getPixel(x, y);
+                    float lum = (0.299f * ((c >> 16) & 0xFF) + 0.587f * ((c >> 8) & 0xFF) + 0.114f * (c & 0xFF)) / 255f;
+                    vec[y * FEAT_DIM + x] = lum;
+                    mean += lum;
+                }
             }
+        } finally {
+            small.recycle();
         }
-        small.recycle();
         mean /= FEAT_LEN;
         double norm = 0;
         for (int i = 0; i < FEAT_LEN; i++) {
@@ -710,7 +925,8 @@ final class AntiPeepHooks {
         float dp = act.getResources().getDisplayMetrics().density;
         CameraManager cm0 = act.getSystemService(CameraManager.class);
         if (cm0 != null) findFrontCamera(cm0);
-        boolean portraitSensor = (sensorOrientation == 90 || sensorOrientation == 270);
+        int effRot = computeFrontCameraRotation(sensorOrientation, currentDisplayRotation(act));
+        boolean portraitView = (effRot == 90 || effRot == 270);
 
         LinearLayout root = new LinearLayout(act);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -724,8 +940,8 @@ final class AntiPeepHooks {
         root.addView(hint);
 
         TextureView preview = new TextureView(act);
-        int pw = Math.round((portraitSensor ? 180 : 240) * dp);
-        int ph = Math.round((portraitSensor ? 240 : 180) * dp);
+        int pw = Math.round((portraitView ? 180 : 240) * dp);
+        int ph = Math.round((portraitView ? 240 : 180) * dp);
         LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(pw, ph);
         plp.topMargin = Math.round(12 * dp);
         root.addView(preview, plp);
@@ -773,6 +989,7 @@ final class AntiPeepHooks {
                         return;
                     }
                     surface.setDefaultBufferSize(320, 240);
+                    configurePreviewTransform(preview, act, width, height, 320, 240);
                     Surface s = new Surface(surface);
                     ImageReader reader = ImageReader.newInstance(320, 240, ImageFormat.YUV_420_888, 2);
                     synchronized (enrollLock) {
@@ -790,7 +1007,8 @@ final class AntiPeepHooks {
                             long now = android.os.SystemClock.elapsedRealtime();
                             if (now - lastTry < 700L) return;
                             lastTry = now;
-                            Bitmap rgb = yuvToRgb565(img, sensorOrientation, true);
+                            int rot = computeFrontCameraRotation(sensorOrientation, currentDisplayRotation(act));
+                            Bitmap rgb = yuvToRgb565(img, rot, true);
                             if (rgb == null) return;
                             try {
                                 FaceDetector det = new FaceDetector(rgb.getWidth(), rgb.getHeight(), 2);
@@ -801,25 +1019,36 @@ final class AntiPeepHooks {
                                     if (desc != null) {
                                         int k;
                                         boolean done;
+                                        boolean saved = false;
                                         synchronized (captured) {
                                             if (captured.size() >= MAX_POSES) return;
                                             captured.add(desc);
                                             k = captured.size();
                                             done = (k >= MAX_POSES);
                                             if (done) {
-                                                try { saveTemplates(act, captured); } catch (Throwable ignored) { }
+                                                try {
+                                                    saveTemplates(act, captured);
+                                                    saved = true;
+                                                } catch (Throwable t) {
+                                                    Log.w(TAG, "save face templates failed", t);
+                                                    captured.clear();
+                                                }
                                             }
                                         }
-                                        MAIN_HANDLER.post(() -> {
+                                        final boolean enrollSaved = saved;
+                                        mainHandler().post(() -> {
                                             if (!dialog.isShowing() || act.isFinishing() || act.isDestroyed()) return;
                                             if (!done) {
                                                 hint.setText(tr
                                                         ? (k == 1 ? "Başınızı hafifçe sola çevirin (1/3)" : "Başınızı hafifçe sağa çevirin (2/3)")
                                                         : (k == 1 ? "Turn slightly left (1/3)" : "Turn slightly right (2/3)"));
-                                            } else {
+                                            } else if (enrollSaved) {
                                                 Toast.makeText(act, tr ? "Yüz kaydedildi" : "Face enrolled", Toast.LENGTH_SHORT).show();
                                                 dialog.dismiss();
                                                 act.recreate();
+                                            } else {
+                                                Toast.makeText(act, tr ? "Yüz kaydedilemedi" : "Face save failed", Toast.LENGTH_SHORT).show();
+                                                hint.setText(tr ? "Ön kameraya doğrudan bakın (0/3)" : "Look straight at the front camera (0/3)");
                                             }
                                         });
                                     }
@@ -861,6 +1090,11 @@ final class AntiPeepHooks {
                                             @Override public void onConfigureFailed(CameraCaptureSession session) {
                                                 try { session.close(); } catch (Throwable ignored) { }
                                                 cleanup.run();
+                                                mainHandler().post(() -> {
+                                                    if (dialog.isShowing()) {
+                                                        hint.setText(tr ? "Kamera önizlemesi başlatılamadı" : "Camera preview failed");
+                                                    }
+                                                });
                                             }
                                         }, bg);
                             } catch (Throwable ignored) {
@@ -890,7 +1124,9 @@ final class AntiPeepHooks {
                 }
             }
 
-            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) { }
+            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) {
+                configurePreviewTransform(preview, act, w, h, 320, 240);
+            }
             @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture s) { cleanup.run(); return true; }
             @Override public void onSurfaceTextureUpdated(SurfaceTexture s) { }
         });

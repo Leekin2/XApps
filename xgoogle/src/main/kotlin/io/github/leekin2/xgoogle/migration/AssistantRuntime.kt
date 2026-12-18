@@ -5,12 +5,15 @@ import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.Process
 import android.provider.Settings
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 
 @SuppressLint("StaticFieldLeak")
 internal object AssistantRuntime {
@@ -38,7 +41,9 @@ internal object AssistantRuntime {
     const val INVOCATION_TYPE_POWER_BUTTON_LONG_PRESS = 6
     const val INVOCATION_TYPE_CIRCLE_TO_SEARCH = 8
     const val INVOCATION_TYPE_CIRCLE_TO_SEARCH_ALTERNATE = 1000
-    private val contextFieldCache = ConcurrentHashMap<Class<*>, Field>()
+    private val contextFieldCache = object : ClassValue<AtomicReference<Field?>>() {
+        override fun computeValue(type: Class<*>): AtomicReference<Field?> = AtomicReference(null)
+    }
     private val getCurrentUserMethod: Method? by lazy {
         runCatching {
             ActivityManager::class.java.getDeclaredMethod("getCurrentUser").apply { isAccessible = true }
@@ -47,14 +52,56 @@ internal object AssistantRuntime {
     private val currentActivityThreadMethod: Method? by lazy {
         runCatching { Class.forName("android.app.ActivityThread").getMethod("currentActivityThread") }.getOrNull()
     }
+    private val currentApplicationMethod: Method? by lazy {
+        runCatching { Class.forName("android.app.ActivityThread").getMethod("currentApplication") }.getOrNull()
+    }
     private val getSystemContextMethod: Method? by lazy {
         runCatching { Class.forName("android.app.ActivityThread").getMethod("getSystemContext") }.getOrNull()
+    }
+    val bgHandler: Handler by lazy {
+        val thread = HandlerThread("XGoogle-MigrationBg").apply { isDaemon = true }
+        thread.start()
+        Handler(thread.looper)
+    }
+    fun currentApplication(): Context? = runCatching {
+        currentApplicationMethod?.invoke(null) as? Context
+    }.getOrNull()
+    fun runWithApplication(
+        handler: Handler,
+        maxAttempts: Int = 15,
+        retryDelayMs: Long = 200L,
+        action: (Context) -> Unit,
+        onFailure: (Throwable) -> Unit,
+    ) {
+        fun attempt(remaining: Int) {
+            runCatching {
+                val app = currentApplication()
+                if (app != null) {
+                    action(app)
+                } else if (remaining > 1) {
+                    if (!handler.postDelayed({ attempt(remaining - 1) }, retryDelayMs)) {
+                        onFailure(IllegalStateException("Handler rejected application retry"))
+                    }
+                } else {
+                    onFailure(IllegalStateException("ActivityThread.currentApplication() remained null"))
+                }
+            }.onFailure { error ->
+                try { onFailure(error) } catch (_: Throwable) {}
+            }
+        }
+        runCatching {
+            if (!handler.post { attempt(maxAttempts) }) {
+                onFailure(IllegalStateException("Handler rejected initial post"))
+            }
+        }.onFailure { error ->
+            try { onFailure(error) } catch (_: Throwable) {}
+        }
     }
     fun findContext(source: Any?): Context? {
         val direct = source as? Context
         if (direct != null) return direct
         if (source != null) {
-            contextFieldCache[source.javaClass]?.let { field ->
+            contextFieldCache.get(source.javaClass).get()?.let { field ->
                 (runCatching { field.get(source) }.getOrNull() as? Context)?.let { return it }
             }
         }
@@ -72,7 +119,7 @@ internal object AssistantRuntime {
                     field.get(source)
                 }.getOrNull()
                 if (type.isInstance(value)) {
-                    if (depth == 0 && type == Context::class.java) contextFieldCache[cls] = field
+                    if (depth == 0 && type == Context::class.java) contextFieldCache.get(cls).set(field)
                     return type.cast(value)
                 }
                 if (field.name == "this$0") {
@@ -93,22 +140,27 @@ internal object AssistantRuntime {
         }.getOrNull()
     }
     fun resolveDefaultAssistant(context: Context): ComponentName? {
-        val resolver = context.contentResolver
-        val assistComponent = Settings.Secure.getString(resolver, SECURE_ASSISTANT)
-            ?.takeIf(String::isNotBlank)
-            ?.let(ComponentName::unflattenFromString)
-        if (assistComponent != null) return assistComponent
-        return Settings.Secure.getString(resolver, SECURE_VOICE_INTERACTION_SERVICE)
-            ?.takeIf(String::isNotBlank)
-            ?.let(ComponentName::unflattenFromString)
+        return runCatching {
+            val resolver = context.contentResolver ?: return@runCatching null
+            val assistComponent = Settings.Secure.getString(resolver, SECURE_ASSISTANT)
+                ?.takeIf(String::isNotBlank)
+                ?.let(ComponentName::unflattenFromString)
+            if (assistComponent != null) return@runCatching assistComponent
+            Settings.Secure.getString(resolver, SECURE_VOICE_INTERACTION_SERVICE)
+                ?.takeIf(String::isNotBlank)
+                ?.let(ComponentName::unflattenFromString)
+        }.getOrNull()
     }
     fun isGestureCircleToSearchEnabled(context: Context?): Boolean {
         context ?: return false
-        return Settings.Secure.getInt(
-            context.contentResolver,
-            SECURE_GESTURE_CIRCLE_TO_SEARCH_ENABLED,
-            1,
-        ) == 1
+        return runCatching {
+            val resolver = context.contentResolver ?: return@runCatching false
+            Settings.Secure.getInt(
+                resolver,
+                SECURE_GESTURE_CIRCLE_TO_SEARCH_ENABLED,
+                1,
+            ) == 1
+        }.getOrDefault(false)
     }
     fun resolveCurrentUserId(): Int {
         return runCatching {
@@ -117,6 +169,7 @@ internal object AssistantRuntime {
     }
     fun extractUserId(value: Any?): Int? {
         if (value == null) return null
+        if (value is Int) return value
         listOf("getUserIdentifier", "getIdentifier").forEach { methodName ->
             val result = runCatching {
                 value.javaClass.getMethod(methodName).invoke(value) as? Int

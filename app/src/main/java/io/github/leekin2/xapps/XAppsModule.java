@@ -19,10 +19,15 @@ import java.util.function.Supplier;
  */
 public final class XAppsModule extends XposedModule {
     private static final String TAG = "XApps";
+    private static final String SETTINGS = "com.android.settings";
     private volatile XposedModule[] parts = new XposedModule[0];
+    private volatile String processName;
+    private volatile boolean settingsEntryNeeded;
 
     @Override
     public void onModuleLoaded(XposedModuleInterface.ModuleLoadedParam param) {
+        if (param == null) return;
+        processName = param.getProcessName();
         SharedPreferences prefs = null;
         try {
             prefs = getRemotePreferences(Parts.GROUP);
@@ -34,25 +39,35 @@ public final class XAppsModule extends XposedModule {
         add(loaded, prefs, Parts.SECURITY, XSecurityModule::new);
         add(loaded, prefs, Parts.NOTIFY, XNotifyModule::new);
         add(loaded, prefs, Parts.AOD, XAodModule::new);
-        XposedModule[] active = loaded.toArray(new XposedModule[0]);
-        parts = active;
-        for (XposedModule part : active) {
+        List<XposedModule> ready = new ArrayList<>(loaded.size());
+        boolean needSettings = false;
+        for (XposedModule part : loaded) {
             try {
                 part.onModuleLoaded(param);
+                ready.add(part);
+                if (part instanceof XAodModule || part instanceof XSecurityModule) {
+                    needSettings = true;
+                }
             } catch (Throwable failure) {
-                Log.e(TAG, part.getClass().getSimpleName() + " failed to load", failure);
+                Log.e(TAG, part.getClass().getSimpleName() + " failed to load; disabling part in this process", failure);
             }
         }
+        settingsEntryNeeded = needSettings;
+        parts = ready.toArray(new XposedModule[0]);
     }
 
     private void add(List<XposedModule> target, SharedPreferences prefs, String key, Supplier<XposedModule> create) {
+        boolean def = Parts.defaultEnabled(key);
+        boolean enabled = def;
         if (prefs != null) {
             try {
-                if (!prefs.getBoolean(key, true)) return;
+                enabled = prefs.getBoolean(key, def);
             } catch (Throwable failure) {
-                Log.w(TAG, "Invalid switch value for " + key + "; keeping enabled", failure);
+                Log.w(TAG, "Invalid switch value for " + key + "; using default (" + def + ")", failure);
+                enabled = def;
             }
         }
+        if (!enabled) return;
         try {
             XposedModule part = create.get();
             part.attachFramework(this, () -> { });
@@ -64,6 +79,7 @@ public final class XAppsModule extends XposedModule {
 
     @Override
     public void onSystemServerStarting(XposedModuleInterface.SystemServerStartingParam param) {
+        if (param == null) return;
         for (XposedModule part : parts) {
             try {
                 part.onSystemServerStarting(param);
@@ -75,22 +91,39 @@ public final class XAppsModule extends XposedModule {
 
     @Override
     public void onPackageLoaded(XposedModuleInterface.PackageLoadedParam param) {
+        if (param == null) return;
+        String pkg = param.getPackageName();
         for (XposedModule part : parts) {
             try {
                 part.onPackageLoaded(param);
             } catch (Throwable failure) {
-                Log.e(TAG, part.getClass().getSimpleName() + " failed in " + param.getPackageName(), failure);
+                Log.e(TAG, part.getClass().getSimpleName() + " failed in " + pkg, failure);
             }
         }
     }
 
     @Override
     public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
+        if (param == null) return;
+        String pkg = param.getPackageName();
         for (XposedModule part : parts) {
             try {
                 part.onPackageReady(param);
             } catch (Throwable failure) {
-                Log.e(TAG, part.getClass().getSimpleName() + " failed in " + param.getPackageName(), failure);
+                Log.e(TAG, part.getClass().getSimpleName() + " failed in " + pkg, failure);
+            }
+        }
+        // Keep Settings entries (XAod/Kits rows and native enhanced keyboard unlock) active even
+        // when Parts.NOTIFY is switched off, as long as Parts.AOD or Parts.SECURITY is enabled.
+        // SettingsEntry.install is idempotent via AtomicBoolean.
+        if (param.isFirstPackage() && SETTINGS.equals(pkg) && settingsEntryNeeded) {
+            String proc = processName;
+            if (proc == null || SETTINGS.equals(proc)) {
+                try {
+                    io.github.leekin2.xnotify.SettingsEntry.install(this, param.getClassLoader());
+                } catch (Throwable failure) {
+                    Log.e(TAG, "SettingsEntry failed in " + pkg, failure);
+                }
             }
         }
     }

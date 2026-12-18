@@ -20,14 +20,16 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.foundation.border
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
-import androidx.compose.runtime.key
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.clip
@@ -82,6 +84,8 @@ import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -92,6 +96,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.foundation.background
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -100,6 +105,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.leekin2.xgoogle.BuildConfig
 import io.github.leekin2.xgoogle.FeaturePolicy
@@ -107,6 +113,7 @@ import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.DropdownImpl
+import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.ListPopupColumn
@@ -124,6 +131,7 @@ import top.yukonga.miuix.kmp.blur.BlurColors
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.blur.textureBlur
+import top.yukonga.miuix.kmp.squircle.squircleBackground
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.window.WindowDialog
@@ -148,16 +156,31 @@ fun MiuixScreen(
     onRestore: () -> Unit,
     onEarthquake: () -> Unit,
     onGoogleMount: (Boolean) -> Unit,
+    onBack: () -> Unit,
     /** Kept by the caller, so switching between the two looks stays on the same tab. */
     tab: Int,
     onTab: (Int) -> Unit
 ) {
     val t = textsFor(LocalContext.current, state.language)
+    val isWideScreen = LocalConfiguration.current.screenWidthDp >= 600
+    val contentWidth = if (isWideScreen) Modifier.widthIn(max = 720.dp).fillMaxWidth() else Modifier.fillMaxWidth()
     val bar = MiuixScrollBehavior()
+    LaunchedEffect(tab) {
+        bar.state.heightOffset = 0f
+        bar.state.contentOffset = 0f
+    }
     // Frosted bars: the list is recorded as a backdrop and blurred behind the top and bottom bars.
     val blur = state.look.blur
-    val backdrop = rememberLayerBackdrop()
     val surface = MiuixTheme.colorScheme.surface
+    val backdrop = rememberLayerBackdrop(backgroundColor = surface)
+    // Preserve expandable section states and scroll positions across tab switches.
+    var circleOpen by rememberSaveable { mutableStateOf(false) }
+    var lensOpen by rememberSaveable { mutableStateOf(false) }
+    var lockOpen by rememberSaveable { mutableStateOf(false) }
+    var gmsOpen by rememberSaveable { mutableStateOf(false) }
+    var unsupportedOpen by rememberSaveable { mutableStateOf(false) }
+    val homeListState = rememberLazyListState()
+    val settingsListState = rememberLazyListState()
     Scaffold(
         topBar = {
             TopAppBar(
@@ -166,7 +189,12 @@ fun MiuixScreen(
                 modifier = if (blur) Modifier.textureBlur(backdrop, RectangleShape, 25f,
                     colors = BlurColors(blendColors = listOf(BlendColorEntry(surface.copy(alpha = 0.8f))))) else Modifier,
                 color = if (blur) Color.Transparent else surface,
-                scrollBehavior = bar
+                scrollBehavior = bar,
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, t.tabHome)
+                    }
+                }
             )
         },
         bottomBar = {
@@ -175,19 +203,22 @@ fun MiuixScreen(
     ) { padding ->
         // While connecting, show the cached switches as usable; taps wait for the connection.
         val available = state.connected || state.loading
-        // Switching tabs starts the new tab at its top.
-        key(tab) {
-            LazyColumn(
-                Modifier.fillMaxHeight()
-                    .then(if (blur) Modifier.layerBackdrop(backdrop).background(surface) else Modifier)
-                    .overScrollVertical().nestedScroll(bar.nestedScrollConnection),
-                contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding()),
-                overscrollEffect = null
-            ) {
+        LazyColumn(
+            Modifier.fillMaxWidth().fillMaxHeight()
+                .then(if (blur) Modifier.layerBackdrop(backdrop) else Modifier)
+                .overScrollVertical().nestedScroll(bar.nestedScrollConnection),
+            state = if (tab == 0) homeListState else settingsListState,
+            horizontalAlignment = Alignment.CenterHorizontally,
+            contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 32.dp),
+            overscrollEffect = null
+        ) {
                 if (tab == 1) item {
-                    SettingsTab(state, t, onIconVisibility, onTelegram, onLanguage, onLook, onCheckUpdates, onSupport)
-                    Spacer(Modifier.height(24.dp))
+                    Column(contentWidth) {
+                        SettingsTab(state, t, onIconVisibility, onTelegram, onLanguage, onLook, onCheckUpdates, onSupport)
+                        Spacer(Modifier.height(24.dp))
+                    }
                 } else item {
+                    Column(contentWidth) {
                     StatusCard(state, t, onStatus)
                     val assistant = when (val info = state.assistant) {
                         AssistantInfo.Loading -> t.assistantReading
@@ -201,7 +232,7 @@ fun MiuixScreen(
                         Toggle(Icons.Rounded.Mic, t.heyGoogle, if (state.companion == CompanionState.NOT_MOUNTED) t.companionNotMountedHint else t.companion(state.companion),
                             state.features[FeaturePolicy.HEY_GOOGLE] == true, available && !state.busy,
                         ) { onSetting(FeaturePolicy.HEY_GOOGLE, it) }
-                        if (state.features[FeaturePolicy.HEY_GOOGLE] == true && state.companion.installed) {
+                        if (state.isSupported(FeaturePolicy.HEY_GOOGLE_DSP) && state.features[FeaturePolicy.HEY_GOOGLE] == true && state.companion.installed) {
                             Toggle(Icons.Rounded.Sensors, t.heyGoogleDsp, t.heyGoogleDspSummary,
                                 state.features[FeaturePolicy.HEY_GOOGLE_DSP] != false, available && !state.busy
                             ) { onSetting(FeaturePolicy.HEY_GOOGLE_DSP, it) }
@@ -216,7 +247,6 @@ fun MiuixScreen(
                     }
                     Group(t.groupSearch) {
                         // Circle to Search's own options fold under it, so the list stays short.
-                        var circleOpen by rememberSaveable { mutableStateOf(false) }
                         val circleOn = state.features[FeaturePolicy.NAVIGATION] == true
                         val turn by animateFloatAsState(if (circleOpen) 180f else 0f, label = "circleOptions")
                         BasicComponent(
@@ -235,12 +265,15 @@ fun MiuixScreen(
                             enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
                             exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()) {
                             Column {
+                                HorizontalDivider(Modifier.padding(start = 56.dp, end = 16.dp))
                                 Toggle(Icons.Rounded.Translate, t.liveTranslate, t.liveTranslateSummary,
                                     state.features[FeaturePolicy.LIVE_TRANSLATE] == true, available
                                 ) { onSetting(FeaturePolicy.LIVE_TRANSLATE, it) }
-                                Toggle(Icons.Rounded.Vibration, t.circleVibrate, t.circleVibrateSummary,
-                                    state.features[FeaturePolicy.CIRCLE_VIBRATE] == true, available
-                                ) { onSetting(FeaturePolicy.CIRCLE_VIBRATE, it) }
+                                if (state.isSupported(FeaturePolicy.CIRCLE_VIBRATE)) {
+                                    Toggle(Icons.Rounded.Vibration, t.circleVibrate, t.circleVibrateSummary,
+                                        state.features[FeaturePolicy.CIRCLE_VIBRATE] == true, available
+                                    ) { onSetting(FeaturePolicy.CIRCLE_VIBRATE, it) }
+                                }
                                 // Each gesture picks Circle to Search (on) or the XiaoAi function set in the system (off).
                                 Toggle(Icons.Rounded.PanTool, t.circleLongPress, if (state.features[FeaturePolicy.CIRCLE_LONG_PRESS] == true) t.circleLongPressOn else t.circleLongPressOff,
                                     state.features[FeaturePolicy.CIRCLE_LONG_PRESS] == true, available && circleOn
@@ -254,7 +287,6 @@ fun MiuixScreen(
                             }
                         }
                         // The camera's Lens folds under Lens.
-                        var lensOpen by rememberSaveable { mutableStateOf(false) }
                         val lensOn = state.features[FeaturePolicy.LENS] == true
                         val lensTurn by animateFloatAsState(if (lensOpen) 180f else 0f, label = "lensOptions")
                         BasicComponent(
@@ -272,37 +304,46 @@ fun MiuixScreen(
                         AnimatedVisibility(lensOpen,
                             enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
                             exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()) {
-                            Toggle(Icons.Rounded.PhotoCamera, t.cameraLens, t.cameraLensSummary,
-                                state.features[FeaturePolicy.CAMERA_LENS] == true, available) { onSetting(FeaturePolicy.CAMERA_LENS, it) }
+                            Column {
+                                HorizontalDivider(Modifier.padding(start = 56.dp, end = 16.dp))
+                                Toggle(Icons.Rounded.PhotoCamera, t.cameraLens, t.cameraLensSummary,
+                                    state.features[FeaturePolicy.CAMERA_LENS] == true, available) { onSetting(FeaturePolicy.CAMERA_LENS, it) }
+                            }
                         }
                     }
                     Group(t.groupLock) {
-                        // The power-key Wallet folds under the lock screen shortcuts.
-                        var lockOpen by rememberSaveable { mutableStateOf(false) }
                         val lockOn = state.features[FeaturePolicy.QUICK_ENTRIES] == true
-                        val lockTurn by animateFloatAsState(if (lockOpen) 180f else 0f, label = "lockOptions")
-                        BasicComponent(
-                            modifier = Modifier.semantics { stateDescription = if (lockOn) t.switchOn else t.switchOff },
-                            title = t.lockShortcuts, summary = t.lockShortcutsSummary,
-                            startAction = { RowIcon(Icons.Rounded.DashboardCustomize) },
-                            endActions = {
-                                Icon(Icons.Rounded.ExpandMore, t.lockOptions,
-                                    Modifier.padding(end = 8.dp).rotate(lockTurn),
-                                    tint = MiuixTheme.colorScheme.onSurfaceVariantActions)
-                                Switch(lockOn, { onSetting(FeaturePolicy.QUICK_ENTRIES, it) }, enabled = available)
-                            },
-                            onClick = { lockOpen = !lockOpen }
-                        )
-                        AnimatedVisibility(lockOpen,
-                            enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
-                            exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()) {
-                            Toggle(Icons.Rounded.AccountBalanceWallet, t.wallet, t.walletSummary,
-                                state.features[FeaturePolicy.WALLET] == true, available) { onSetting(FeaturePolicy.WALLET, it) }
+                        if (state.isSupported(FeaturePolicy.WALLET)) {
+                            // The power-key Wallet folds under the lock screen shortcuts.
+                            val lockTurn by animateFloatAsState(if (lockOpen) 180f else 0f, label = "lockOptions")
+                            BasicComponent(
+                                modifier = Modifier.semantics { stateDescription = if (lockOn) t.switchOn else t.switchOff },
+                                title = t.lockShortcuts, summary = t.lockShortcutsSummary,
+                                startAction = { RowIcon(Icons.Rounded.DashboardCustomize) },
+                                endActions = {
+                                    Icon(Icons.Rounded.ExpandMore, t.lockOptions,
+                                        Modifier.padding(end = 8.dp).rotate(lockTurn),
+                                        tint = MiuixTheme.colorScheme.onSurfaceVariantActions)
+                                    Switch(lockOn, { onSetting(FeaturePolicy.QUICK_ENTRIES, it) }, enabled = available)
+                                },
+                                onClick = { lockOpen = !lockOpen }
+                            )
+                            AnimatedVisibility(lockOpen,
+                                enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
+                                exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()) {
+                                Column {
+                                    HorizontalDivider(Modifier.padding(start = 56.dp, end = 16.dp))
+                                    Toggle(Icons.Rounded.AccountBalanceWallet, t.wallet, t.walletSummary,
+                                        state.features[FeaturePolicy.WALLET] == true, available) { onSetting(FeaturePolicy.WALLET, it) }
+                                }
+                            }
+                        } else {
+                            Toggle(Icons.Rounded.DashboardCustomize, t.lockShortcuts, t.lockShortcutsSummaryNoWallet,
+                                lockOn, available) { onSetting(FeaturePolicy.QUICK_ENTRIES, it) }
                         }
                     }
                     Group(t.groupSystem) {
                         // The Google features that need Play services fold under the GMS switch.
-                        var gmsOpen by rememberSaveable { mutableStateOf(false) }
                         val gmsOn = state.features[FeaturePolicy.GMS] == true
                         val gmsTurn by animateFloatAsState(if (gmsOpen) 180f else 0f, label = "gmsOptions")
                         BasicComponent(
@@ -321,9 +362,19 @@ fun MiuixScreen(
                             enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
                             exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()) {
                             Column {
+                                HorizontalDivider(Modifier.padding(start = 56.dp, end = 16.dp))
                                 Toggle(Icons.Rounded.Settings, t.googleEntry, t.googleEntrySummary,
                                     state.features[FeaturePolicy.GOOGLE_ENTRY] == true, available) { onSetting(FeaturePolicy.GOOGLE_ENTRY, it) }
-                                Toggle(Icons.Rounded.Timeline, t.timeline, t.timelineSummary + "\n" + t.integrityScopeNote,
+                                val timelineSummary = buildString {
+                                    append(t.timelineSummary)
+                                    if (state.showTimelineNoGpsNote) {
+                                        append('\n')
+                                        append(t.timelineNoGpsNote)
+                                    }
+                                    append('\n')
+                                    append(t.integrityScopeNote)
+                                }
+                                Toggle(Icons.Rounded.Timeline, t.timeline, timelineSummary,
                                     state.features[FeaturePolicy.TIMELINE] == true, available) { onSetting(FeaturePolicy.TIMELINE, it) }
                                 Toggle(Icons.Rounded.Key, t.passkey, t.passkeySummary,
                                     state.features[FeaturePolicy.PASSKEY] == true, available) { onSetting(FeaturePolicy.PASSKEY, it) }
@@ -335,6 +386,8 @@ fun MiuixScreen(
                                     state.features[FeaturePolicy.LOCATION] == true, available) { onSetting(FeaturePolicy.LOCATION, it) }
                             }
                         }
+                        Toggle(Icons.Rounded.RecordVoiceOver, t.googleTts, t.googleTtsSummary,
+                            state.features[FeaturePolicy.GOOGLE_TTS] == true, available) { onSetting(FeaturePolicy.GOOGLE_TTS, it) }
                         ArrowPreference(title = t.restoreBackup, summary = t.restoreBackupSummary,
                             startAction = { RowIcon(Icons.Rounded.SettingsBackupRestore) }, onClick = onRestore,
                             enabled = !state.restoreOpening)
@@ -344,10 +397,11 @@ fun MiuixScreen(
                             startAction = { RowIcon(Icons.Rounded.RestartAlt) }, onClick = onRestartApps,
                             enabled = state.connected && !state.restarting)
                     }
+                    UnsupportedSectionMiuix(state.unsupportedEntries, t, unsupportedOpen) { unsupportedOpen = it }
                     Spacer(Modifier.height(24.dp))
+                    }
                 }
             }
-        }
     }
     XGoogleDialog(state, t, onDialogConfirm, onDialogDismiss)
 }
@@ -372,7 +426,7 @@ private fun FloatingTabs(t: Texts, selected: Int, onSelect: (Int) -> Unit, backd
                     .padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(icon, null, Modifier.size(22.dp), tint = tint)
                     Spacer(Modifier.width(8.dp))
-                    Text(label, color = tint, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    Text(label, color = tint, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -397,16 +451,18 @@ private fun StatusCard(state: XGoogleState, t: Texts, onStatus: () -> Unit) {
         warn -> if (dark) Color(0xFF4A3F00) to Color(0xFFFFE08A) else Color(0xFFFFF0B3) to Color(0xFF574500)
         else -> if (dark) Color(0xFF1F4D26) to Color(0xFFB9F0C0) else Color(0xFFC9EFCB) to Color(0xFF14501E)
     }
-    Card(Modifier.padding(horizontal = 12.dp).padding(top = 12.dp), colors = CardDefaults.defaultColors(container, content),
+    Card(Modifier.padding(horizontal = 12.dp).padding(top = 12.dp, bottom = 6.dp), colors = CardDefaults.defaultColors(container, content),
         onClick = onStatus, showIndication = true) {
-        Row(Modifier.padding(horizontal = 20.dp, vertical = 22.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(when {
-                waiting -> Icons.Rounded.HourglassTop
-                !state.connected -> Icons.Rounded.HighlightOff
-                warn -> Icons.Rounded.WarningAmber
-                else -> Icons.Rounded.CheckCircle
-            }, null, Modifier.size(36.dp), tint = content)
-            Spacer(Modifier.width(18.dp))
+        Row(Modifier.padding(horizontal = 20.dp, vertical = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(52.dp).squircleBackground(content.copy(alpha = 0.14f), 16.dp), contentAlignment = Alignment.Center) {
+                Icon(when {
+                    waiting -> Icons.Rounded.HourglassTop
+                    !state.connected -> Icons.Rounded.HighlightOff
+                    warn -> Icons.Rounded.WarningAmber
+                    else -> Icons.Rounded.CheckCircle
+                }, null, Modifier.size(30.dp), tint = content)
+            }
+            Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text(when {
                     waiting -> t.connecting
@@ -414,8 +470,8 @@ private fun StatusCard(state: XGoogleState, t: Texts, onStatus: () -> Unit) {
                     state.missingScopes.isNotEmpty() -> t.statusIncomplete
                     outdated -> t.companion(CompanionState.OUTDATED)
                     else -> t.statusWorking
-                }, color = content, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-                Text(t.version(BuildConfig.VERSION_NAME) + " · API 102", color = content, fontSize = 14.sp,
+                }, color = content, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                Text(t.version(BuildConfig.VERSION_NAME) + " · API 102", color = content.copy(alpha = 0.85f), fontSize = 13.sp,
                     modifier = Modifier.padding(top = 2.dp))
                 if (state.connected && state.missingScopes.isNotEmpty()) {
                     Text(t.statusMissingIntro, color = content, fontSize = 14.sp, modifier = Modifier.padding(top = 10.dp))
@@ -424,7 +480,7 @@ private fun StatusCard(state: XGoogleState, t: Texts, onStatus: () -> Unit) {
                     }
                     if (state.missingTimelineScopes) Text(t.timeline + " — " + t.optionalTimelineScopeNote, color = content, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
                 }
-                Text(if (state.missingScopes.isNotEmpty()) t.statusTap else if (outdated) t.companionUpdateTitle else t.statusTap, color = content.copy(alpha = 0.75f), fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp))
+                Text(if (state.missingScopes.isNotEmpty()) t.statusTap else if (outdated) t.companionUpdateTitle else t.statusTap, color = content.copy(alpha = 0.75f), fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
             }
         }
     }
@@ -462,16 +518,30 @@ private fun SettingsTab(state: XGoogleState, t: Texts, onIconVisibility: (Boolea
     }
 }
 
-/** Each tap moves the theme on, system → light → dark. */
+/** Native HyperOS popup picker for System / Light / Dark theme. */
 @Composable
 private fun ThemeRow(look: Look, t: Texts, onLook: (Look) -> Unit) {
-    val (icon, label) = when (look.theme) {
-        1 -> Icons.Rounded.LightMode to t.themeLight
-        2 -> Icons.Rounded.DarkMode to t.themeDark
-        else -> Icons.Rounded.BrightnessAuto to t.themeSystem
+    var open by remember { mutableStateOf(false) }
+    val options = listOf(t.themeSystem, t.themeLight, t.themeDark)
+    val icon = when (look.theme) {
+        1 -> Icons.Rounded.LightMode
+        2 -> Icons.Rounded.DarkMode
+        else -> Icons.Rounded.BrightnessAuto
     }
-    ArrowPreference(title = t.theme, summary = label, startAction = { RowIcon(icon) },
-        onClick = { onLook(look.copy(theme = (look.theme + 1) % 3)) })
+    Box {
+        ArrowPreference(title = t.theme, summary = options.getOrElse(look.theme) { t.themeSystem },
+            startAction = { RowIcon(icon) }, onClick = { open = true })
+        WindowListPopup(show = open, onDismissRequest = { open = false },
+            alignment = top.yukonga.miuix.kmp.basic.PopupPositionProvider.Align.End) {
+            ListPopupColumn {
+                options.forEachIndexed { index, label ->
+                    DropdownImpl(text = label, optionSize = options.size,
+                        isSelected = index == look.theme, index = index,
+                        onSelectedIndexChange = { open = false; onLook(look.copy(theme = it)) })
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -492,6 +562,62 @@ private fun LanguageRow(current: AppLanguage, t: Texts, onLanguage: (AppLanguage
             }
         }
     }
+}
+
+@Composable
+private fun UnsupportedSectionMiuix(
+    entries: List<Pair<String, String>>,
+    t: Texts,
+    open: Boolean,
+    onOpen: (Boolean) -> Unit,
+) {
+    if (entries.isEmpty()) return
+    val turn by animateFloatAsState(if (open) 180f else 0f, label = "unsupportedMiuix")
+    Card(Modifier.padding(horizontal = 12.dp).padding(top = 12.dp, bottom = 6.dp)) {
+        BasicComponent(
+            title = t.unsupportedSectionTitle(entries.size),
+            summary = entries.joinToString(", ") { t.featureTitle(it.first) },
+            startAction = { RowIcon(Icons.Rounded.Info) },
+            endActions = {
+                Icon(Icons.Rounded.ExpandMore, null, Modifier.rotate(turn),
+                    tint = MiuixTheme.colorScheme.onSurfaceVariantActions)
+            },
+            onClick = { onOpen(!open) }
+        )
+        AnimatedVisibility(open,
+            enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
+            exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()) {
+            Column {
+                HorizontalDivider(Modifier.padding(start = 56.dp, end = 16.dp))
+                entries.forEach { (key, reasonCode) ->
+                    Toggle(featureIcon(key), t.featureTitle(key), t.unsupportedReason(reasonCode),
+                        checked = false, enabled = false) {}
+                }
+            }
+        }
+    }
+}
+
+internal fun featureIcon(key: String): ImageVector = when (key) {
+    FeaturePolicy.WALLET -> Icons.Rounded.AccountBalanceWallet
+    FeaturePolicy.CIRCLE_VIBRATE -> Icons.Rounded.Vibration
+    FeaturePolicy.HEY_GOOGLE_DSP -> Icons.Rounded.Sensors
+    FeaturePolicy.HEY_GOOGLE -> Icons.Rounded.Mic
+    FeaturePolicy.POWER_KEY -> Icons.Rounded.PowerSettingsNew
+    FeaturePolicy.NAVIGATION -> Icons.Rounded.TouchApp
+    FeaturePolicy.LIVE_TRANSLATE -> Icons.Rounded.Translate
+    FeaturePolicy.LENS -> Icons.Rounded.CenterFocusStrong
+    FeaturePolicy.CAMERA_LENS -> Icons.Rounded.PhotoCamera
+    FeaturePolicy.QUICK_ENTRIES -> Icons.Rounded.DashboardCustomize
+    FeaturePolicy.GMS -> Icons.Rounded.LockOpen
+    FeaturePolicy.GOOGLE_ENTRY -> Icons.Rounded.Settings
+    FeaturePolicy.TIMELINE -> Icons.Rounded.Timeline
+    FeaturePolicy.PASSKEY -> Icons.Rounded.Key
+    FeaturePolicy.PHOTOS_UNLIMITED -> Icons.Rounded.PhotoLibrary
+    FeaturePolicy.PHOTOS_DCIM -> Icons.Rounded.FolderSpecial
+    FeaturePolicy.LOCATION -> Icons.Rounded.MyLocation
+    FeaturePolicy.GOOGLE_TTS -> Icons.Rounded.RecordVoiceOver
+    else -> Icons.Rounded.Info
 }
 
 @Composable
@@ -518,11 +644,18 @@ private fun Toggle(icon: ImageVector, title: String, summary: String, checked: B
 @Composable
 private fun XGoogleDialog(state: XGoogleState, t: Texts, onConfirm: () -> Unit, onDismiss: () -> Unit) {
     val show = state.dialog != DialogKind.NONE
-    // Keep the last dialog's text while it animates out.
+    // Keep the last dialog's text while it animates out without writing state during composition.
     var last by remember { mutableStateOf(state.dialog) }
     var lastText by remember { mutableStateOf(state.dialogText) }
-    if (show) { last = state.dialog; lastText = state.dialogText }
-    val title = when (last) {
+    SideEffect {
+        if (show) {
+            last = state.dialog
+            lastText = state.dialogText
+        }
+    }
+    val active = if (show) state.dialog else last
+    val activeText = if (show) state.dialogText else lastText
+    val title = when (active) {
         DialogKind.STATUS -> t.statusTitle
         DialogKind.INSTALL -> t.installTitle
         DialogKind.DISABLED -> t.disabledTitle
@@ -536,7 +669,7 @@ private fun XGoogleDialog(state: XGoogleState, t: Texts, onConfirm: () -> Unit, 
         DialogKind.RESTORE_INSTALL -> t.restoreInstallTitle
         else -> t.errorTitle
     }
-    val message = when (last) {
+    val message = when (active) {
         DialogKind.STATUS -> t.statusMessage
         DialogKind.INSTALL -> t.installMessage
         DialogKind.DISABLED -> t.disabledMessage
@@ -548,9 +681,9 @@ private fun XGoogleDialog(state: XGoogleState, t: Texts, onConfirm: () -> Unit, 
         DialogKind.COMPANION_OFFER -> t.companionOfferMessage
         DialogKind.COMPANION_DONE -> t.companionDoneMessage
         DialogKind.RESTORE_INSTALL -> t.restoreInstallMessage
-        else -> lastText
+        else -> activeText
     }
-    val confirm = when (last) {
+    val confirm = when (active) {
         DialogKind.INSTALL -> t.install
         DialogKind.HIDE_ICON -> t.hide
         DialogKind.RESTART -> t.restart
@@ -559,7 +692,7 @@ private fun XGoogleDialog(state: XGoogleState, t: Texts, onConfirm: () -> Unit, 
         DialogKind.COMPANION_OFFER, DialogKind.RESTORE_INSTALL -> t.install
         else -> t.ok
     }
-    val cancellable = last in setOf(DialogKind.INSTALL, DialogKind.HIDE_ICON, DialogKind.RESTART, DialogKind.UPDATE,
+    val cancellable = active in setOf(DialogKind.INSTALL, DialogKind.HIDE_ICON, DialogKind.RESTART, DialogKind.UPDATE,
         DialogKind.COMPANION_UPDATE, DialogKind.COMPANION_OFFER, DialogKind.RESTORE_INSTALL)
     WindowDialog(show = show, title = title, onDismissRequest = onDismiss) {
         Column {

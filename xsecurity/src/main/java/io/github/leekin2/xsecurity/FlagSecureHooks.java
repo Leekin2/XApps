@@ -167,13 +167,20 @@ final class FlagSecureHooks {
                 : SurfaceControl.class;
         String name = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM
                 ? "createVirtualDisplay" : "createDisplay";
-        Method m = dc.getDeclaredMethod(name, String.class, boolean.class);
-        hooks.install(m, chain -> {
-            if (Boolean.FALSE.equals(ALLOW_SECURE_DISPLAY.get())) return chain.proceed();
-            Object[] args = chain.getArgs().toArray();
-            args[1] = true;
-            return chain.proceed(args);
-        });
+        int hooked = 0;
+        for (Method m : dc.getDeclaredMethods()) {
+            if (!m.getName().equals(name)) continue;
+            Class<?>[] params = m.getParameterTypes();
+            if (params.length < 2 || params[0] != String.class || params[1] != boolean.class) continue;
+            hooks.install(m, chain -> {
+                if (Boolean.FALSE.equals(ALLOW_SECURE_DISPLAY.get())) return chain.proceed();
+                Object[] args = chain.getArgs().toArray();
+                args[1] = true;
+                return chain.proceed(args);
+            });
+            hooked++;
+        }
+        if (hooked == 0) throw new NoSuchMethodException(dc.getName() + "." + name);
     }
 
     private void hookVirtualDisplayAdapter() throws Throwable {

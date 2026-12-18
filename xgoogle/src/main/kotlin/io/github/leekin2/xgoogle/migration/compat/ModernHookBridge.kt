@@ -4,7 +4,7 @@ package io.github.leekin2.xgoogle.migration.compat
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Executable
 import java.lang.reflect.Modifier
-import java.util.concurrent.ConcurrentHashMap
+import java.util.WeakHashMap
 
 /**
  * ONextBox's independently designed adapter from its before/after callbacks to
@@ -12,7 +12,7 @@ import java.util.concurrent.ConcurrentHashMap
  */
 internal object ModernHookBridge {
     private val installingHandles = ThreadLocal<MutableList<XposedInterface.HookHandle>>()
-    private val initializedStaticClasses = ConcurrentHashMap.newKeySet<Class<*>>()
+    private val initializedStaticClasses = WeakHashMap<Class<*>, Boolean>()
 
     /** Roll back an incomplete group; bookkeeping runs only during installation. */
     fun <T> atomic(block: () -> T): T {
@@ -47,6 +47,9 @@ internal object ModernHookBridge {
             .intercept { chain -> intercept(chain, callback) }
             .also { installingHandles.get()?.add(it) }
     }
+
+    fun deoptimize(executable: Executable): Boolean =
+        runCatching { ModernHookRuntime.requireModule().deoptimize(executable) }.getOrDefault(false)
 
     fun hookAllMethods(
         hookClass: Class<*>,
@@ -111,8 +114,17 @@ internal object ModernHookBridge {
     private fun ensureClassInitializedIfStatic(executable: Executable) {
         if (!Modifier.isStatic(executable.modifiers)) return
         val owner = executable.declaringClass
-        if (owner !in initializedStaticClasses && initializedStaticClasses.add(owner)) {
-            runCatching { Class.forName(owner.name, true, owner.classLoader) }
+        val alreadyInitialized = synchronized(initializedStaticClasses) {
+            initializedStaticClasses.containsKey(owner)
+        }
+        if (alreadyInitialized) return
+        try {
+            Class.forName(owner.name, true, owner.classLoader)
+        } catch (_: Throwable) {
+        } finally {
+            synchronized(initializedStaticClasses) {
+                initializedStaticClasses[owner] = java.lang.Boolean.TRUE
+            }
         }
     }
 

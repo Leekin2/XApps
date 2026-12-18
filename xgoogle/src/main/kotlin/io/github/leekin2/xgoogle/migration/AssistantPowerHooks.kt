@@ -10,19 +10,21 @@ internal object AssistantPowerHooks {
     /** The power-key assistant choice: 0 = on, 1 = off, unset follows the quick voice assistant setting. */
     fun isPowerAssistantEnabled(context: Context?): Boolean {
         context ?: return false
-        val resolver = context.contentResolver
-        return when (Settings.Secure.getInt(
-            resolver,
-            SECURE_DISABLE_GOOGLE_ASSIST_POWER_WAKEUP,
-            -1,
-        )) {
-            1 -> false
-            0 -> true
-            else -> Settings.System.getInt(
+        return runCatching {
+            val resolver = context.contentResolver ?: return@runCatching false
+            when (Settings.Secure.getInt(
                 resolver,
-                SYSTEM_QUICK_TURN_ON_VOICE_ASSISTANT,
-                1,
-            ) != 0
-        }
+                SECURE_DISABLE_GOOGLE_ASSIST_POWER_WAKEUP,
+                -1,
+            )) {
+                1 -> false
+                0 -> true
+                else -> Settings.System.getInt(
+                    resolver,
+                    SYSTEM_QUICK_TURN_ON_VOICE_ASSISTANT,
+                    1,
+                ) != 0
+            }
+        }.getOrDefault(false)
     }
 }

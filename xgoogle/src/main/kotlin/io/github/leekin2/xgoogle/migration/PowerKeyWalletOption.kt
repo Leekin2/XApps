@@ -3,10 +3,12 @@ package io.github.leekin2.xgoogle.migration
 import android.app.Activity
 import android.content.Context
 import android.provider.Settings
+import io.github.leekin2.xgoogle.FeaturePolicy
 import io.github.leekin2.xgoogle.WalletPowerPolicy
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.installedHooks
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook
 import io.github.leekin2.xgoogle.migration.compat.ModernReflect
+import java.lang.ref.WeakReference
 
 /**
  * The China ROM's "Double press power button" screen (Security core) offers Mi Pay, Alipay and
@@ -19,7 +21,12 @@ internal object PowerKeyWalletOption {
     private const val KEY = "launch_QAW_wallet"
     private const val SETTING = "double_click_power_key"
 
+    internal fun shouldInstall(context: Context? = AssistantRuntime.currentApplication()): Boolean =
+        WalletPowerHooks.shouldInstall(context)
+
     fun install(loader: ClassLoader) {
+        val app = AssistantRuntime.currentApplication()
+        if (WalletPowerHooks.isPackageManagerReady(app) && !shouldInstall(app)) return
         val key = "power-key-wallet-option"
         if (!installedHooks.add(key)) return
         runCatching {
@@ -28,10 +35,36 @@ internal object PowerKeyWalletOption {
                 object : ModernMethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val activity = param.thisObject as? Activity ?: return
+                        if (!activityClass.isInstance(activity)) return
                         tryAdd(activity, 0)
                     }
                 },
             )
+            // Fragment.onResume() re-reads Xiaomi's map and resets launch_QAW_wallet visually to "none".
+            runCatching {
+                ModernReflect.findAndHookMethod(activityClass, "onResume",
+                    object : ModernMethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val activity = param.thisObject as? Activity ?: return
+                            if (!activityClass.isInstance(activity)) return
+                            val decor = activity.window?.decorView
+                            if (decor != null) {
+                                val ref = WeakReference(activity)
+                                decor.post {
+                                    val target = ref.get() ?: return@post
+                                    if (!target.isFinishing && !target.isDestroyed && !addOption(target)) {
+                                        tryAdd(target, 0)
+                                    }
+                                }
+                            } else {
+                                tryAdd(activity, 0)
+                            }
+                        }
+                    },
+                )
+            }.onFailure {
+                HookLog.w("PowerKeyWalletOption", "Power key onResume hook unavailable", it)
+            }
             HookLog.i("PowerKeyWalletOption", "Google Wallet offered for the power key")
         }.onFailure {
             installedHooks.remove(key)
@@ -42,15 +75,19 @@ internal object PowerKeyWalletOption {
     /** Xiaomi's list is built a moment after the screen opens; wait for it (up to about 2 s). */
     private fun tryAdd(activity: Activity, attempt: Int) {
         val decor = activity.window?.decorView ?: return
+        val activityRef = WeakReference(activity)
         decor.postDelayed({
-            if (activity.isFinishing || activity.isDestroyed) return@postDelayed
-            if (!addOption(activity) && attempt < 10) tryAdd(activity, attempt + 1)
+            runCatching {
+                val target = activityRef.get() ?: return@runCatching
+                if (target.isFinishing || target.isDestroyed) return@runCatching
+                if (!addOption(target) && attempt < 10) tryAdd(target, attempt + 1)
+            }.onFailure { HookLog.w("PowerKeyWalletOption", "Deferred wallet option check failed", it) }
         }, 200)
     }
 
     /** False while Xiaomi's list is not there yet. */
     private fun addOption(activity: Activity): Boolean {
-        if (!io.github.leekin2.xgoogle.FeatureConfig.enabled(io.github.leekin2.xgoogle.FeaturePolicy.WALLET)) return true
+        if (!LspConfig.isEnabled(activity, FeaturePolicy.WALLET) || !shouldInstall(activity)) return true
         return runCatching {
             val label = runCatching {
                 activity.packageManager.getApplicationLabel(
@@ -67,7 +104,7 @@ internal object PowerKeyWalletOption {
                 val setter = created.javaClass.methods.first { it.name == "setOnPreferenceChangeListener" && it.parameterCount == 1 }
                 setter.invoke(created, listenerOf(none, setter.parameterTypes[0]))
                 // Just above "None".
-                val order = none.javaClass.getMethod("getOrder").invoke(none) as Int
+                val order = none.javaClass.getMethod("getOrder").invoke(none) as? Int ?: 0
                 created.javaClass.getMethod("setOrder", Int::class.javaPrimitiveType).invoke(created, order)
                 none.javaClass.getMethod("setOrder", Int::class.javaPrimitiveType).invoke(none, order + 1)
                 addToGroup(parentOf(none) ?: return false, created)
@@ -76,7 +113,9 @@ internal object PowerKeyWalletOption {
                     if (!List::class.java.isAssignableFrom(f.type)) continue
                     f.isAccessible = true
                     @Suppress("UNCHECKED_CAST") val list = f.get(fragment) as? MutableList<Any?> ?: continue
-                    if (list.contains(none) && !list.contains(created)) list.add(created)
+                    if (list.contains(none) && !list.contains(created)) {
+                        try { list.add(created) } catch (_: Throwable) {}
+                    }
                 }
                 created
             }
@@ -132,7 +171,9 @@ internal object PowerKeyWalletOption {
         runCatching { preference.javaClass.getMethod("getParent").invoke(preference) }.getOrNull()
 
     private fun setChecked(preference: Any, checked: Boolean) {
-        runCatching { preference.javaClass.getMethod("setChecked", Boolean::class.javaPrimitiveType).invoke(preference, checked) }
+        try {
+            preference.javaClass.getMethod("setChecked", Boolean::class.javaPrimitiveType).invoke(preference, checked)
+        } catch (_: Throwable) {}
     }
 
     /**
@@ -146,11 +187,19 @@ internal object PowerKeyWalletOption {
         val groupType = generateSequence(group.javaClass as Class<*>) { it.superclass }
             .first { it.name == "androidx.preference.PreferenceGroup" }
         val parent = prefType.getMethod("getParent")
+        // Try the canonical unobfuscated name first before probing renamed methods.
+        try {
+            groupType.getDeclaredMethod("addPreference", prefType).apply { isAccessible = true }.invoke(group, preference)
+        } catch (_: Throwable) {}
+        if (parent.invoke(preference) === group) return
         for (m in groupType.declaredMethods) {
-            if (java.lang.reflect.Modifier.isStatic(m.modifiers) || m.parameterTypes.size != 1 || m.parameterTypes[0] != prefType) continue
+            if (java.lang.reflect.Modifier.isStatic(m.modifiers) ||
+                java.lang.reflect.Modifier.isAbstract(m.modifiers) ||
+                m.parameterTypes.size != 1 ||
+                m.parameterTypes[0] != prefType) continue
             if (m.returnType != Void.TYPE && m.returnType != java.lang.Boolean.TYPE) continue
             m.isAccessible = true
-            runCatching { m.invoke(group, preference) }
+            try { m.invoke(group, preference) } catch (_: Throwable) {}
             if (parent.invoke(preference) === group) return
         }
         throw NoSuchMethodException("PreferenceGroup.addPreference")

@@ -49,17 +49,28 @@ import org.json.JSONObject;
  */
 final class SidebarHooks {
     private static final String HEADER = "xsecurity.sidebar.header";
+    private static final int ATTACH_SYNC_TAG = 0x58535301;
     private static final String CLIPS = "xsecurity_clipboard";
     private static final int MAX = 50;
     private static final int SIDEBAR_WIDTH_2COL_DP = 132;
     private static final int HEADER_HEIGHT_2X2_DP = 84;
     private static final int HEADER_HEIGHT_SINGLE_DP = 46;
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static volatile Handler mainHandler;
+
+    private static Handler mainHandler() {
+        Handler h = mainHandler;
+        if (h == null) {
+            h = new Handler(Looper.getMainLooper());
+            mainHandler = h;
+        }
+        return h;
+    }
     private static final java.util.WeakHashMap<Object, Boolean> TURBO_PLAIN = new java.util.WeakHashMap<>();
     private static volatile java.lang.ref.WeakReference<Object> lastTurbo = new java.lang.ref.WeakReference<>(null);
     private static volatile boolean lastTurboPlain = true;
     private static volatile Field turboDockWidthField;
     private static volatile int stockDockWidthPx;
+    private static volatile int stockDockWidthDpi;
     private static volatile boolean listening;
     private static java.lang.ref.WeakReference<android.app.Dialog> activeHistoryDialog = new java.lang.ref.WeakReference<>(null);
     private static volatile boolean blurMethodsInit;
@@ -78,12 +89,16 @@ final class SidebarHooks {
 
     void install(DexTargets targets) throws Throwable {
         if (clipboard) {
-            Class<?> service = Class.forName("com.miui.dock.DockMonitorService", false, loader);
-            hooks.install(service.getDeclaredMethod("onCreate"), chain -> {
-                Object result = chain.proceed();
-                listen((Context) chain.getThisObject());
-                return result;
-            });
+            try {
+                Class<?> service = Class.forName("com.miui.dock.DockMonitorService", false, loader);
+                hooks.install(service.getDeclaredMethod("onCreate"), chain -> {
+                    Object result = chain.proceed();
+                    listen((Context) chain.getThisObject());
+                    return result;
+                });
+            } catch (Throwable failure) {
+                hooks.error("sidebar clipboard monitor service unavailable", failure);
+            }
         }
         hookTurboMode(targets);
         List<Class<?>> panels = targets.classesUsing("kashi_sidebar_panel", "NewDock updateDockModelList data size: ");
@@ -119,16 +134,24 @@ final class SidebarHooks {
             try {
                 ClipData data = clip.getPrimaryClip();
                 if (data == null || data.getItemCount() == 0) return;
-                CharSequence text = data.getItemAt(0).coerceToText(finalApp);
-                if (text == null || text.toString().trim().isEmpty()) return;
                 // Passwords from password managers are marked sensitive: never kept.
                 if (data.getDescription() != null && data.getDescription().getExtras() != null
                         && data.getDescription().getExtras().getBoolean("android.content.extra.IS_SENSITIVE")) return;
-                String value = text.toString();
-                if (secret(value)) return;
-                // Long texts are kept only in part; the file is written off the main thread.
-                String kept = value.length() > MAX_CHARS ? value.substring(0, MAX_CHARS) : value;
-                WRITER.execute(() -> add(finalApp, kept));
+                ClipData.Item firstItem = data.getItemAt(0);
+                if (firstItem == null) return;
+                // Coerce and write off the main thread so URI-backed clips never cause UI ANR.
+                WRITER.execute(() -> {
+                    try {
+                        CharSequence text = firstItem.coerceToText(finalApp);
+                        if (text == null) return;
+                        String value = text.toString();
+                        if (value.trim().isEmpty() || secret(value)) return;
+                        String kept = value.length() > MAX_CHARS ? value.substring(0, MAX_CHARS) : value;
+                        add(finalApp, kept);
+                    } catch (Throwable t) {
+                        android.util.Log.w("XSecurity", "clipboard history", t);
+                    }
+                });
             } catch (Throwable t) {
                 android.util.Log.w("XSecurity", "clipboard history", t);
             }
@@ -144,8 +167,8 @@ final class SidebarHooks {
     private static final java.util.regex.Pattern CARD = java.util.regex.Pattern.compile("\\s*(?:\\d[ -]?){13,19}\\s*");
 
     /** One-time codes, card numbers and IBANs are never kept in the history. */
-    private static boolean secret(String text) {
-        return CODE.matcher(text).matches() || CARD.matcher(text).matches() || IBAN.matcher(text).matches();
+    static boolean secret(String text) {
+        return text != null && (CODE.matcher(text).matches() || CARD.matcher(text).matches() || IBAN.matcher(text).matches());
     }
 
     private static final class Clip {
@@ -173,7 +196,7 @@ final class SidebarHooks {
         try {
             File file = clipFile(context);
             String raw;
-            if (file.isFile() && file.length() < 4 * 1024 * 1024) {
+            if (file.isFile() && file.length() < 8 * 1024 * 1024) {
                 raw = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
             } else if (!file.exists()) {
                 // One-time migration from legacy SharedPreferences storage.
@@ -181,7 +204,8 @@ final class SidebarHooks {
                 if (app == null) app = context;
                 raw = app.getSharedPreferences(CLIPS, Context.MODE_PRIVATE).getString("items", "[]");
             } else {
-                raw = "[]";
+                // Oversized file: abort read rather than silently wiping pinned clips on next write.
+                return null;
             }
             JSONArray array = new JSONArray(raw);
             for (int i = 0; i < array.length(); i++) {
@@ -226,12 +250,14 @@ final class SidebarHooks {
         File lockFile = clipLockFile(context);
         File parent = lockFile.getParentFile();
         if (parent != null && !parent.isDirectory()) parent.mkdirs();
+        List<Clip> loaded;
         try (RandomAccessFile raf = new RandomAccessFile(lockFile, "rw");
              FileLock ignored = raf.getChannel().lock()) {
-            return readClipsLocked(context);
+            loaded = readClipsLocked(context);
         } catch (Throwable t) {
-            return readClipsLocked(context);
+            loaded = readClipsLocked(context);
         }
+        return loaded != null ? loaded : new ArrayList<>();
     }
 
     private static synchronized void mutate(Context context, ClipMutation mutation) {
@@ -243,11 +269,13 @@ final class SidebarHooks {
              FileLock ignored = raf.getChannel().lock()) {
             List<Clip> clips = readClipsLocked(context);
             applied = true;
+            if (clips == null) return;
             mutation.apply(clips);
             writeClipsLocked(context, clips);
         } catch (Throwable t) {
             if (!applied) {
                 List<Clip> clips = readClipsLocked(context);
+                if (clips == null) return;
                 mutation.apply(clips);
                 writeClipsLocked(context, clips);
             }
@@ -367,10 +395,16 @@ final class SidebarHooks {
         clearLp.topMargin = Math.round(10 * dp);
         root.addView(clearBtn, clearLp);
 
-        Runnable[] populate = new Runnable[1];
-        populate[0] = () -> {
+        @SuppressWarnings("unchecked")
+        final java.util.function.Consumer<List<Clip>>[] render = new java.util.function.Consumer[1];
+        Runnable reloadAsync = () -> WRITER.execute(() -> {
+            List<Clip> loaded = load(context);
+            mainHandler().post(() -> {
+                if (dialog.isShowing() && render[0] != null) render[0].accept(loaded);
+            });
+        });
+        render[0] = clips -> {
             listBox.removeAllViews();
-            List<Clip> clips = load(context);
             List<Clip> ordered = new ArrayList<>();
             for (Clip c : clips) if (c.pinned) ordered.add(c);
             for (Clip c : clips) if (!c.pinned) ordered.add(c);
@@ -424,26 +458,28 @@ final class SidebarHooks {
                 pinBtn.setImageDrawable(new CardIcon(CardIcon.PIN, item.pinned ? 0xFFFFD54F : 0xDCFFFFFF, item.pinned));
                 pinBtn.setPadding(iconPad, iconPad, iconPad, iconPad);
                 pinBtn.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                pinBtn.setOnClickListener(v -> {
+                pinBtn.setOnClickListener(v -> WRITER.execute(() -> {
                     mutate(context, all -> {
                         for (Clip c : all) if (c.text.equals(item.text)) { c.pinned = !c.pinned; break; }
                     });
-                    populate[0].run();
-                });
+                    List<Clip> updated = load(context);
+                    mainHandler().post(() -> { if (dialog.isShowing() && render[0] != null) render[0].accept(updated); });
+                }));
                 actions.addView(pinBtn, new LinearLayout.LayoutParams(iconBox, iconBox));
 
                 ImageView delBtn = new ImageView(context);
                 delBtn.setImageDrawable(new CardIcon(CardIcon.DELETE, 0xDCFFFFFF, false));
                 delBtn.setPadding(iconPad, iconPad, iconPad, iconPad);
                 delBtn.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                delBtn.setOnClickListener(v -> {
+                delBtn.setOnClickListener(v -> WRITER.execute(() -> {
                     mutate(context, all -> {
                         for (int k = all.size() - 1; k >= 0; k--) {
                             if (all.get(k).text.equals(item.text)) { all.remove(k); break; }
                         }
                     });
-                    populate[0].run();
-                });
+                    List<Clip> updated = load(context);
+                    mainHandler().post(() -> { if (dialog.isShowing() && render[0] != null) render[0].accept(updated); });
+                }));
                 LinearLayout.LayoutParams delLp = new LinearLayout.LayoutParams(iconBox, iconBox);
                 delLp.leftMargin = Math.round(6 * dp);
                 actions.addView(delBtn, delLp);
@@ -475,12 +511,11 @@ final class SidebarHooks {
                 listBox.addView(card, cardLp);
             }
         };
-        populate[0].run();
-
-        clearBtn.setOnClickListener(v -> confirm(context, () -> {
+        clearBtn.setOnClickListener(v -> confirm(context, () -> WRITER.execute(() -> {
             mutate(context, all -> all.removeIf(c -> !c.pinned));
-            populate[0].run();
-        }));
+            List<Clip> updated = load(context);
+            mainHandler().post(() -> { if (dialog.isShowing() && render[0] != null) render[0].accept(updated); });
+        })));
 
         dialog.setContentView(root);
         android.view.Window win = dialog.getWindow();
@@ -519,6 +554,7 @@ final class SidebarHooks {
         }
         if (showDialog(dialog)) {
             activeHistoryDialog = new java.lang.ref.WeakReference<>(dialog);
+            reloadAsync.run();
         } else {
             for (View v : hiddenSiblings) v.setVisibility(View.VISIBLE);
         }
@@ -657,27 +693,19 @@ final class SidebarHooks {
      */
     private void hookTurboMode(DexTargets targets) {
         try {
-            List<Method> setParams = targets.usingStrings("sidebar_turbo_setparams", "void", "setParams: expandTurbo = ");
-            for (Method m : setParams) {
+            java.util.Set<Method> modeMethods = new java.util.LinkedHashSet<>(
+                    targets.usingStrings("sidebar_turbo_setparams", "void", "setParams: expandTurbo = "));
+            List<Method> prepareMethods = targets.usingStrings("sidebar_turbo_prepare_v1", "void",
+                    "prepareNewDockLayout: toolboxEntryVisible=");
+            if (prepareMethods.isEmpty()) {
+                prepareMethods = targets.usingStrings("sidebar_turbo_prepare_finish_v1", "void",
+                        "prepareNewDockLayout finish!");
+            }
+            modeMethods.addAll(prepareMethods);
+            for (Method m : modeMethods) {
                 hooks.install(m, chain -> {
-                    Object res = chain.proceed();
-                    try {
-                        Object turbo = chain.getThisObject();
-                        boolean plain = true;
-                        for (Object arg : chain.getArgs()) {
-                            Boolean parsed = parsePlainFromMode(arg);
-                            if (parsed != null) { plain = parsed; break; }
-                        }
-                        synchronized (TURBO_PLAIN) {
-                            TURBO_PLAIN.put(turbo, plain);
-                        }
-                        lastTurbo = new java.lang.ref.WeakReference<>(turbo);
-                        lastTurboPlain = plain;
-                        applyTurboDockWidth(turbo, plain);
-                    } catch (Throwable t) {
-                        hooks.error("sidebar turbo mode", t);
-                    }
-                    return res;
+                    syncTurboMode(chain.getThisObject(), chain.getArgs());
+                    return chain.proceed();
                 });
             }
         } catch (Throwable t) {
@@ -685,7 +713,33 @@ final class SidebarHooks {
         }
     }
 
-    private static Boolean parsePlainFromMode(Object mode) {
+    private void syncTurboMode(Object turbo, List<Object> args) {
+        if (turbo == null) return;
+        try {
+            Boolean parsed = resolvePlainFromArgs(args);
+            if (parsed == null) parsed = inspectTurboPlain(turbo);
+            boolean plain = parsed == null || parsed;
+            synchronized (TURBO_PLAIN) {
+                TURBO_PLAIN.put(turbo, plain);
+            }
+            lastTurbo = new java.lang.ref.WeakReference<>(turbo);
+            lastTurboPlain = plain;
+            applyTurboDockWidth(turbo, plain);
+        } catch (Throwable t) {
+            hooks.error("sidebar turbo mode", t);
+        }
+    }
+
+    static Boolean resolvePlainFromArgs(List<?> args) {
+        if (args == null) return null;
+        for (Object arg : args) {
+            Boolean parsed = parsePlainFromMode(arg);
+            if (parsed != null) return parsed;
+        }
+        return null;
+    }
+
+    static Boolean parsePlainFromMode(Object mode) {
         if (mode == null) return null;
         String s = mode.toString();
         if (s == null || !s.contains("DockWindowType{")) return null;
@@ -705,13 +759,17 @@ final class SidebarHooks {
     }
 
     private static int stockDockWidth(Context context) {
-        if (stockDockWidthPx > 0) return stockDockWidthPx;
-        if (context == null) return 0;
+        if (context == null) return stockDockWidthPx;
+        int curDpi = context.getResources().getDisplayMetrics().densityDpi;
+        if (stockDockWidthPx > 0 && stockDockWidthDpi == curDpi) return stockDockWidthPx;
         int id = context.getResources().getIdentifier("dock_panel_width", "dimen", "com.miui.securitycenter");
         if (id == 0) id = context.getResources().getIdentifier("dock_panel_width", "dimen", context.getPackageName());
         if (id != 0) {
             int px = context.getResources().getDimensionPixelOffset(id);
-            if (px > 0) stockDockWidthPx = px;
+            if (px > 0) {
+                stockDockWidthPx = px;
+                stockDockWidthDpi = curDpi;
+            }
         }
         return stockDockWidthPx;
     }
@@ -805,16 +863,18 @@ final class SidebarHooks {
     }
 
     private void attachSync(ViewGroup panel) {
+        if (panel == null || panel.getTag(ATTACH_SYNC_TAG) != null) return;
+        panel.setTag(ATTACH_SYNC_TAG, Boolean.TRUE);
         panel.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override public void onViewAttachedToWindow(View v) {
                 try { decorate(panel); } catch (Throwable t) { hooks.error("sidebar sync", t); }
-                MAIN.post(() -> {
+                mainHandler().post(() -> {
                     try { decorate(panel); } catch (Throwable t) { hooks.error("sidebar sync post", t); }
                 });
             }
             @Override public void onViewDetachedFromWindow(View v) { }
         });
-        MAIN.post(() -> {
+        mainHandler().post(() -> {
             try { decorate(panel); } catch (Throwable t) { hooks.error("sidebar tools", t); }
         });
     }
@@ -1031,7 +1091,7 @@ final class SidebarHooks {
         } catch (Throwable t) {
             android.util.Log.w("XSecurity", "sidebar close", t);
         }
-        MAIN.postDelayed(() -> {
+        mainHandler().postDelayed(() -> {
             try { tool.run(); } catch (Throwable t) { android.util.Log.w("XSecurity", "sidebar tool", t); }
         }, 250);
     }
@@ -1040,7 +1100,7 @@ final class SidebarHooks {
         View root = panel.getRootView();
         if (root == null) return;
         root.setAlpha(0f);
-        MAIN.postDelayed(() -> {
+        mainHandler().postDelayed(() -> {
             try {
                 String action = (String) Class.forName("android.content.MiuiIntent").getField("ACTION_CAPTURE_SCREENSHOT").get(null);
                 Object current = android.os.UserHandle.class.getField("CURRENT").get(null);
@@ -1051,7 +1111,7 @@ final class SidebarHooks {
         }, 250);
         // After the capture the sidebar closes as after any other tool; it is shown again
         // (alpha back to 1) only once it is gone, so it does not flash back on screen.
-        MAIN.postDelayed(() -> closeThen(panel, () -> root.setAlpha(1f)), 1200);
+        mainHandler().postDelayed(() -> closeThen(panel, () -> root.setAlpha(1f)), 1200);
     }
 
     private static void record(Context context) {
@@ -1211,10 +1271,28 @@ final class SidebarHooks {
             Class<?> util = getHeight.getDeclaringClass();
             Method maxHeightMethod = null;
             for (Method m : util.getDeclaredMethods()) {
-                if (m.getParameterCount() == 0 && m.getReturnType() == int.class && m.getName().equals("i")) {
-                    m.setAccessible(true);
-                    maxHeightMethod = m;
-                    break;
+                Class<?>[] p = m.getParameterTypes();
+                if (m.getReturnType() == int.class && p.length == 2 && p[0] == int.class && p[1] == int.class) {
+                    try {
+                        for (Method called : targets.invokedBy("kashi_sidebar_maxh_" + m.getName(), m)) {
+                            if (called.getDeclaringClass() == util && called.getParameterCount() == 0
+                                    && called.getReturnType() == int.class && !called.equals(getHeight)) {
+                                called.setAccessible(true);
+                                maxHeightMethod = called;
+                                break;
+                            }
+                        }
+                    } catch (Throwable ignored) { }
+                    if (maxHeightMethod != null) break;
+                }
+            }
+            if (maxHeightMethod == null) {
+                for (Method m : util.getDeclaredMethods()) {
+                    if (m.getParameterCount() == 0 && m.getReturnType() == int.class && m.getName().equals("i")) {
+                        m.setAccessible(true);
+                        maxHeightMethod = m;
+                        break;
+                    }
                 }
             }
             Method maxMethod = maxHeightMethod;
@@ -1248,8 +1326,9 @@ final class SidebarHooks {
             });
 
             // Hook TurboUtils.getNewDockWidth (y2.g) for smooth open/close animations in plain 2-col mode.
+            List<Method> widthCands = java.util.Collections.emptyList();
             if (twoColumns) {
-                List<Method> widthCands = targets.matching("sidebar_dock_width_util", () ->
+                widthCands = targets.matching("sidebar_dock_width_util", () ->
                         org.luckypray.dexkit.query.matchers.MethodMatcher.create()
                                 .declaredClass(util.getName())
                                 .returnType("int")
@@ -1275,21 +1354,27 @@ final class SidebarHooks {
                 }
             }
 
-            // Tighten excessive landscape edge padding (y2.h, ~45dp stock) down to 12dp to match top/bottom spacing.
+            // Tighten excessive landscape edge padding (y2.h, ~45dp stock) down to 12dp ONLY for the
+            // plain sidebar (never Game Turbo / Video / Call Toolbox), excluding width/height helpers.
             try {
                 Class<?> turboCls = Class.forName("com.miui.gamebooster.windowmanager.newbox.TurboLayout", false, loader);
                 Method getBoxW = turboCls.getDeclaredMethod("getBoxViewWidth");
                 for (Method m : targets.invokedBy("sidebar_horiz_pad_invokes", getBoxW)) {
-                    if (m.getDeclaringClass().equals(util) && m.getParameterCount() == 0 && m.getReturnType() == int.class) {
+                    if (m.getDeclaringClass().equals(util) && m.getParameterCount() == 0 && m.getReturnType() == int.class
+                            && !m.equals(getHeight)
+                            && (maxMethod == null || !m.equals(maxMethod))
+                            && !widthCands.contains(m)) {
                         hooks.install(m, chain -> {
                             Object result = chain.proceed();
-                            if (!(result instanceof Integer)) return result;
+                            if (!(result instanceof Integer) || !isCurrentTurboPlain()) return result;
                             try {
                                 Context app = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
                                 if (app == null) return result;
-                                int cap = Math.round(12f * app.getResources().getDisplayMetrics().density);
+                                float dp = app.getResources().getDisplayMetrics().density;
+                                int cap = Math.round(12f * dp);
+                                int maxPlausiblePad = Math.round(80f * dp);
                                 int cur = (Integer) result;
-                                return cur > cap ? cap : cur;
+                                return (cur > cap && cur <= maxPlausiblePad) ? cap : cur;
                             } catch (Throwable ignored) {
                                 return result;
                             }
@@ -1308,38 +1393,69 @@ final class SidebarHooks {
     /** Shrinks the All-Apps drawer width when opened beside a 2-column plain sidebar so it never clips off-screen. */
     private void fitAllAppsDrawer(DexTargets targets) {
         try {
-            Class<?> helper = null;
-            try { helper = Class.forName("com.miui.dock.allapps.x", false, loader); } catch (ClassNotFoundException ignored) { }
-            if (helper == null) {
-                helper = targets.classUsing("sidebar_allapps_helper", "dock_all_apps_grid_margin");
-            }
-            if (helper == null) return;
-            for (Method m : helper.getDeclaredMethods()) {
-                Class<?>[] p = m.getParameterTypes();
-                if (p.length != 2 || p[0] != Context.class || m.getReturnType().isPrimitive()
-                        || m.getReturnType() == void.class) continue;
-                hooks.install(m, chain -> {
-                    Object res = chain.proceed();
-                    if (res == null || !(chain.getArg(0) instanceof Context) || !isCurrentTurboPlain()) return res;
-                    try {
-                        Context ctx = (Context) chain.getArg(0);
-                        int screenW = ctx.getResources().getDisplayMetrics().widthPixels;
-                        float dp = ctx.getResources().getDisplayMetrics().density;
-                        int dockW = twoColWidth(ctx);
-                        int maxDrawerW = Math.max(Math.round(180 * dp), screenW - dockW - Math.round(32 * dp));
-                        for (Field f : res.getClass().getDeclaredFields()) {
-                            if (f.getType() == int.class) {
-                                f.setAccessible(true);
-                                int v = f.getInt(res);
-                                if (v > maxDrawerW) f.setInt(res, maxDrawerW);
-                            }
-                        }
-                    } catch (Throwable ignored) { }
-                    return res;
-                });
-            }
+            List<Method> cands = targets.matching("dock_allapps_fit_v1", () ->
+                    org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                            .declaredClass(org.luckypray.dexkit.query.matchers.ClassMatcher.create()
+                                    .className("com.miui.dock.allapps.", org.luckypray.dexkit.query.enums.StringMatchType.StartsWith))
+                            .paramCount(2)
+                            .addInvoke(org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                                    .declaredClass("android.content.res.Resources")
+                                    .name("getDimensionPixelSize")));
+            Method target = selectAllAppsLayoutMethod(cands);
+            if (target == null) return;
+            hooks.install(target, chain -> {
+                Object res = chain.proceed();
+                if (res == null || !(chain.getArg(0) instanceof Context) || !isCurrentTurboPlain()) return res;
+                try {
+                    Context ctx = (Context) chain.getArg(0);
+                    int screenW = ctx.getResources().getDisplayMetrics().widthPixels;
+                    float dp = ctx.getResources().getDisplayMetrics().density;
+                    int dockW = twoColWidth(ctx);
+                    int maxDrawerW = Math.max(Math.round(180 * dp), screenW - dockW - Math.round(32 * dp));
+                    clampAllAppsWidth(res, maxDrawerW);
+                } catch (Throwable ignored) { }
+                return res;
+            });
         } catch (Throwable t) {
             hooks.error("sidebar all-apps width", t);
+        }
+    }
+
+    /** Matches All-Apps drawer sizing method: (Context, non-primitive) -> 2-int layout holder (columns, widthPx). */
+    static boolean isAllAppsLayoutMethod(Method m) {
+        if (m == null) return false;
+        Class<?>[] p = m.getParameterTypes();
+        if (p.length != 2 || p[0] != Context.class || p[1].isPrimitive()) return false;
+        Class<?> ret = m.getReturnType();
+        if (ret.isPrimitive() || ret == void.class || ret.isArray()) return false;
+        int intFields = 0;
+        for (Field f : ret.getDeclaredFields()) {
+            if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+            if (f.getType() != int.class) return false;
+            intFields++;
+        }
+        return intFields == 2;
+    }
+
+    static Method selectAllAppsLayoutMethod(List<Method> candidates) {
+        if (candidates == null) return null;
+        Method match = null;
+        for (Method m : candidates) {
+            if (!isAllAppsLayoutMethod(m)) continue;
+            if (match != null && !match.equals(m)) return null;
+            match = m;
+        }
+        return match;
+    }
+
+    static void clampAllAppsWidth(Object layoutResult, int maxDrawerW) throws IllegalAccessException {
+        if (layoutResult == null || maxDrawerW <= 0) return;
+        for (Field f : layoutResult.getClass().getDeclaredFields()) {
+            if (!java.lang.reflect.Modifier.isStatic(f.getModifiers()) && f.getType() == int.class) {
+                f.setAccessible(true);
+                int v = f.getInt(layoutResult);
+                if (v > maxDrawerW) f.setInt(layoutResult, maxDrawerW);
+            }
         }
     }
 
@@ -1364,13 +1480,16 @@ final class SidebarHooks {
                                 break;
                             }
                         }
-                        if (adapterHooked.compareAndSet(false, true)) {
+                        // Only expand slot count to 20 when Features.DOCK lifts the 10-app cap;
+                        // keep count monotonic (10..19 -> 20) so adding the 10th app never drops
+                        // 20 -> 11 and crashes RecyclerView with Inconsistency detected.
+                        if (Features.enabled(Features.DOCK)) {
                             Object adapter = rv.getClass().getMethod("getAdapter").invoke(rv);
-                            if (adapter != null) {
+                            if (adapter != null && adapterHooked.compareAndSet(false, true)) {
                                 Method count = adapter.getClass().getDeclaredMethod("getItemCount");
                                 hooks.install(count, c2 -> {
                                     Object r2 = c2.proceed();
-                                    if (r2 instanceof Integer n && n == 10) return 20;
+                                    if (r2 instanceof Integer n && n >= 10 && n < 20) return 20;
                                     return r2;
                                 });
                             }
@@ -1393,11 +1512,15 @@ final class SidebarHooks {
         }
         try {
             Class<?> pref = Class.forName("com.miui.dock.settings.DockDescPreference", false, loader);
+            Method getCtx = pref.getMethod("getContext");
             for (Method m : pref.getDeclaredMethods()) {
-                if (m.getReturnType() == void.class && m.getParameterCount() == 0 && m.getName().equals("r")) {
+                String mn = m.getName();
+                boolean isBind = "onBindViewHolder".equals(mn) && m.getParameterCount() == 1;
+                boolean isLegacyRefresh = "r".equals(mn) && m.getReturnType() == void.class && m.getParameterCount() <= 1;
+                if (isBind || isLegacyRefresh) {
                     hooks.install(m, chain -> {
                         try {
-                            Context ctx = (Context) pref.getMethod("getContext").invoke(chain.getThisObject());
+                            Context ctx = (Context) getCtx.invoke(chain.getThisObject());
                             if (ctx != null) {
                                 int cur = android.provider.Settings.Secure.getInt(ctx.getContentResolver(), "gb_siderbar_long_swipe", 0);
                                 if (cur != 0) {

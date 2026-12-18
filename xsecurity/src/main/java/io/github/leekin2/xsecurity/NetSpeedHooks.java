@@ -39,11 +39,13 @@ final class NetSpeedHooks {
             }
             return res;
         });
+        hooks.deoptimize(init);
     }
 
     private static void attach(ViewGroup host) {
         if (host.findViewWithTag(TAG_SPEED) != null) return;
         Context ctx = host.getContext();
+        if (ctx == null) return;
         float dp = ctx.getResources().getDisplayMetrics().density;
 
         SpeedTextView speed = new SpeedTextView(ctx);
@@ -143,19 +145,31 @@ final class NetSpeedHooks {
             long rx = TrafficStats.getTotalRxBytes();
             long tx = TrafficStats.getTotalTxBytes();
             long dt = Math.max(100L, now - lastMs);
-            long rxRate = (rx >= 0 && lastRx >= 0 && rx >= lastRx) ? (rx - lastRx) * 1000L / dt : 0L;
-            long txRate = (tx >= 0 && lastTx >= 0 && tx >= lastTx) ? (tx - lastTx) * 1000L / dt : 0L;
+            long rxRate = computeRate(rx, lastRx, dt);
+            long txRate = computeRate(tx, lastTx, dt);
             lastRx = rx;
             lastTx = tx;
             lastMs = now;
             setText("↓ " + formatRate(rxRate) + "  ↑ " + formatRate(txRate));
             handler.postDelayed(this, 1000L);
         }
+    }
 
-        private static String formatRate(long bytesPerSec) {
-            if (bytesPerSec < 1024L) return bytesPerSec + " B/s";
-            if (bytesPerSec < 1024L * 1024L) return String.format(Locale.getDefault(), "%.1f KB/s", bytesPerSec / 1024.0);
-            return String.format(Locale.getDefault(), "%.2f MB/s", bytesPerSec / (1024.0 * 1024.0));
+    static long computeRate(long currentBytes, long prevBytes, long elapsedMs) {
+        if (currentBytes < 0 || prevBytes < 0 || currentBytes < prevBytes) return 0L;
+        long dt = Math.max(100L, elapsedMs);
+        long delta = currentBytes - prevBytes;
+        if (delta > Long.MAX_VALUE / 1000L) {
+            return (long) (((double) delta * 1000.0) / dt);
         }
+        return delta * 1000L / dt;
+    }
+
+    static String formatRate(long bytesPerSec) {
+        if (bytesPerSec < 0) bytesPerSec = 0;
+        if (bytesPerSec < 1024L) return bytesPerSec + " B/s";
+        if (bytesPerSec < 1024L * 1024L) return String.format(Locale.getDefault(), "%.1f KB/s", bytesPerSec / 1024.0);
+        if (bytesPerSec < 1024L * 1024L * 1024L) return String.format(Locale.getDefault(), "%.2f MB/s", bytesPerSec / (1024.0 * 1024.0));
+        return String.format(Locale.getDefault(), "%.2f GB/s", bytesPerSec / (1024.0 * 1024.0 * 1024.0));
     }
 }

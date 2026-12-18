@@ -1,7 +1,6 @@
 package io.github.leekin2.xgoogle.migration
 
 import android.content.Context
-import io.github.leekin2.xgoogle.FeatureConfig
 import io.github.leekin2.xgoogle.FeaturePolicy
 import io.github.leekin2.xgoogle.migration.compat.ModernHookBridge as XposedBridge
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook as XC_MethodHook
@@ -22,12 +21,13 @@ internal object GoogleSettingsEntryHooks {
         val key = "google-settings-entry:${cls.name}"
         if (!installedHooks.add(key)) return
         runCatching {
-            XposedBridge.hookAllMethods(
+            val handles = XposedBridge.hookAllMethods(
                 cls,
                 "updateHeaderList",
                 object : XC_MethodHook() {
                     @Suppress("UNCHECKED_CAST")
                     override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.throwable != null) return
                         val headers = param.args.firstOrNull() as? MutableList<Any?> ?: return
                         val context = param.thisObject as? Context ?: return
                         val id = context.resources.getIdentifier("header_google_settings", "id", context.packageName)
@@ -37,14 +37,18 @@ internal object GoogleSettingsEntryHooks {
                                 (runCatching { XposedHelpers.getObjectField(header, "id") }.getOrNull() as? Number)
                                     ?.toLong() == id.toLong()
                         }
-                        if (FeatureConfig.enabled(FeaturePolicy.GOOGLE_ENTRY)) {
-                            if (headers.none(isGoogle)) XposedHelpers.callMethod(param.thisObject, "AddGoogleSettingsHeaders", headers)
+                        if (LspConfig.isEnabled(FeaturePolicy.GOOGLE_ENTRY)) {
+                            if (headers.none(isGoogle)) {
+                                runCatching { XposedHelpers.callMethod(param.thisObject, "AddGoogleSettingsHeaders", headers) }
+                                    .onFailure { log("AddGoogleSettingsHeaders unavailable", it) }
+                            }
                         } else {
-                            headers.removeAll(isGoogle)
+                            try { headers.removeAll(isGoogle) } catch (_: Throwable) {}
                         }
                     }
                 },
             )
+            check(handles.isNotEmpty()) { "${cls.name}.updateHeaderList was not found" }
             log("Google entry in HyperOS Settings follows the XGoogle switch")
         }.onFailure {
             installedHooks.remove(key)

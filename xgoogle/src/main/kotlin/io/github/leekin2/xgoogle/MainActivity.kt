@@ -16,6 +16,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
+import io.github.leekin2.xapps.common.DeviceCapabilities
 import io.github.leekin2.xgoogle.ui.AppLanguage
 import io.github.leekin2.xgoogle.ui.AssistantInfo
 import io.github.leekin2.xgoogle.ui.Look
@@ -45,15 +46,25 @@ class MainActivity : ComponentActivity() {
     private var state by mutableStateOf(XGoogleState())
     private val texts get() = textsFor(this, state.language)
     private val uiPreferences by lazy { getSharedPreferences("xgoogle_ui", MODE_PRIVATE) }
+    private val sharedUiPreferences by lazy { getSharedPreferences("xapps_ui", MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         // First run follows the system language; afterwards the user's choice wins.
-        val saved = uiPreferences.getString("language", null)
+        val saved = uiPreferences.getString("language", null) ?: sharedUiPreferences.getString("language", null)
+        val unsupported = XGoogleState.detectUnsupportedFeatures(this)
+        val isTablet = DeviceCapabilities.isTablet()
+        val hasGps = DeviceCapabilities.hasGps(this)
         state = state.copy(language = saved?.let(AppLanguage::of) ?: AppLanguage.forSystem(Locale.getDefault().language),
-            features = cachedFeatures(), look = Look(uiPreferences.getBoolean("hyper_style", false), uiPreferences.getInt("look_theme", 0),
-                uiPreferences.getBoolean("look_monet", false), uiPreferences.getBoolean("look_blur", false)))
+            features = cachedFeatures(unsupported),
+            unsupportedFeatures = unsupported,
+            isTablet = isTablet,
+            hasGps = hasGps,
+            look = Look(uiPreferences.getBoolean("hyper_style", sharedUiPreferences.getBoolean("hyper", true)),
+                uiPreferences.getInt("look_theme", sharedUiPreferences.getInt("theme", 0)).coerceIn(0, 2),
+                uiPreferences.getBoolean("look_monet", sharedUiPreferences.getBoolean("monet", false)),
+                uiPreferences.getBoolean("look_blur", sharedUiPreferences.getBoolean("blur", false))))
         // If LSPosed never answers (module disabled), stop waiting and show the real state.
         window.decorView.postDelayed({ if (!isDestroyed && state.loading) state = state.copy(loading = false) }, 2000)
         setContent {
@@ -62,11 +73,11 @@ class MainActivity : ComponentActivity() {
                 if (state.look.hyper) MiuixScreen(state, ::changeSetting, ::openAssistant, ::changeIconVisibility,
                     ::openModuleManager, ::openRepository, ::openTelegram, ::changeLanguage,
                     ::changeLook, ::confirmDialog, ::dismissDialog, { showDialog(DialogKind.RESTART) }, ::checkUpdates, ::openSupport,
-                    ::openGoogleRestore, ::openEarthquakeAlerts, ::changeGoogleMount, tab) { tab = it }
+                    ::openGoogleRestore, ::openEarthquakeAlerts, ::changeGoogleMount, ::finish, tab) { tab = it }
                 else MaterialScreen(state, ::changeSetting, ::openAssistant, ::changeIconVisibility,
                     ::openModuleManager, ::openRepository, ::openTelegram, ::changeLanguage,
                     ::changeLook, ::confirmDialog, ::dismissDialog, { showDialog(DialogKind.RESTART) }, ::checkUpdates, ::openSupport,
-                    ::openGoogleRestore, ::openEarthquakeAlerts, ::changeGoogleMount, tab) { tab = it }
+                    ::openGoogleRestore, ::openEarthquakeAlerts, ::changeGoogleMount, ::finish, tab) { tab = it }
             }
         }
         SettingsConnection.connect(this)
@@ -77,7 +88,7 @@ class MainActivity : ComponentActivity() {
         companionCheckedThisResume = false
         state = state.copy(assistant = readAssistant(), iconHidden = iconHidden())
         refreshScopes()
-        if (preferences != null && usesCompanion()) checkCompanion(false)
+        if (preferences != null && shouldCheckCompanion()) checkCompanion(false)
         refreshGoogleMount()
     }
 
@@ -107,7 +118,7 @@ class MainActivity : ComponentActivity() {
         syncPreferences()
         if (service != null) requestMissingScope(service)
         refreshScopes()
-        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && usesCompanion()) checkCompanion(false)
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && shouldCheckCompanion()) checkCompanion(false)
     }
 
     /**
@@ -117,22 +128,30 @@ class MainActivity : ComponentActivity() {
      * only while its switch is on.
      */
     private fun requestMissingScope(service: XposedService) {
-        runCatching {
+        try {
             val scope = service.scope.toSet()
-            val declared = javaClass.classLoader?.getResourceAsStream("META-INF/xposed/scope.list")
-                ?.bufferedReader()?.use { it.readLines() }?.map(String::trim).orEmpty()
-                .plus(if (state.features[FeaturePolicy.WALLET] == true) listOf(WalletPowerPolicy.WALLET_PACKAGE) else emptyList())
-            val missing = declared.filter { it.isNotEmpty() && it != "system" && it !in scope }
-                .filter { it != "com.android.camera" || state.features[FeaturePolicy.CAMERA_LENS] == true }
+            // The merged XApps scope.list also names the XSecurity/XNotify targets and the optional
+            // Photos/Maps apps; ask only for the apps this XGoogle's switched-on features work in.
+            val declared = state.features.filter { (key, on) -> on && state.isSupported(key) }
+                .keys.flatMap(FeatureScopes::required).distinct()
+            val appVersion = runCatching { packageManager.getPackageInfo(packageName, 0).longVersionCode }.getOrDefault(0L)
+            val missing = declared.filter { it.isNotEmpty() && it != FeatureScopes.SYSTEM && it !in scope }
+                // Play services and GSF are asked for only when Timeline is turned on (requestScopes).
+                .filter { it != TimelineHooks.GMS && it != TimelineHooks.GSF }
                 .mapNotNull { name ->
                     val installed = runCatching { packageManager.getPackageInfo(name, 0).firstInstallTime }.getOrNull()
-                    installed?.let { name to "scope_asked_${name}_$it" }
+                    // Once per XApps version, so a dismissed request is offered again after an update.
+                    installed?.let { name to "scope_asked_${name}_${it}_$appVersion" }
                 }
                 .filterNot { (_, asked) -> uiPreferences.getBoolean(asked, false) }
             if (missing.isEmpty()) return
+            service.requestScope(missing.map { it.first }, object : XposedService.OnScopeEventListener {
+                override fun onScopeRequestApproved(approved: List<String>) {
+                    runOnUiThread { if (!isDestroyed) refreshScopes() }
+                }
+            })
             uiPreferences.edit().apply { missing.forEach { (_, asked) -> putBoolean(asked, true) } }.apply()
-            service.requestScope(missing.map { it.first }, object : XposedService.OnScopeEventListener {})
-        }
+        } catch (_: Throwable) {}
     }
 
     private fun readAssistant(): AssistantInfo = when (val label = AssistantSelection.label(this)) {
@@ -143,29 +162,39 @@ class MainActivity : ComponentActivity() {
 
     private fun changeLanguage(language: AppLanguage) {
         uiPreferences.edit().putString("language", language.code).apply()
+        sharedUiPreferences.edit().putString("language", language.code).apply()
         state = state.copy(language = language)
     }
 
     private fun changeLook(look: Look) {
         uiPreferences.edit().putBoolean("hyper_style", look.hyper).putInt("look_theme", look.theme)
             .putBoolean("look_monet", look.monet).putBoolean("look_blur", look.blur).apply()
+        sharedUiPreferences.edit().putBoolean("hyper", look.hyper).putInt("theme", look.theme)
+            .putBoolean("monet", look.monet).putBoolean("blur", look.blur).apply()
         state = state.copy(look = look)
     }
 
     private fun syncPreferences() {
         val remote = preferences
+        val unsupported = state.unsupportedFeatures
         val values = if (remote == null) state.features else XGoogleState.featureKeys.associateWith { key ->
-            runCatching { remote.getBoolean(key, FeaturePolicy.defaultValue(key)) }
-                .getOrNull() ?: FeaturePolicy.defaultValue(key)
+            if (key in unsupported) {
+                false
+            } else {
+                val def = FeaturePolicy.defaultValue(this, key)
+                runCatching { remote.getBoolean(key, def) }.getOrNull() ?: def
+            }
         }
         state = state.copy(connected = remote != null, features = values, loading = false)
         if (remote != null) cacheFeatures(values)
     }
 
     /** Last values read from LSPosed, so the screen opens without switches flipping. */
-    private fun cachedFeatures(): Map<String, Boolean> = XGoogleState.featureKeys.associateWith { key ->
-        uiPreferences.getBoolean("feature_$key", FeaturePolicy.defaultValue(key))
-    }
+    private fun cachedFeatures(unsupported: Map<String, String> = state.unsupportedFeatures): Map<String, Boolean> =
+        XGoogleState.featureKeys.associateWith { key ->
+            if (key in unsupported) false
+            else uiPreferences.getBoolean("feature_$key", FeaturePolicy.defaultValue(this, key))
+        }
 
     private fun cacheFeatures(values: Map<String, Boolean>) {
         val editor = uiPreferences.edit()
@@ -174,7 +203,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun changeSetting(key: String, enabled: Boolean) {
-        if (state.busy || preferences == null || key in savingKeys) return
+        if (state.busy || preferences == null || key in savingKeys || !state.isSupported(key)) return
         if (key == FeaturePolicy.HEY_GOOGLE && enabled) checkCompanion(true)
         else saveSetting(key, enabled)
         // On HyperOS the navigation handle and live translate reach Google through the companion.
@@ -183,6 +212,7 @@ class MainActivity : ComponentActivity() {
         if (enabled) SettingsConnection.requestScopes(this, key) { result ->
             if (isDestroyed) return@requestScopes
             refreshScopes()
+            if (state.dialog != DialogKind.NONE) return@requestScopes
             when (result) {
                 SettingsConnection.ScopeResult.DENIED -> error(texts.scopeDenied)
                 SettingsConnection.ScopeResult.SYSTEM_MISSING -> error(texts.scopeSystemMissing)
@@ -196,17 +226,32 @@ class MainActivity : ComponentActivity() {
         if (!savingKeys.add(key)) return
         val t = texts
         val hyperOs = SystemCompatibility.isHyperOs()
+        val appContext = applicationContext
+        val companionState = state.companion
         // HyperOS already has a default-wallet action for double-pressing power, and the
         // companion owns the nav-handle key: change the system first, save only after it worked.
         val system: ((Boolean) -> Boolean)? = when {
             !hyperOs -> null
             key == FeaturePolicy.WALLET -> { on -> CompanionInstaller.applyHyperOsWalletPower(on); false }
-            key == FeaturePolicy.NAVIGATION && state.companion.installed -> { on -> CompanionInstaller.applyHyperOsNavigationKey(on); false }
-            key == FeaturePolicy.POWER_KEY && state.companion.installed -> { on -> CompanionInstaller.applyHyperOsPowerKey(on); false }
-            key == FeaturePolicy.HEY_GOOGLE_DSP && state.companion.installed -> { on -> CompanionInstaller.applyHyperOsHotwordDspResult(on) }
+            key == FeaturePolicy.NAVIGATION && (companionState.installed || companionState == CompanionState.UNKNOWN) -> { on ->
+                if (companionState.installed || runCatching { CompanionState.valueOf(CompanionInstaller.check(appContext)).installed }.getOrDefault(false)) {
+                    CompanionInstaller.applyHyperOsNavigationKey(on)
+                }
+                false
+            }
+            key == FeaturePolicy.POWER_KEY && (companionState.installed || companionState == CompanionState.UNKNOWN) -> { on ->
+                if (companionState.installed || runCatching { CompanionState.valueOf(CompanionInstaller.check(appContext)).installed }.getOrDefault(false)) {
+                    CompanionInstaller.applyHyperOsPowerKey(on)
+                }
+                false
+            }
+            key == FeaturePolicy.HEY_GOOGLE_DSP && (companionState.installed || companionState == CompanionState.UNKNOWN) -> { on ->
+                if (companionState.installed || runCatching { CompanionState.valueOf(CompanionInstaller.check(appContext)).installed }.getOrDefault(false)) {
+                    CompanionInstaller.applyHyperOsHotwordDspResult(on)
+                } else false
+            }
             else -> null
         }
-        val appContext = applicationContext
         runAsync(onRejected = { savingKeys.remove(key) }) {
             var paymentChanged = false
             var dspRebootRequired = false
@@ -222,7 +267,7 @@ class MainActivity : ComponentActivity() {
                 val editor = settings.edit().putBoolean(key, enabled)
                 companionInstalled?.let { editor.putBoolean("companion_ready", it) }
                 if (!editor.commit()) {
-                    system?.let { apply -> runCatching { apply(!enabled) } }
+                    system?.let { apply -> try { val _ = apply(!enabled) } catch (_: Throwable) {} }
                     throw IOException(t.errSave)
                 }
             }
@@ -321,14 +366,16 @@ class MainActivity : ComponentActivity() {
         val appContext = applicationContext
         val navigationOff = state.features[FeaturePolicy.NAVIGATION] == false
         val powerOff = state.features[FeaturePolicy.POWER_KEY] == false
+        val dspOff = state.features[FeaturePolicy.HEY_GOOGLE_DSP] == false
         runAsync(onRejected = { state = state.copy(busy = false, companion = CompanionState.UNKNOWN) }) {
             var mounted: Boolean? = null
             val result = runCatching {
                 CompanionInstaller.install(appContext)
                 mounted = runCatching { CompanionInstaller.googleMountEnabled() }.getOrNull()
-                // Without this marker the companion's first boot would take the nav handle.
+                // Without these markers the companion's first boot would override disabled preferences.
                 if (navigationOff && SystemCompatibility.isHyperOs()) CompanionInstaller.applyHyperOsNavigationKey(false)
                 if (powerOff && SystemCompatibility.isHyperOs()) CompanionInstaller.applyHyperOsPowerKey(false)
+                if (dspOff && SystemCompatibility.isHyperOs()) CompanionInstaller.applyHyperOsHotwordDspResult(false)
                 val editor = settings.edit().putBoolean("companion_ready", true)
                 if (enableHeyGoogle) editor.putBoolean(FeaturePolicy.HEY_GOOGLE, true)
                 if (!editor.commit())
@@ -359,8 +406,9 @@ class MainActivity : ComponentActivity() {
     // The alias class is under the code namespace, which differs from the application id.
     private val launcherAlias get() = ComponentName(this, "io.github.leekin2.xapps.Launcher")
 
-    private fun iconHidden() = packageManager.getComponentEnabledSetting(launcherAlias) ==
-        PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+    private fun iconHidden() = runCatching {
+        packageManager.getComponentEnabledSetting(launcherAlias) == PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+    }.getOrDefault(false)
 
     private fun changeIconVisibility(hidden: Boolean) {
         if (hidden) showDialog(DialogKind.HIDE_ICON) else setIconHidden(false)
@@ -397,7 +445,8 @@ class MainActivity : ComponentActivity() {
     private fun refreshScopes() {
         val scope = runCatching { SettingsConnection.currentScope() }.getOrNull()
         if (scope == null || !state.connected) { state = state.copy(missingScopes = emptyList(), missingTimelineScopes = false); return }
-        val missingPackages = state.features.filterValues { it }.keys.flatMap(FeatureScopes::required).distinct()
+        val missingPackages = state.features.filter { (key, on) -> on && state.isSupported(key) }
+            .keys.flatMap(FeatureScopes::required).distinct()
             .filter { it !in scope }
         val missing = missingPackages.mapNotNull { name ->
                 if (name == FeatureScopes.SYSTEM) name
@@ -407,6 +456,8 @@ class MainActivity : ComponentActivity() {
         state = state.copy(missingScopes = missing, missingTimelineScopes =
             missingPackages.any { it == "com.google.android.gms" || it == "com.google.android.gsf" })
     }
+
+    private fun shouldCheckCompanion() = SystemCompatibility.isHyperOs() || usesCompanion()
 
     private fun usesCompanion() = state.features[FeaturePolicy.HEY_GOOGLE] == true ||
         (SystemCompatibility.isHyperOs() && COMPANION_FEATURES.any { state.features[it] == true })
@@ -538,8 +589,12 @@ class MainActivity : ComponentActivity() {
                         if (isDestroyed) return@runOnUiThread
                         state = state.copy(restoreOpening = false)
                         if (result.isSuccess) return@runOnUiThread
-                        runCatching { startActivity(packageManager.getLaunchIntentForPackage(RESTORE_PACKAGE)!!) }
-                            .onFailure { error(t.errRestore) }
+                        val fallback = packageManager.getLaunchIntentForPackage(RESTORE_PACKAGE)
+                        if (fallback != null) {
+                            runCatching { startActivity(fallback) }.onFailure { error(t.errRestore) }
+                        } else {
+                            error(t.errRestore)
+                        }
                     }
                 }
             }

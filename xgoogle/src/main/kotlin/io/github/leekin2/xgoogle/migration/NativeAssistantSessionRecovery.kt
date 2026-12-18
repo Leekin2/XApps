@@ -5,18 +5,16 @@ import android.content.ComponentName
 import android.content.Context
 import android.os.Binder
 import android.os.Bundle
-import android.os.Handler
 import android.os.IBinder
 import android.os.IInterface
-import android.os.Looper
 import android.os.Parcel
 import android.os.SystemClock
 import android.provider.Settings
+import io.github.leekin2.xgoogle.FeaturePolicy
 import io.github.leekin2.xgoogle.migration.compat.ModernReflect
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.ConcurrentHashMap
 
 /** Watches the native show callback without replacing a successful assistant invocation. */
 internal object NativeAssistantSessionRecovery {
@@ -27,11 +25,18 @@ internal object NativeAssistantSessionRecovery {
     private const val SHOW_TIMEOUT_MS = 5_000L
     private const val BIND_TIMEOUT_MS = 2_000L
     private const val BIND_POLL_MS = 100L
-    private val handler by lazy { Handler(Looper.getMainLooper()) }
+    private val handler get() = AssistantRuntime.bgHandler
     private val replaying = ThreadLocal<Boolean>()
     private var pending: ShowAttempt? = null
     private data class CallbackTransactions(val shown: Int, val failed: Int)
-    private val callbackBindings = ConcurrentHashMap<Class<*>, CallbackTransactions>()
+    private val callbackBindings = object : ClassValue<CallbackTransactions>() {
+        override fun computeValue(type: Class<*>): CallbackTransactions {
+            val stubClass = Class.forName("$CALLBACK_DESCRIPTOR\$Stub", false, type.classLoader)
+            fun transaction(name: String): Int = stubClass.getDeclaredField("TRANSACTION_$name")
+                .apply { isAccessible = true }.getInt(null)
+            return CallbackTransactions(transaction("onShown"), transaction("onFailed"))
+        }
+    }
 
     fun prepare(stub: Any, method: Method, args: Array<Any?>) {
         if (replaying.get() == true) return
@@ -40,11 +45,21 @@ internal object NativeAssistantSessionRecovery {
         val bundle = args[0] as? Bundle ?: return
         val invocationType = bundle.getInt("invocation_type", 0)
         if (!enabled(invocationType)) return
-        val component = currentComponent(stub) ?: return
-        if (component.packageName != GOOGLE_PACKAGE) return
-        val userId = ModernReflect.getObjectField(stub, "mCurUser") as? Int ?: return
+        val snapshot = runCatching {
+            synchronized(stub) {
+                val component = currentComponent(stub) ?: return@synchronized null
+                if (component.packageName != GOOGLE_PACKAGE) return@synchronized null
+                val userId = ModernReflect.getObjectField(stub, "mCurUser") as? Int ?: return@synchronized null
+                component to userId
+            }
+        }.getOrNull() ?: return
+        val (component, userId) = snapshot
         val savedArgs = args.copyOf().also { it[0] = Bundle(bundle) }
-        val attempt = ShowAttempt(stub, method, savedArgs, component, userId, invocationType, 0)
+        val attempt = runCatching {
+            ShowAttempt(stub, method, savedArgs, component, userId, invocationType, 0)
+        }.onFailure {
+            HookLog.w(TAG, "Native assistant show callback unavailable", it)
+        }.getOrNull() ?: return
         args[3] = attempt.callback
         handler.post { arm(attempt) }
     }
@@ -64,16 +79,18 @@ internal object NativeAssistantSessionRecovery {
 
     fun prepareCornerSession(impl: Any, bundle: Bundle?) {
         if (bundle?.getInt("invocation_type", 0) != 1 || !enabled(1)) return
-        val component = ModernReflect.getObjectField(impl, "mComponent") as? ComponentName ?: return
-        if (component.packageName != GOOGLE_PACKAGE) return
-        val stub = ModernReflect.getObjectField(impl, "mServiceStub") ?: return
-        synchronized(stub) {
-            val session = ModernReflect.getObjectField(impl, "mActiveSession") ?: return
-            val token = ModernReflect.getObjectField(session, "mToken") as? IBinder ?: return
-            // A new corner invocation must not reuse Google's unresponsive cached session.
-            // Keep the selected voice service bound and replace only its session connection.
-            ModernReflect.callMethod(impl, "finishLocked", token, false)
-        }
+        runCatching {
+            val component = ModernReflect.getObjectField(impl, "mComponent") as? ComponentName ?: return
+            if (component.packageName != GOOGLE_PACKAGE) return
+            val stub = ModernReflect.getObjectField(impl, "mServiceStub") ?: return
+            synchronized(stub) {
+                val session = ModernReflect.getObjectField(impl, "mActiveSession") ?: return
+                val token = ModernReflect.getObjectField(session, "mToken") as? IBinder ?: return
+                // A new corner invocation must not reuse Google's unresponsive cached session.
+                // Keep the selected voice service bound and replace only its session connection.
+                ModernReflect.callMethod(impl, "finishLocked", token, false)
+            }
+        }.onFailure { HookLog.w(TAG, "Corner assistant session reset skipped", it) }
     }
 
     fun cancel() {
@@ -98,7 +115,9 @@ internal object NativeAssistantSessionRecovery {
 
     private fun enabled(invocationType: Int): Boolean = when (invocationType) {
         6 -> true // Native power-button integration follows the system assistant picker.
-        1 -> LspConfig.isAssistantNativeCircleEnabledXposed()
+        1 -> LspConfig.isAssistantNativeCircleEnabledXposed() ||
+            LspConfig.isEnabled(FeaturePolicy.QUICK_ENTRIES) ||
+            LspConfig.isEnabled(FeaturePolicy.POWER_KEY)
         else -> false
     }
 
@@ -110,7 +129,7 @@ internal object NativeAssistantSessionRecovery {
     private fun arm(attempt: ShowAttempt) {
         pending?.cancel()
         pending = attempt
-        if (!attempt.completed.get()) handler.postDelayed(attempt.timeout, SHOW_TIMEOUT_MS)
+        if (!attempt.completed.get()) handler.postDelayed(attempt.timeout, attempt, SHOW_TIMEOUT_MS)
     }
 
     private class ShowAttempt(
@@ -128,13 +147,13 @@ internal object NativeAssistantSessionRecovery {
 
         fun cancel() {
             completed.set(true)
-            handler.removeCallbacks(timeout)
+            handler.removeCallbacksAndMessages(this)
         }
 
         fun complete(shown: Boolean) {
             if (!completed.compareAndSet(false, true)) return
             handler.post {
-                handler.removeCallbacks(timeout)
+                handler.removeCallbacksAndMessages(this)
                 if (pending !== this) return@post
                 if (shown) {
                     pending = null
@@ -149,23 +168,23 @@ internal object NativeAssistantSessionRecovery {
         }
 
         private fun stillSelected(): Boolean = runCatching {
-            synchronized(stub) {
-                val impl = ModernReflect.getObjectField(stub, "mImpl") ?: return@synchronized false
-                val context = ModernReflect.getObjectField(impl, "mContext") as? Context
-                    ?: return@synchronized false
-                val selected = ModernReflect.callStaticMethod(
-                    Settings.Secure::class.java,
-                    "getStringForUser",
-                    context.contentResolver,
-                    "voice_interaction_service",
-                    userId,
-                ) as? String
-                enabled(invocationType) &&
-                    ModernReflect.getObjectField(stub, "mCurUser") == userId &&
-                    currentComponent(stub) == component &&
-                    selected?.let(ComponentName::unflattenFromString) == component &&
-                    ModernReflect.getObjectField(stub, "mTemporarilyDisabled") != true
-            }
+            val context = synchronized(stub) {
+                if (!enabled(invocationType)) return@synchronized null
+                if (ModernReflect.getObjectField(stub, "mCurUser") != userId) return@synchronized null
+                if (currentComponent(stub) != component) return@synchronized null
+                if (ModernReflect.getObjectField(stub, "mTemporarilyDisabled") == true) return@synchronized null
+                val impl = ModernReflect.getObjectField(stub, "mImpl") ?: return@synchronized null
+                ModernReflect.getObjectField(impl, "mContext") as? Context
+            } ?: return@runCatching false
+            // Query Settings.Secure outside synchronized(stub) to avoid holding VIMS lock across IPC.
+            val selected = ModernReflect.callStaticMethod(
+                Settings.Secure::class.java,
+                "getStringForUser",
+                context.contentResolver,
+                "voice_interaction_service",
+                userId,
+            ) as? String
+            selected?.let(ComponentName::unflattenFromString) == component
         }.getOrDefault(false)
 
         private fun recover() {
@@ -205,7 +224,7 @@ internal object NativeAssistantSessionRecovery {
             }.getOrDefault(false)
             if (!connected) {
                 if (SystemClock.uptimeMillis() < deadline) {
-                    handler.postDelayed({ waitForBinding(deadline) }, BIND_POLL_MS)
+                    handler.postDelayed({ waitForBinding(deadline) }, this, BIND_POLL_MS)
                 } else {
                     pending = null
                     HookLog.w(TAG, "Native Google assistant did not reconnect before the deadline")
@@ -213,11 +232,17 @@ internal object NativeAssistantSessionRecovery {
                 return
             }
             val retryArgs = args.copyOf().also {
-                it[0] = Bundle(args[0] as Bundle).apply {
+                val originalBundle = args[0] as? Bundle
+                it[0] = (if (originalBundle != null) Bundle(originalBundle) else Bundle()).apply {
                     putLong("invocation_time_ms", SystemClock.elapsedRealtime())
                 }
             }
-            val next = ShowAttempt(stub, method, retryArgs, component, userId, invocationType, 1)
+            val next = runCatching {
+                ShowAttempt(stub, method, retryArgs, component, userId, invocationType, 1)
+            }.onFailure {
+                pending = null
+                HookLog.w(TAG, "Failed to allocate retry assistant callback", it)
+            }.getOrNull() ?: return
             retryArgs[3] = next.callback
             arm(next)
             val identity = Binder.clearCallingIdentity()
@@ -237,12 +262,10 @@ internal object NativeAssistantSessionRecovery {
     }
 
     private fun createCallback(callbackClass: Class<*>, onComplete: (Boolean) -> Unit): Any {
-        val binding = callbackBindings.computeIfAbsent(callbackClass) {
-            val stubClass = Class.forName("$CALLBACK_DESCRIPTOR\$Stub", false, it.classLoader)
-            fun transaction(name: String): Int = stubClass.getDeclaredField("TRANSACTION_$name")
-                .apply { isAccessible = true }.getInt(null)
-            CallbackTransactions(transaction("onShown"), transaction("onFailed"))
+        require(callbackClass.isInterface && IInterface::class.java.isAssignableFrom(callbackClass)) {
+            "Unexpected show callback type: ${callbackClass.name}"
         }
+        val binding = callbackBindings.get(callbackClass)
         val binder = object : Binder() {
             override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
                 if (code == IBinder.INTERFACE_TRANSACTION) {

@@ -80,7 +80,13 @@ final class FindDeviceHooks {
         step("server address", this::serverAddress);
         step("map points", this::mapPoints);
         step("refresh command", this::refreshCommand);
-        if (Features.enabled(Features.FIND_DEVICE_GOOGLE_MAP)) step("Google map", () -> new GoogleMapLayer(hooks, loader).install());
+        if (Features.enabled(Features.FIND_DEVICE_GOOGLE_MAP)) {
+            if (GoogleMapLayer.hasBaiduSdk(loader)) {
+                step("Google map", () -> new GoogleMapLayer(hooks, loader).install());
+            } else {
+                hooks.info("Find Device: Baidu map SDK absent (Global build); Google map layer skipped");
+            }
+        }
         try (DexTargets targets = new DexTargets(loader, apk, data)) {
             step("report result", () -> reportResult(targets));
             step("own address", () -> ownAddress(targets));
@@ -211,6 +217,7 @@ final class FindDeviceHooks {
         // Only remote devices get this mission; the device itself reports on another path.
         Constructor<?>[] ctors = loader.loadClass(ROOT + ".coreserver.business.refresh.DeviceDetailRefreshMission")
                 .getDeclaredConstructors();
+        if (ctors.length == 0) throw new NoSuchMethodException("DeviceDetailRefreshMission constructor unavailable");
         Constructor<?> mission = ctors[0];
         for (Constructor<?> c : ctors) {
             if (c.getParameterCount() > 0 && c.getParameterTypes()[0] == device) {
@@ -326,21 +333,36 @@ final class FindDeviceHooks {
 
     /** The map moves non-Baidu points with a China-only formula: hundreds of metres off abroad. */
     private void mapPoints() throws Throwable {
-        Class<?> converter = loader.loadClass("com.baidu.mapapi.utils.CoordinateConverter");
-        Class<?> latLng = loader.loadClass("com.baidu.mapapi.model.LatLng");
-        Field latitude = latLng.getField("latitude");
-        Field longitude = latLng.getField("longitude");
-        hooks.install(converter.getMethod("coord", latLng), chain -> {
-            converterInput.put(chain.getThisObject(), chain.getArg(0));
-            return chain.proceed();
-        });
-        hooks.install(converter.getMethod("convert"), chain -> {
-            Object result = chain.proceed();
-            Object input = converterInput.get(chain.getThisObject());
-            return input != null && !inMainland(latitude.getDouble(input), longitude.getDouble(input)) ? input : result;
-        });
+        boolean hasBaidu = false;
+        try {
+            Class<?> converter = loader.loadClass("com.baidu.mapapi.utils.CoordinateConverter");
+            Class<?> latLng = loader.loadClass("com.baidu.mapapi.model.LatLng");
+            Field latitude = latLng.getField("latitude");
+            Field longitude = latLng.getField("longitude");
+            hooks.install(converter.getMethod("coord", latLng), chain -> {
+                converterInput.put(chain.getThisObject(), chain.getArg(0));
+                return chain.proceed();
+            });
+            hooks.install(converter.getMethod("convert"), chain -> {
+                Object result = chain.proceed();
+                Object input = converterInput.get(chain.getThisObject());
+                return input != null && !inMainland(latitude.getDouble(input), longitude.getDouble(input)) ? input : result;
+            });
+            hasBaidu = true;
+        } catch (ClassNotFoundException noBaidu) {
+            hooks.info("Find Device: Baidu CoordinateConverter absent (Global build); coordinate bypass skipped");
+        }
         // The device's own pin takes the same formula on its own path when the source is Autonavi.
-        Class<?> list = loader.loadClass(ROOT + ".coreserver.business.device.DeviceListBusiness");
+        Class<?> list;
+        try {
+            list = loader.loadClass(ROOT + ".coreserver.business.device.DeviceListBusiness");
+        } catch (ClassNotFoundException noList) {
+            if (!hasBaidu) {
+                hooks.info("Find Device: DeviceListBusiness absent (Global build); map point hooks skipped");
+                return;
+            }
+            throw noList;
+        }
         Class<?> device = loader.loadClass(FDEVICE);
         Field selfLat = field(list, "selfDeviceLat");
         Field selfLng = field(list, "selfDeviceLng");

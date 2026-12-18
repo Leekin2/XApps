@@ -8,8 +8,10 @@
     <string name="not_connected_summary">Activa XApps en LSPosed y vuelve a abrir esta pantalla.</string>
     <string name="group_parts">Partes</string>
     <string name="google_summary">Asistente de Google, Gemini, Rodea para buscar, Lens, Wallet y servicios de Google en HyperOS</string>
+    <string name="google_summary_tablet_no_nfc">Asistente de Google, Gemini, Rodea para buscar, Lens y servicios de Google en HyperOS</string>
     <string name="security_summary">Desbloqueos de la app Seguridad, extras de Game Turbo, salud de la batería, iconos de VoLTE y ajustes del sistema</string>
-    <string name="notify_summary">Mensajes en la Super Isla, el cuadro de respuesta de Xiaomi para todas las apps y notificaciones del teléfono en la tablet Xiaomi</string>
+    <string name="security_summary_tablet_no_telephony">Desbloqueos de la app Seguridad, extras de Game Turbo, salud de la batería y ajustes del sistema</string>
+    <string name="notify_summary">Mensajes en la Super Isla, el cuadro de respuesta de Xiaomi para todas las apps y notificaciones entre dispositivos en tablets Xiaomi</string>
     <string name="open_settings">Ajustes</string>
     <string name="xapps_restart_hint">Activar o desactivar una parte surte efecto tras reiniciar.</string>
     <string name="group_old">Módulos antiguos</string>
@@ -18,6 +20,7 @@
     <string name="xapps_hide_icon">Ocultar icono de inicio</string>
     <string name="xapps_hide_icon_summary">Una vez oculto, abra XApps desde los ajustes del módulo en LSPosed.</string>
     <string name="aod_summary">Pantalla siempre activa: temporizadores, corte por batería, brillo de bordes, carga, música, kits y estilos ocultos</string>
+    <string name="aod_summary_no_hw">Este dispositivo no tiene pantalla AOD; solo están disponibles el editor de pantalla de bloqueo y los kits</string>
     <string name="group_backup">Copia de seguridad</string>
     <string name="backup_export">Hacer copia de seguridad</string>
     <string name="backup_export_summary">Guarda todos los ajustes de XGoogle, XSecurity, XNotify y XAod en un archivo JSON.</string>
@@ -25,6 +28,23 @@
     <string name="backup_import_summary">Carga una copia de seguridad de XApps guardada y reinicia para aplicar.</string>
     <string name="backup_exported">Copia guardada (%1$d ajustes)</string>
     <string name="backup_restored">%1$d ajustes restaurados. Reinicia para aplicar.</string>
+    <string name="backup_restored_with_skipped">%1$d ajustes restaurados (%2$d no compatibles con este dispositivo omitidos). Reinicia para aplicar.</string>
     <string name="backup_failed">No se pudo guardar el archivo de copia.</string>
     <string name="backup_invalid">No se pudo restaurar: archivo de copia no válido.</string>
+    <string name="group_links">Actualizaciones y comunidad</string>
+    <string name="link_github">GitHub</string>
+    <string name="link_github_summary">Versiones oficiales y código fuente (github.com/Leekin2/XApps)</string>
+    <string name="link_telegram">Grupo de Telegram</string>
+    <string name="link_telegram_summary">Actualizaciones, soporte y comentarios (t.me/Xgooogle)</string>
+    <string name="link_open_failed">No se pudo abrir el enlace: %1$s</string>
+    <string name="freepps_state_on">Activo</string>
+    <string name="freepps_state_off">Inactivo</string>
+    <string name="freepps_toast_enabled">FreePPS activado</string>
+    <string name="freepps_toast_enabled_replug">FreePPS activado. Desconecta y vuelve a conectar el cable para velocidad PPS completa.</string>
+    <string name="freepps_toast_disabled">FreePPS desactivado</string>
+    <string name="freepps_toast_standalone_disabled">Módulo FreePPS independiente desactivado; XApps FreePPS está activo.</string>
+    <string name="freepps_toast_unsupported">No se encontró un nodo de carga PPS compatible en este dispositivo.</string>
+    <string name="freepps_toast_no_root">Se requiere acceso root. Concede permiso root a XApps.</string>
+    <string name="freepps_toast_module_missing">El módulo root de XApps no está actualizado. Actualízalo en XGoogle o vuelve a flashear el ZIP.</string>
+    <string name="freepps_toast_failed">No se pudo cambiar el estado de FreePPS.</string>
 </resources>

@@ -1,19 +1,23 @@
 package io.github.leekin2.xgoogle.migration
 
-import android.app.Activity
+import android.app.ActivityOptions
 import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
+import android.os.Binder
+import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.UserHandle
-import io.github.leekin2.xgoogle.FeatureConfig
+import io.github.leekin2.xapps.common.DeviceCapabilities
 import io.github.leekin2.xgoogle.FeaturePolicy
 import io.github.leekin2.xgoogle.WalletPowerPolicy
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.installedHooks
+import io.github.leekin2.xgoogle.migration.compat.ModernHookBridge
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook
 import io.github.leekin2.xgoogle.migration.compat.ModernReflect
 import java.lang.reflect.Method
@@ -26,15 +30,58 @@ internal object WalletPowerHooks {
     private val startActivityAsUserMethod: Method by lazy {
         Context::class.java.getMethod("startActivityAsUser", Intent::class.java, UserHandle::class.java)
     }
-    private val currentApplicationMethod: Method by lazy {
-        Class.forName("android.app.ActivityThread").getMethod("currentApplication")
+    private val startActivityAsUserWithOptionsMethod: Method? by lazy {
+        runCatching {
+            Context::class.java.getMethod(
+                "startActivityAsUser",
+                Intent::class.java,
+                Bundle::class.java,
+                UserHandle::class.java,
+            )
+        }.getOrNull()
     }
+    private val createContextAsUserMethod: Method? by lazy {
+        runCatching {
+            Context::class.java.getMethod(
+                "createContextAsUser",
+                UserHandle::class.java,
+                Int::class.javaPrimitiveType,
+            )
+        }.getOrNull()
+    }
+    internal fun isPackageManagerReady(context: Context?): Boolean =
+        context != null && runCatching { context.packageManager }.getOrNull() != null
+
+    internal fun shouldInstall(
+        isTablet: Boolean,
+        walletEnabled: Boolean,
+        hasNfcHce: Boolean,
+        walletInstalled: Boolean,
+    ): Boolean {
+        if (!isTablet) return true
+        return walletEnabled && (hasNfcHce || walletInstalled)
+    }
+
+    internal fun shouldInstall(context: Context? = AssistantRuntime.currentApplication()): Boolean {
+        if (!DeviceCapabilities.isTablet()) return true
+        if (!LspConfig.isEnabled(context, FeaturePolicy.WALLET)) return false
+        val hasNfcHce = DeviceCapabilities.hasNfcHce(context)
+        if (hasNfcHce) return true
+        return DeviceCapabilities.isPackageInstalled(context, WalletPowerPolicy.WALLET_PACKAGE)
+    }
+
     fun hookPackage(packageName: String, loader: ClassLoader) {
         // Do not force Google Wallet's preview screen over the lock screen:
         // locked devices must authenticate first via KeyguardLaunchActivity.
     }
 
+    fun hookKeyguardBridge(loader: ClassLoader) {
+        allowKeyguardBridgeWhenLocked(loader)
+    }
+
     fun hook(loader: ClassLoader) {
+        val systemCtx = AssistantRuntime.findSystemContext()
+        if (isPackageManagerReady(systemCtx) && !shouldInstall(systemCtx)) return
         hookHyperOs(loader)
     }
 
@@ -43,26 +90,60 @@ internal object WalletPowerHooks {
      * keyguard bridge so HyperOS prompts for fingerprint/PIN first and only opens Wallet after unlock.
      */
     private fun openGoogleWallet(context: Context, user: Int, afterUnlock: Boolean = false): Boolean {
-        runCatching { context.packageManager.getPackageInfo(WalletPowerPolicy.WALLET_PACKAGE, 0) }.getOrNull() ?: return false
-        val keyguard = context.getSystemService(KeyguardManager::class.java)
-        val locked = keyguard != null && if (afterUnlock) keyguard.isDeviceLocked else (keyguard.isKeyguardLocked || keyguard.isDeviceLocked)
-        val intent = if (locked) {
-            Intent(Intent.ACTION_VIEW, Uri.parse("xgoogle://keyguard/wallet"))
-                .setClassName(XAPPS_PACKAGE, KEYGUARD_BRIDGE)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                    or Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
-        } else {
-            Intent(WalletPowerPolicy.QUICKDRAW_ACTION)
-                .setClassName(WalletPowerPolicy.WALLET_PACKAGE, WalletPowerPolicy.QUICKDRAW_ACTIVITY)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                    or Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
-        }
+        val identity = Binder.clearCallingIdentity()
         return try {
-            startActivityAsUserMethod.invoke(context, intent, UserHandle.getUserHandleForUid(user * 100000))
+            val safeUser = if (user >= 0) user else 0
+            val userHandle = UserHandle.getUserHandleForUid(safeUser * 100000)
+            val userContext = if (safeUser != 0) {
+                runCatching {
+                    createContextAsUserMethod?.invoke(context, userHandle, 0) as? Context
+                }.getOrNull() ?: context
+            } else {
+                context
+            }
+            val appInfo = runCatching {
+                userContext.packageManager.getApplicationInfo(WalletPowerPolicy.WALLET_PACKAGE, 0)
+            }.getOrNull()
+            if (appInfo == null || !appInfo.enabled) {
+                return false
+            }
+            val keyguard = userContext.getSystemService(KeyguardManager::class.java)
+            // Fail closed when KeyguardManager is unavailable: never expose Wallet over a lock screen.
+            val locked = if (keyguard == null) {
+                true
+            } else if (afterUnlock) {
+                keyguard.isDeviceLocked
+            } else {
+                keyguard.isKeyguardLocked || keyguard.isDeviceLocked
+            }
+            val intent = if (locked) {
+                Intent(Intent.ACTION_VIEW, Uri.parse("xgoogle://keyguard/wallet"))
+                    .setClassName(XAPPS_PACKAGE, KEYGUARD_BRIDGE)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        or Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+            } else {
+                Intent(WalletPowerPolicy.QUICKDRAW_ACTION)
+                    .setClassName(WalletPowerPolicy.WALLET_PACKAGE, WalletPowerPolicy.QUICKDRAW_ACTIVITY)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        or Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+            }
+            val withOptions = startActivityAsUserWithOptionsMethod
+            if (withOptions != null) {
+                val options = if (Build.VERSION.SDK_INT >= 34) {
+                    ActivityOptions.makeBasic().setShareIdentityEnabled(true).toBundle()
+                } else {
+                    null
+                }
+                withOptions.invoke(context, intent, options, userHandle)
+            } else {
+                startActivityAsUserMethod.invoke(context, intent, userHandle)
+            }
             true
         } catch (t: Throwable) {
             HookLog.w("WalletPowerHooks", "Google Wallet not opened; HyperOS handles the power key", t)
             false
+        } finally {
+            Binder.restoreCallingIdentity(identity)
         }
     }
 
@@ -80,11 +161,12 @@ internal object WalletPowerHooks {
             val component = ModernReflect.findField(record, "mActivityComponent")
             ModernReflect.findAndHookMethod(record, "canShowWhenLocked", object : ModernMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    if (param.result == true) return
+                    if (param.throwable != null || param.result == true) return
                     val recordObj = param.thisObject ?: return
                     val name = component.get(recordObj) as? android.content.ComponentName ?: return
+                    val sysCtx = AssistantRuntime.findSystemContext()
                     if (name.packageName == XAPPS_PACKAGE && name.className == KEYGUARD_BRIDGE
-                        && (FeatureConfig.enabled(FeaturePolicy.WALLET) || FeatureConfig.enabled(FeaturePolicy.QUICK_ENTRIES))) {
+                        && (LspConfig.isEnabled(sysCtx, FeaturePolicy.WALLET) || LspConfig.isEnabled(sysCtx, FeaturePolicy.QUICK_ENTRIES))) {
                         param.result = true
                     }
                 }
@@ -107,8 +189,8 @@ internal object WalletPowerHooks {
                 ModernReflect.findAndHookMethod(target, "launchDefaultWallet",
                     object : ModernMethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
-                            if (!FeatureConfig.enabled(FeaturePolicy.WALLET)) return
                             val context = contextField.get(param.thisObject ?: return) as? Context ?: return
+                            if (!LspConfig.isEnabled(context, FeaturePolicy.WALLET)) return
                             if (openGoogleWallet(context, currentUser())) param.result = true
                         }
                     },
@@ -132,16 +214,16 @@ internal object WalletPowerHooks {
         if (!installedHooks.add(key)) return
         runCatching {
             val target = ModernReflect.findClass("com.miui.server.input.util.ShortCutActionsUtils", loader)
-            val method = target.getDeclaredMethod("launchMiPay", String::class.java)
+            val method = ModernReflect.findMethodExact(target, "launchMiPay", arrayOf(String::class.java))
             require(method.returnType == Boolean::class.javaPrimitiveType)
             val contextField = ModernReflect.findField(target, "mContext")
             require(Context::class.java.isAssignableFrom(contextField.type))
-            ModernReflect.findAndHookMethod(target, "launchMiPay", String::class.java,
+            ModernHookBridge.hookMethod(method,
                 object : ModernMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (!FeatureConfig.enabled(FeaturePolicy.WALLET)) return
                         if (param.args.firstOrNull() != "double_click_power_key") return
                         val context = contextField.get(param.thisObject ?: return) as? Context ?: return
+                        if (!LspConfig.isEnabled(context, FeaturePolicy.WALLET)) return
                         if (openGoogleWallet(context, currentUser())) param.result = true
                     }
                 },
@@ -168,23 +250,41 @@ internal object WalletPowerHooks {
     private fun listenForShortcut() {
         val key = "wallet:shortcut-receiver"
         if (!installedHooks.add(key)) return
-        mainHandler.post {
-            runCatching {
-                val app = currentApplicationMethod.invoke(null) as Context
-                app.registerReceiver(object : BroadcastReceiver() {
-                    override fun onReceive(c: Context, intent: Intent) {
-                        resultCode = if (FeatureConfig.enabled(FeaturePolicy.WALLET) && openGoogleWallet(c, currentUser(), afterUnlock = true)) 1 else 0
-                    }
-                }, IntentFilter(SHOW_WALLET), AssistantShortcutReceiver.PERMISSION, null, Context.RECEIVER_EXPORTED)
-            }.onFailure {
+        AssistantRuntime.runWithApplication(
+            handler = mainHandler,
+            action = { app ->
+                app.registerReceiver(
+                    object : BroadcastReceiver() {
+                        override fun onReceive(c: Context, intent: Intent) {
+                            if (intent.action != SHOW_WALLET) return
+                            resultCode = runCatching {
+                                if ((LspConfig.isEnabled(c, FeaturePolicy.WALLET) || LspConfig.isEnabled(c, FeaturePolicy.QUICK_ENTRIES)) &&
+                                    openGoogleWallet(c, currentUser(), afterUnlock = true)
+                                ) 1 else 0
+                            }.onFailure {
+                                HookLog.w("WalletPowerHooks", "Wallet shortcut broadcast failed", it)
+                            }.getOrDefault(0)
+                        }
+                    },
+                    IntentFilter(SHOW_WALLET),
+                    AssistantShortcutReceiver.PERMISSION,
+                    null,
+                    Context.RECEIVER_EXPORTED,
+                )
+            },
+            onFailure = {
                 installedHooks.remove(key)
                 HookLog.w("WalletPowerHooks", "Wallet shortcut receiver unavailable", it)
-            }
-        }
+            },
+        )
     }
 
     fun hookSystemUi(loader: ClassLoader) {
+        val app = AssistantRuntime.currentApplication()
+        val pmReady = isPackageManagerReady(app)
+        if (pmReady && !shouldInstall(app) && !LspConfig.isEnabled(app, FeaturePolicy.QUICK_ENTRIES)) return
         listenForShortcut()
+        if (pmReady && !shouldInstall(app)) return
         val key = "wallet:systemui-gesture"
         if (!installedHooks.add(key)) return
         runCatching {
@@ -192,8 +292,8 @@ internal object WalletPowerHooks {
             ModernReflect.findAndHookMethod(target, "onWalletLaunchGestureDetected",
                 object : ModernMethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (!FeatureConfig.enabled(FeaturePolicy.WALLET)) return
-                        val context = runCatching { currentApplicationMethod.invoke(null) as? Context }.getOrNull() ?: return
+                        val context = AssistantRuntime.currentApplication() ?: return
+                        if (!LspConfig.isEnabled(context, FeaturePolicy.WALLET)) return
                         if (openGoogleWallet(context, currentUser())) param.result = null
                     }
                 },

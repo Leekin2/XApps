@@ -48,10 +48,12 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.Toast;
+import io.github.leekin2.xapps.common.DeviceCapabilities;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface;
 import java.io.File;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -61,10 +63,12 @@ import java.security.MessageDigest;
 import java.text.DateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
@@ -88,6 +92,8 @@ public final class XNotifyModule extends XposedModule {
     private static final String APP_PKG_ID = PKG + "handler.utils.AppPkgId";
     private static final String PROCESSOR = PKG + "trans.client.receive.NotificationProcessor";
     private static final String LYRA_DISCOVER = PKG + "discover.LyraDiscover";
+    private static final String DIST_FILE_SWITCH_UTIL = "com.xiaomi.dist.file.service.permission.DistFilePermissionSwitchUtil";
+    private static final String MIUI_PLUS_CLIENT = "com.miui.circulate.api.protocol.miuiplus.MiuiPlusClient";
     private static final String UI = "com.miui.circulate.world.ui.connectivitysettings.";
     private static final String SYSTEMUI = "com.android.systemui";
     /** Channel milink posts forwarded notifications on. */
@@ -118,13 +124,16 @@ public final class XNotifyModule extends XposedModule {
         }
     }
 
-    /** Bounded map of deviceId -> last successfully sent catalog string. */
+    /** Bounded map of deviceId -> last successfully sent catalog hash. */
     private static final Map<String, String> SENT_CATALOG = new LinkedHashMap<>(16, 0.75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String, String> eldest) { return size() > 16; }
     };
+    private static final Map<String, Long> DEFERRED_CATALOG_AT = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) { return size() > 16; }
+    };
     private static final Set<String> IN_FLIGHT_CATALOG = ConcurrentHashMap.newKeySet();
 
-    /** Bounded map of deviceId -> last catalog request timestamp (ms). */
+    /** Bounded map of deviceId:method -> last catalog request timestamp (ms). */
     private static final Map<String, Long> REQUESTED_AT = new LinkedHashMap<>(16, 0.75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) { return size() > 32; }
     };
@@ -134,43 +143,38 @@ public final class XNotifyModule extends XposedModule {
     private static final AtomicBoolean HOOKED_MILINK = new AtomicBoolean();
     private static final AtomicBoolean WATCHING_PACKAGES = new AtomicBoolean();
     private static final AtomicBoolean FETCHING_ICONS = new AtomicBoolean();
+    private static final AtomicBoolean WAKE_DEFERRED = new AtomicBoolean();
 
+    private static volatile boolean catalogReceiveHooked;
     private static volatile String catalog;
+    private static volatile String catalogHash;
     private static volatile String icons, iconsFor;
     private static volatile ScheduledExecutorService catalogExecutor;
     private static volatile Method currentAppMethod;
     private static volatile Constructor<StatusBarNotification> sbnCtor;
     private static volatile Method nearbySupportedMethod;
     private static volatile Method transToNearbyMethod;
-
-    private static final Field MISSING_FIELD;
-    static {
-        try {
-            MISSING_FIELD = XNotifyModule.class.getDeclaredField("TAG");
-        } catch (NoSuchFieldException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
+    private volatile String processName;
 
     /** Lock-free per-Class reflection caches (auto-collected if a ClassLoader unloads). */
-    private static final ClassValue<Field> CONTEXT_FIELD_CACHE = new ClassValue<>() {
+    private static final ClassValue<Optional<Field>> CONTEXT_FIELD_CACHE = new ClassValue<>() {
         @Override
-        protected Field computeValue(Class<?> type) {
+        protected Optional<Field> computeValue(Class<?> type) {
             for (Class<?> c = type; c != null; c = c.getSuperclass()) {
                 for (Field f : c.getDeclaredFields()) {
                     if (Context.class.isAssignableFrom(f.getType())) {
                         f.setAccessible(true);
-                        return f;
+                        return Optional.of(f);
                     }
                 }
             }
-            return MISSING_FIELD;
+            return Optional.empty();
         }
     };
 
-    private static final ClassValue<ConcurrentHashMap<String, Field>> NAMED_FIELD_CACHE = new ClassValue<>() {
+    private static final ClassValue<ConcurrentHashMap<String, Optional<Field>>> NAMED_FIELD_CACHE = new ClassValue<>() {
         @Override
-        protected ConcurrentHashMap<String, Field> computeValue(Class<?> type) {
+        protected ConcurrentHashMap<String, Optional<Field>> computeValue(Class<?> type) {
             return new ConcurrentHashMap<>();
         }
     };
@@ -235,23 +239,41 @@ public final class XNotifyModule extends XposedModule {
 
     private boolean setting(String key, boolean byDefault) {
         try {
-            return getRemotePreferences(SettingsActivity.GROUP).getBoolean(key, byDefault);
+            SharedPreferences prefs = getRemotePreferences(SettingsActivity.GROUP);
+            return prefs == null ? byDefault : prefs.getBoolean(key, byDefault);
         } catch (Throwable t) {
             return byDefault;
         }
     }
 
     @Override
+    public void onModuleLoaded(XposedModuleInterface.ModuleLoadedParam param) {
+        if (param != null) processName = param.getProcessName();
+    }
+
+    private String currentProcess() {
+        String p = processName;
+        if (p != null) return p;
+        try { return Application.getProcessName(); } catch (Throwable ignored) { return null; }
+    }
+
+    @Override
     public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
-        if (!param.isFirstPackage()) return;
+        if (param == null || !param.isFirstPackage()) return;
         String pkgName = param.getPackageName();
+        String proc = currentProcess();
         if ("com.android.settings".equals(pkgName)) {
+            if (proc != null && !"com.android.settings".equals(proc)) return;
             if (!HOOKED_SETTINGS.compareAndSet(false, true)) return;
-            try { SettingsEntry.install(this, param.getClassLoader()); info("HyperOS Settings: notification and AOD rows"); }
+            try {
+                boolean aodRows = SettingsEntry.install(this, param.getClassLoader());
+                info(aodRows ? "HyperOS Settings: notification and AOD rows" : "HyperOS Settings: notification row");
+            }
             catch (Throwable t) { error("HyperOS Settings rows unavailable", t); }
             return;
         }
         if (SYSTEMUI.equals(pkgName)) {
+            if (proc != null && !SYSTEMUI.equals(proc)) return;
             if (!HOOKED_SYSTEMUI.compareAndSet(false, true)) return;
             if (setting(SettingsActivity.FORWARD)) {
                 try { hookHeadsUp(param.getClassLoader()); } catch (Throwable t) { error("Pop-up hook unavailable", t); }
@@ -265,7 +287,8 @@ public final class XNotifyModule extends XposedModule {
             }
             if (setting(SettingsActivity.CUSTOM_CARRIER, false)) {
                 try {
-                    String label = getRemotePreferences(SettingsActivity.GROUP).getString(SettingsActivity.CARRIER_TEXT, "");
+                    SharedPreferences prefs = getRemotePreferences(SettingsActivity.GROUP);
+                    String label = prefs == null ? null : prefs.getString(SettingsActivity.CARRIER_TEXT, "");
                     if (label != null && !label.isBlank()) ShadeOptions.carrier(this, param.getClassLoader(), label.strip());
                 } catch (Throwable t) { error("Custom carrier label unavailable", t); }
             }
@@ -283,16 +306,157 @@ public final class XNotifyModule extends XposedModule {
             }
             return;
         }
-        if (!MILINK.equals(pkgName) || !setting(SettingsActivity.FORWARD)) return;
+        if (!MILINK.equals(pkgName)) return;
+        boolean forwardEnabled = setting(SettingsActivity.FORWARD);
+        boolean notifTarget = forwardEnabled && isMilinkTargetProcess(proc);
+        boolean distFileTarget = isDistFileTargetProcess(proc);
+        boolean remoteControlTarget = shouldHookTabletRemoteControl(proc);
+        if (!notifTarget && !distFileTarget && !remoteControlTarget) return;
         if (!HOOKED_MILINK.compareAndSet(false, true)) return;
         ClassLoader loader = param.getClassLoader();
-        try { hookSender(loader); } catch (Throwable t) { error("Sender hook unavailable", t); }
-        try { hookReceiver(loader); } catch (Throwable t) { error("Receiver hook unavailable", t); }
+        if (distFileTarget) {
+            try { hookDistFileWhitelist(loader); } catch (Throwable t) { error("Distributed files whitelist hook unavailable", t); }
+        }
+        if (remoteControlTarget) {
+            try { hookTabletRemoteControlWhitelist(loader); } catch (Throwable t) { error("Tablet remote control whitelist hook unavailable", t); }
+        }
+        if (!notifTarget) return;
+        boolean crossDevice = proc == null || "com.milink.crossdeviceservice".equals(proc);
+        boolean uiProcess = proc == null || "com.milink.service:ui".equals(proc) || MILINK.equals(proc);
+        if (crossDevice) {
+            try { hookSender(loader); } catch (Throwable t) { error("Sender hook unavailable", t); }
+            try { hookReceiver(loader); } catch (Throwable t) { error("Receiver hook unavailable", t); }
+            try { hookCatalogRequest(loader); } catch (Throwable t) { error("App list request hook unavailable", t); }
+        }
         try { hookDiscovery(loader); } catch (Throwable t) { error("Discovery hook unavailable", t); }
-        try { hookReceiveScreen(loader); } catch (Throwable t) { error("Receive screen hook unavailable", t); }
+        ApplicationInfo appInfo = param.getApplicationInfo();
+        String apkPath = appInfo == null ? null : appInfo.sourceDir;
+        String dataDir = appInfo == null ? null : appInfo.dataDir;
+        if (uiProcess) {
+            try { hookReceiveScreen(loader, apkPath, dataDir); } catch (Throwable t) { error("Receive screen hook unavailable", t); }
+        }
         try { hookAppPicker(loader); } catch (Throwable t) { error("App picker hook unavailable", t); }
-        try { hookCatalogRequest(loader); } catch (Throwable t) { error("App list request hook unavailable", t); }
-        if ("com.milink.crossdeviceservice".equals(Application.getProcessName())) sendCatalogSoon(loader);
+        if ("com.milink.crossdeviceservice".equals(proc)) sendCatalogSoon(loader);
+    }
+
+    /**
+     * MiLink spawns unrelated subprocesses (com.xiaomi.vtcamera, :provider, .file, .persistent)
+     * that never run notification sync or its settings UI; hook only notification sync and UI processes.
+     */
+    static boolean isMilinkTargetProcess(String process) {
+        return process == null
+                || "com.milink.crossdeviceservice".equals(process)
+                || "com.milink.service:ui".equals(process)
+                || MILINK.equals(process);
+    }
+
+    /**
+     * Every process hosted by com.milink.service runs MiLinkApplication.onCreate(), which invokes
+     * DistFilePermissionSwitchUtil.setDistFilePermissionSwitch(this) and resets supportDistFiles
+     * back to false if isDeviceInWhitelist() returns false.
+     */
+    static boolean isDistFileTargetProcess(String process) {
+        return process == null
+                || MILINK.equals(process)
+                || process.startsWith(MILINK + ":")
+                || process.startsWith(MILINK + ".")
+                || "com.milink.crossdeviceservice".equals(process)
+                || process.startsWith("com.milink.crossdeviceservice.")
+                || process.startsWith("com.milink.crossdeviceservice:")
+                || "com.xiaomi.vtcamera".equals(process);
+    }
+
+    /** Processes that host MiLink's MiuiPlusClient PC/Mac remote-control discovery. */
+    static boolean isRemoteControlTargetProcess(String process) {
+        return process == null
+                || "com.milink.service:ui".equals(process)
+                || "com.milink.service:core".equals(process)
+                || MILINK.equals(process);
+    }
+
+    /** Only unlock MiuiPlusClient's tablet remote-control codename whitelist on tablets. */
+    static boolean shouldHookTabletRemoteControl(String process) {
+        return DeviceCapabilities.isTablet() && isRemoteControlTargetProcess(process);
+    }
+
+    /**
+     * MiuiPlusClient.isSupportRemoteControl() gates PC/Mac remote control behind a hard-coded
+     * newer-tablet codename list (LIST_DEVICE_REMOTE_CONTROL), excluding older Xiaomi tablets
+     * such as Pad 6 / Pad 6 Pro / Pad 6 Max. Unlock it on tablets while leaving NFC_SHARE
+     * untouched.
+     */
+    private void hookTabletRemoteControlWhitelist(ClassLoader loader) throws Exception {
+        Class<?> client;
+        try {
+            // Initialize before hooking static method so ART <clinit> does not overwrite the hook.
+            client = Class.forName(MIUI_PLUS_CLIENT, true, loader);
+        } catch (ClassNotFoundException missing) {
+            return;
+        }
+        Method check = findRemoteControlSupportMethod(client);
+        if (check == null) return;
+        hook(check).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> Boolean.TRUE);
+        // Deoptimize same-class callers (startDiscovery) so Android 16/17 ART cannot inline
+        // private static isSupportRemoteControl().
+        for (Method m : client.getDeclaredMethods()) {
+            if ("startDiscovery".equals(m.getName())) {
+                try { deoptimize(m); } catch (Throwable ignored) { }
+            }
+        }
+        info("Tablet remote control: device whitelist unlocked");
+    }
+
+    static Method findRemoteControlSupportMethod(Class<?> client) {
+        if (client == null) return null;
+        try {
+            Method m = client.getDeclaredMethod("isSupportRemoteControl");
+            if (!Modifier.isStatic(m.getModifiers()) || m.getReturnType() != boolean.class) return null;
+            m.setAccessible(true);
+            return m;
+        } catch (NoSuchMethodException ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * HyperOS 4.1 gates Distributed Files & Distributed Search behind a hard-coded single-device
+     * whitelist (SUPPORT_DEVICE_WHITELIST). Lift only the device whitelist while keeping
+     * isDistFileDependenceSupported intact so devices lacking SecurityCenter/TrustService support
+     * never get a broken toggle.
+     */
+    private void hookDistFileWhitelist(ClassLoader loader) throws Exception {
+        Class<?> util;
+        try {
+            // Initialize before hooking static method so ART <clinit> does not overwrite the hook.
+            util = Class.forName(DIST_FILE_SWITCH_UTIL, true, loader);
+        } catch (ClassNotFoundException missing) {
+            return;
+        }
+        Method check = findDistFileWhitelistMethod(util);
+        if (check == null) return;
+        hook(check).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> Boolean.TRUE);
+        // Deoptimize same-class callers so Android 16/17 ART cannot inline isDeviceInWhitelist.
+        for (Method m : util.getDeclaredMethods()) {
+            String name = m.getName();
+            if ("isDistFileEnabled".equals(name)
+                    || (m.isSynthetic() && Modifier.isStatic(m.getModifiers())
+                    && m.getParameterCount() == 1 && m.getParameterTypes()[0] == Context.class)) {
+                try { deoptimize(m); } catch (Throwable ignored) { }
+            }
+        }
+        info("Distributed files: device whitelist unlocked");
+    }
+
+    static Method findDistFileWhitelistMethod(Class<?> util) {
+        if (util == null) return null;
+        try {
+            Method m = util.getDeclaredMethod("isDeviceInWhitelist", Context.class);
+            if (!Modifier.isStatic(m.getModifiers()) || m.getReturnType() != boolean.class) return null;
+            m.setAccessible(true);
+            return m;
+        } catch (NoSuchMethodException ignored) {
+            return null;
+        }
     }
 
     /** Both modules hooking the reply box would apply every change twice. */
@@ -322,12 +486,15 @@ public final class XNotifyModule extends XposedModule {
         hook(canFloat).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object allowed = chain.proceed();
             if (Boolean.TRUE.equals(allowed) || !MILINK.equals(chain.getArg(1)) || !SYNC_CHANNEL.equals(chain.getArg(2))) return allowed;
-            Context context = (Context) chain.getArg(0);
-            if (context == null) return allowed;
-            SharedPreferences prefs = context.getSharedPreferences("app_notification", Context.MODE_MULTI_PROCESS);
-            // 1 = switched off by the user, 2 = on; absent = HyperOS default (whitelist).
-            if (prefs.getInt(MILINK, 0) == 1 || prefs.getInt(MILINK + "_" + SYNC_CHANNEL + "_channel_flag", 0) == 1) return allowed;
-            return true;
+            if (!(chain.getArg(0) instanceof Context context)) return allowed;
+            try {
+                SharedPreferences prefs = context.getSharedPreferences("app_notification", Context.MODE_PRIVATE);
+                // 1 = switched off by the user, 2 = on; absent = HyperOS default (whitelist).
+                if (prefs.getInt(MILINK, 0) == 1 || prefs.getInt(MILINK + "_" + SYNC_CHANNEL + "_channel_flag", 0) == 1) return allowed;
+                return true;
+            } catch (Throwable ignored) {
+                return allowed;
+            }
         });
         info("Forwarded notifications pop up on screen");
     }
@@ -339,81 +506,101 @@ public final class XNotifyModule extends XposedModule {
      * and keep its device list connected: Xiaomi only ever registers the first screen's listener,
      * so on a second visit found phones go to the closed screen and the list stays empty.
      */
-    private void hookReceiveScreen(ClassLoader loader) throws Exception {
-        Class<?> strategy = Class.forName(UI + "Notification.DeviceReceiveStrategy", false, loader);
-        Class<?> listenerType = Class.forName(UI + "Notification.DeviceReceiveStrategy$b", false, loader);
-        // Resolve the manager from the strategy's field. In MiLink 18.2.4 Notification.l
-        // is a subscription record, while the actual manager moved to Notification.s.
-        Method register = null;
-        for (Field field : strategy.getDeclaredFields()) {
-            if (Modifier.isStatic(field.getModifiers())) continue;
-            Class<?> candidate = field.getType();
-            if (!candidate.getName().startsWith(UI + "Notification.")) continue;
-            Method target;
-            try { target = ReceiveScreenBinding.register(candidate, listenerType); }
-            catch (NoSuchMethodException missing) { continue; }
-            if (register != null && !register.equals(target)) throw new NoSuchMethodException("Multiple notification managers");
-            register = target;
+    private void hookReceiveScreen(ClassLoader loader, String apkPath, String dataDir) throws Exception {
+        Context app = currentApplication();
+        String resolvedApkPath = apkPath;
+        String resolvedDataDir = dataDir;
+        if (app != null && app.getApplicationInfo() != null) {
+            if (resolvedApkPath == null || resolvedApkPath.isEmpty()) {
+                resolvedApkPath = app.getApplicationInfo().sourceDir;
+            }
+            if (resolvedDataDir == null || resolvedDataDir.isEmpty()) {
+                resolvedDataDir = app.getApplicationInfo().dataDir;
+            }
         }
-        if (register == null) throw new NoSuchMethodException("Notification manager register method");
-        Class<?> model = register.getDeclaringClass();
-        Method found = model.getDeclaredMethod("k");
-        Method cached = model.getDeclaredMethod("i");
-        if (!List.class.isAssignableFrom(found.getReturnType()) || !List.class.isAssignableFrom(cached.getReturnType()))
-            throw new NoSuchMethodException("Notification device list getters changed");
-        found.setAccessible(true);
-        cached.setAccessible(true);
-        Field slot = null;
-        for (Field f : model.getDeclaredFields()) if (f.getType() == listenerType) slot = f;
-        if (slot == null) throw new NoSuchFieldException("device listener");
-        Field listenerField = slot;
-        listenerField.setAccessible(true);
-        Method onFound = listenerType.getMethod("a", Class.forName(PKG + "discover.NotifiDevice", false, loader));
-        Method onCached = listenerType.getMethod("onCacheDeviceFound", onFound.getParameterTypes()[0]);
-        Method route = Class.forName(UI + "ConnectivityHelper", false, loader).getDeclaredMethod("z", Context.class);
-        hook(route).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-            if (reportOnce("route")) info("Notifications settings opened: routed to the Receive/Sync screen (was " + chain.proceed() + ")");
-            return false;
-        });
+        ReceiveScreenBinding.Resolved binding =
+                ReceiveScreenBinding.resolve(loader, resolvedApkPath, resolvedDataDir, app);
+
+        boolean routeHooked = false;
+        if (binding != null && binding.routeMethod != null) {
+            hook(binding.routeMethod).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                if (reportOnce("route")) {
+                    info("Notifications settings opened: routed to the Receive/Sync screen (was " + chain.proceed() + ")");
+                }
+                return false;
+            });
+            routeHooked = true;
+        } else {
+            info("Receive screen route gate not uniquely resolved; keeping GeneralActivity redirect");
+        }
 
         // Whatever path opens Xiaomi's send-only page (Settings, search, an older entry), show
         // the Receive/Sync screen instead.
+        boolean redirectHooked = false;
         try {
             Method create = Class.forName(UI + "GeneralActivity", false, loader).getDeclaredMethod("onCreate", Bundle.class);
             hook(create).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-                Activity activity = (Activity) chain.getThisObject();
+                Activity activity = chain.getThisObject() instanceof Activity a ? a : null;
                 Object result = chain.proceed();
                 Intent intent = activity == null ? null : activity.getIntent();
                 if (intent != null && "text_pref_key_share_notification".equals(intent.getStringExtra("extra_pref_key"))) {
-                    info("Send-only notification page opened: switching to the Receive/Sync screen");
-                    activity.startActivity(new Intent().setClassName(activity.getPackageName(),
-                            UI + "Notification.FeatureNotificationActivity"));
-                    activity.finish();
+                    try {
+                        info("Send-only notification page opened: switching to the Receive/Sync screen");
+                        activity.startActivity(new Intent().setClassName(activity.getPackageName(),
+                                UI + "Notification.FeatureNotificationActivity"));
+                        activity.finish();
+                    } catch (Throwable t) {
+                        error("Send-only page redirect failed", t);
+                    }
                 }
                 return result;
             });
+            redirectHooked = true;
         } catch (Throwable t) {
             error("Send-only page redirect unavailable", t);
         }
 
-        hook(register).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-            Object listener = chain.getArg(0);
-            Object owner = chain.getThisObject();
-            if (owner == null) return null;
-            listenerField.set(owner, listener);
-            if (listener != null) {
-                List<?> foundList = (List<?>) found.invoke(owner);
-                if (foundList != null) {
-                    for (Object d : new ArrayList<>(foundList)) onFound.invoke(listener, d);
+        boolean listHooked = false;
+        if (binding != null && binding.hasDeviceListBinding()) {
+            Field listenerField = binding.listenerField;
+            Method found = binding.foundMethod;
+            Method cached = binding.cachedMethod;
+            Method onFound = binding.onFoundMethod;
+            Method onCached = binding.onCachedMethod;
+            hook(binding.registerMethod).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                Object listener = chain.getArg(0);
+                Object owner = chain.getThisObject();
+                if (owner == null) return null;
+                listenerField.set(owner, listener);
+                if (listener != null) {
+                    Object rawFound = found.invoke(owner);
+                    if (rawFound instanceof List<?> foundList) {
+                        for (Object d : snapshotList(foundList)) {
+                            if (d != null) {
+                                try { onFound.invoke(listener, d); } catch (Throwable ignored) { }
+                            }
+                        }
+                    }
+                    Object rawCached = cached.invoke(owner);
+                    if (rawCached instanceof List<?> cachedList) {
+                        for (Object d : snapshotList(cachedList)) {
+                            if (d != null) {
+                                try { onCached.invoke(listener, d); } catch (Throwable ignored) { }
+                            }
+                        }
+                    }
                 }
-                List<?> cachedList = (List<?>) cached.invoke(owner);
-                if (cachedList != null) {
-                    for (Object d : new ArrayList<>(cachedList)) onCached.invoke(listener, d);
-                }
-            }
-            return null;
-        });
-        info("Tablet notification screen shows the Receive tab and keeps its device list");
+                return null;
+            });
+            listHooked = true;
+        } else {
+            info("Receive screen device-list binding not uniquely resolved; stock listener kept");
+        }
+
+        if (routeHooked || redirectHooked || listHooked) {
+            info("Tablet notification screen shows the Receive tab and keeps its device list"
+                    + " (route=" + routeHooked + ", redirect=" + redirectHooked + ", list=" + listHooked + ")");
+        }
     }
 
     // --- Discovery -----------------------------------------------------------------------------
@@ -424,7 +611,10 @@ public final class XNotifyModule extends XposedModule {
      * the tablet never even looks for the phone. The bit has no other role in this check.
      */
     private void hookDiscovery(ClassLoader loader) throws Exception {
-        Method cast = Class.forName(LYRA_DISCOVER, false, loader).getDeclaredMethod("isCastServiceSupport", String.class);
+        // Initialize before hooking static isCastServiceSupport so ART <clinit>/FixupStaticTrampolines
+        // completes first and does not overwrite our static method hook.
+        Class<?> lyra = Class.forName(LYRA_DISCOVER, true, loader);
+        Method cast = lyra.getDeclaredMethod("isCastServiceSupport", String.class);
         cast.setAccessible(true);
         AtomicBoolean castInited = new AtomicBoolean(!Modifier.isStatic(cast.getModifiers()));
         hook(cast).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
@@ -433,6 +623,12 @@ public final class XNotifyModule extends XposedModule {
             }
             return true;
         });
+        for (Method m : lyra.getDeclaredMethods()) {
+            if (!"isCastServiceSupport".equals(m.getName())
+                    && !Modifier.isAbstract(m.getModifiers()) && !Modifier.isNative(m.getModifiers())) {
+                try { deoptimize(m); } catch (Throwable ignored) { }
+            }
+        }
         try { hookDiscoveryChecks(loader); } catch (Throwable t) { error("Discovery checks hook unavailable", t); }
         try { hookDiscoveryStart(loader); } catch (Throwable t) { error("Discovery start hook unavailable", t); }
         info("Notification device discovery no longer requires screen casting");
@@ -469,9 +665,10 @@ public final class XNotifyModule extends XposedModule {
             Object device = chain.getArg(0);
             Object service = chain.getArg(1);
             if (device == null) return chain.proceed();
-            int type = (int) call(device, "getDeviceType");
-            String name = String.valueOf(call(device, "getDeviceName"));
-            byte[] data = service == null ? null : (byte[]) call(service, "getServiceData");
+            int type = callInt(device, "getDeviceType", -1);
+            String name = String.valueOf(callString(device, "getDeviceName"));
+            Object rawData = service == null ? null : call(service, "getServiceData");
+            byte[] data = rawData instanceof byte[] b ? b : null;
             if ((data == null || data.length == 0) && reportOnce("nodata:" + name))
                 info("Seen " + name + " (type " + type + ") without notification data yet");
             if (data != null && data.length > 0 && reportOnce("data:" + name + ":" + data[0]))
@@ -544,13 +741,59 @@ public final class XNotifyModule extends XposedModule {
         });
     }
 
-    /** Starts XNotify's own process so LSPosed can connect it and offer the System UI scope. */
+    static boolean canWakeModuleNow(Context context) {
+        return context != null && DeviceCapabilities.isUserUnlocked(context);
+    }
+
+    /**
+     * Starts XNotify's own process so LSPosed can connect it and offer the System UI scope.
+     * Defers during Direct Boot until ACTION_USER_UNLOCKED so the non-directBootAware
+     * XposedService provider never triggers "Unknown authority" log noise.
+     */
     private void wakeModule(Context context) {
         if (context == null) return;
+        if (!canWakeModuleNow(context)) {
+            deferWakeUntilUnlocked(context);
+            return;
+        }
+        callWakeProvider(context);
+    }
+
+    private void deferWakeUntilUnlocked(Context context) {
+        Context app = appContext(context);
+        if (app == null || !WAKE_DEFERRED.compareAndSet(false, true)) return;
+        AtomicBoolean fired = new AtomicBoolean();
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context c, Intent intent) {
+                if (!Intent.ACTION_USER_UNLOCKED.equals(intent.getAction())) return;
+                if (!fired.compareAndSet(false, true)) return;
+                try { app.unregisterReceiver(this); } catch (Throwable ignored) { }
+                catalogExecutor().schedule(() -> {
+                    if (canWakeModuleNow(app)) callWakeProvider(app);
+                }, 3, TimeUnit.SECONDS);
+            }
+        };
+        boolean registered = false;
+        try {
+            app.registerReceiver(receiver, new IntentFilter(Intent.ACTION_USER_UNLOCKED), Context.RECEIVER_NOT_EXPORTED);
+            registered = true;
+        } catch (Throwable ignored) {
+            WAKE_DEFERRED.set(false);
+        }
+        if (registered && canWakeModuleNow(app) && fired.compareAndSet(false, true)) {
+            try { app.unregisterReceiver(receiver); } catch (Throwable ignored) { }
+            callWakeProvider(app);
+        }
+    }
+
+    private void callWakeProvider(Context context) {
+        if (!canWakeModuleNow(context)) return;
         try {
             context.getContentResolver().call(Uri.parse("content://io.github.leekin2.xapps.XposedService"), "wake", null, null);
         } catch (Throwable t) {
-            info("XApps app not reachable for the scope check: " + t.getMessage());
+            if (DeviceCapabilities.isUserUnlocked(context)) {
+                info("XApps app not reachable for the scope check: " + t.getMessage());
+            }
         }
     }
 
@@ -612,25 +855,25 @@ public final class XNotifyModule extends XposedModule {
         target.setAccessible(true);
         hook(target).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object result = chain.proceed();
-            StatusBarNotification sbn = (StatusBarNotification) chain.getArg(0);
+            if (!(chain.getArg(0) instanceof StatusBarNotification sbn)) return result;
             Object device = chain.getArg(1);
             Object handlerObject = chain.getThisObject();
             Context context = context(handlerObject);
-            if (context == null || sbn == null || device == null) return result;
+            if (context == null || device == null) return result;
             // Never block notification forwarding with icon rendering or 700 ms part sleeps.
             scheduleCatalogIfNeeded(handlerObject, device, context);
             String pkg = sbn.getPackageName();
             if (pkg == null) return result;
-            @SuppressWarnings("unchecked")
-            List<String> listed = (List<String>) miPackages.invoke(null, context);
-            boolean isListed = listed != null && listed.contains(pkg);
-            boolean isNearby = (boolean) nearby.invoke(null, (int) call(device, "getDeviceType"));
+            Object rawListed = miPackages.invoke(null, context);
+            boolean isListed = rawListed instanceof List<?> listed && listed.contains(pkg);
+            int deviceType = callInt(device, "getDeviceType", -1);
+            boolean isNearby = Boolean.TRUE.equals(nearby.invoke(null, deviceType));
             if (Boolean.TRUE.equals(result)) {
                 // Only over the direct nearby link: the cloud relay may reject apps outside its
                 // list and then drop all of that device's subscriptions.
                 return !isListed && (!isNearby || blocked(pkg)) ? Boolean.FALSE : result;
             }
-            if (blocked(pkg) || !forwardable(sbn) || (int) call(device, "getDeviceSwitch") != 1) return result;
+            if (blocked(pkg) || !forwardable(sbn) || callInt(device, "getDeviceSwitch", 0) != 1) return result;
             boolean isSubscribed = subscribed(device, pkg);
             // Listed apps follow the tablet's choice; they only need help when Xiaomi held them
             // back because the phone is in use.
@@ -649,8 +892,13 @@ public final class XNotifyModule extends XposedModule {
         try {
             Object rawId = call(device, "getDeviceId");
             if (!(rawId instanceof String deviceId) || deviceId.isEmpty()) return;
-            String current = catalog;
-            if (current != null && current.equals(sentCatalogFor(deviceId))) return;
+            String currentHash = catalogHash;
+            if (currentHash != null && currentHash.equals(sentCatalogFor(deviceId))) return;
+            Long deferredAt;
+            synchronized (DEFERRED_CATALOG_AT) {
+                deferredAt = DEFERRED_CATALOG_AT.get(deviceId);
+            }
+            if (deferredAt != null && System.currentTimeMillis() - deferredAt < 60_000L) return;
             if (!IN_FLIGHT_CATALOG.add(deviceId)) return;
             Context safeContext = appContext(context);
             catalogExecutor().execute(() -> {
@@ -669,6 +917,17 @@ public final class XNotifyModule extends XposedModule {
         synchronized (SENT_CATALOG) {
             return SENT_CATALOG.get(deviceId);
         }
+    }
+
+    private static String sentCatalogHash(Context context, String deviceId) {
+        String mem = sentCatalogFor(deviceId);
+        if (mem != null) return mem;
+        String disk = AppCatalog.load(context, "sentfor_" + deviceId);
+        if (disk != null && !disk.isEmpty()) {
+            markCatalogSent(deviceId, disk);
+            return disk;
+        }
+        return null;
     }
 
     private static void markCatalogSent(String deviceId, String value) {
@@ -696,18 +955,22 @@ public final class XNotifyModule extends XposedModule {
         if (build == null) throw new NoSuchMethodException("buildNotificationMessage");
         build.setAccessible(true);
         hook(build).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-            StatusBarNotification sbn = (StatusBarNotification) chain.getArg(0);
+            StatusBarNotification sbn = chain.getArg(0) instanceof StatusBarNotification s ? s : null;
             Context context = context(chain.getThisObject());
             Notification n = sbn == null ? null : sbn.getNotification();
             if (sbn != null && context != null && n != null && n.extras != null) {
                 String pkg = sbn.getPackageName();
                 if (pkg != null) {
-                    @SuppressWarnings("unchecked")
-                    List<String> listed = (List<String>) miPackages.invoke(null, context);
-                    String label = AppCatalog.isSelfPackage(pkg) || (listed != null && listed.contains(pkg)) ? null : label(context, pkg);
-                    CharSequence title = n.extras.getCharSequence(Notification.EXTRA_TITLE);
-                    if (label != null && title != null && !title.toString().startsWith(label + ": "))
-                        n.extras.putCharSequence(Notification.EXTRA_TITLE, label + ": " + title);
+                    try {
+                        Object rawListed = miPackages.invoke(null, context);
+                        boolean isListed = rawListed instanceof List<?> listed && listed.contains(pkg);
+                        String label = AppCatalog.isSelfPackage(pkg) || isListed ? null : label(context, pkg);
+                        CharSequence title = n.extras.getCharSequence(Notification.EXTRA_TITLE);
+                        if (label != null && title != null && !title.toString().startsWith(label + ": "))
+                            n.extras.putCharSequence(Notification.EXTRA_TITLE, label + ": " + title);
+                    } catch (RuntimeException ignored) {
+                        // Ignore third-party custom Parcelable unparceling errors in n.extras.
+                    }
                 }
             }
             return chain.proceed();
@@ -722,10 +985,11 @@ public final class XNotifyModule extends XposedModule {
     private void maybeSendCatalog(Object handlerObject, Object device, Context context, boolean force,
             boolean offerIcons) throws Exception {
         if (handlerObject == null || device == null || context == null) return;
-        String deviceId = (String) call(device, "getDeviceId");
+        String deviceId = callString(device, "getDeviceId");
         if (deviceId == null || deviceId.isEmpty()) return;
-        int deviceSwitch = (int) call(device, "getDeviceSwitch");
+        int deviceSwitch = callInt(device, "getDeviceSwitch", 0);
         if (deviceSwitch != 1) {
+            synchronized (DEFERRED_CATALOG_AT) { DEFERRED_CATALOG_AT.put(deviceId, System.currentTimeMillis()); }
             if (reportOnce("switch:" + deviceId + ":" + deviceSwitch))
                 info("App list not sent: " + deviceId + " has notifications switched off (" + deviceSwitch + ")");
             return;
@@ -737,8 +1001,9 @@ public final class XNotifyModule extends XposedModule {
             nearby.setAccessible(true);
             nearbySupportedMethod = nearby;
         }
-        int type = (int) call(device, "getDeviceType");
-        if (!(boolean) nearby.invoke(null, type)) {
+        int type = callInt(device, "getDeviceType", -1);
+        if (!Boolean.TRUE.equals(nearby.invoke(null, type))) {
+            synchronized (DEFERRED_CATALOG_AT) { DEFERRED_CATALOG_AT.put(deviceId, System.currentTimeMillis()); }
             if (reportOnce("nearby:" + deviceId))
                 info("App list not sent: " + deviceId + " (type " + type + ") is not a nearby device");
             return;
@@ -746,12 +1011,15 @@ public final class XNotifyModule extends XposedModule {
         long now = System.currentTimeMillis();
         // Scanned only at start and after an app is installed, updated or removed.
         String currentCatalog = catalog;
-        if (currentCatalog == null) {
+        String currentHash = catalogHash;
+        if (currentCatalog == null || currentHash == null) {
             currentCatalog = AppCatalog.build(context);
+            currentHash = sha256Prefix(currentCatalog);
             catalog = currentCatalog;
+            catalogHash = currentHash;
         }
-        // Without a request, only a list the device has not seen yet goes out.
-        if (!force && currentCatalog.equals(sentCatalogFor(deviceId))) return;
+        // Without an explicit query, only a list the device has not seen yet goes out.
+        if (!force && currentHash.equals(sentCatalogHash(context, deviceId))) return;
 
         Constructor<StatusBarNotification> ctor = sbnCtor;
         if (ctor == null) {
@@ -775,10 +1043,9 @@ public final class XNotifyModule extends XposedModule {
         }
         // Icons are too big for this link; serve them on Wi-Fi and announce where in the list.
         // Only when the tablet asks, or for a list whose icons were never offered to it.
-        String catalogHash = sha256Prefix(currentCatalog);
         String address = null;
         Map<String, String> parsed = AppCatalog.parse(currentCatalog);
-        if (offerIcons || !catalogHash.equals(AppCatalog.load(context, "iconsfor_" + deviceId))) {
+        if (offerIcons || !currentHash.equals(AppCatalog.load(context, "iconsfor_" + deviceId))) {
             String currentIcons = icons;
             if (currentIcons == null || !currentCatalog.equals(iconsFor)) {
                 currentIcons = AppCatalog.buildIcons(context, parsed.keySet());
@@ -786,14 +1053,18 @@ public final class XNotifyModule extends XposedModule {
                 iconsFor = currentCatalog;
             }
             address = IconServer.serve(currentIcons);
-            if (address != null) AppCatalog.save(context, "iconsfor_" + deviceId, catalogHash);
+            if (address != null) AppCatalog.save(context, "iconsfor_" + deviceId, currentHash);
         }
         String payload = (address != null ? AppCatalog.ICON_LINE + "\t" + address + "\n" : "") + currentCatalog;
         // Derive the batch id from the full payload (including any #icons header) so chunk
         // boundaries can never collide across rounds with different headers.
         String batchId = sha256Prefix(payload);
-        sendParts(handlerObject, device, send, ctor, context, AppCatalog.MARKER, payload, batchId, now);
-        markCatalogSent(deviceId, currentCatalog);
+        if (!sendParts(handlerObject, device, send, ctor, context, AppCatalog.MARKER, payload, batchId, now)) {
+            return;
+        }
+        markCatalogSent(deviceId, currentHash);
+        AppCatalog.save(context, "sentfor_" + deviceId, currentHash);
+        synchronized (DEFERRED_CATALOG_AT) { DEFERRED_CATALOG_AT.remove(deviceId); }
         info("Sent the app list (" + parsed.size() + " apps" + (address != null ? ", icons offered" : "") + ") to " + deviceId);
     }
 
@@ -816,24 +1087,27 @@ public final class XNotifyModule extends XposedModule {
      * Sends a payload in parts as hidden XNotify messages. The text goes straight into the
      * extras: Notification.Builder cuts content text to about 1 KB.
      */
-    private static void sendParts(Object handlerObject, Object device, Method send,
+    private static boolean sendParts(Object handlerObject, Object device, Method send,
             Constructor<StatusBarNotification> ctor, Context context, String kind,
             String payload, String id, long when) throws Exception {
         List<String> parts = AppCatalog.chunks(payload);
+        if (parts.isEmpty()) return false;
         for (int i = 0; i < parts.size(); i++) {
             Notification n = new Notification.Builder(context, "xnotify").setContentTitle(AppCatalog.partTitle(kind, i, parts.size(), id))
                     .setSmallIcon(android.R.drawable.stat_notify_more).build();
             n.extras.putCharSequence(Notification.EXTRA_TEXT, parts.get(i));
-            StatusBarNotification sbn = ctor.newInstance(AppCatalog.SELF, AppCatalog.SELF, 0x584E + i, "xnotify_" + kind,
+            // Use the legacy wire package name so 1.0.8 and earlier tablets recognize and hide catalog chunks too.
+            StatusBarNotification sbn = ctor.newInstance(AppCatalog.LEGACY_SELF, AppCatalog.LEGACY_SELF, 0x584E + i, "xnotify_" + kind,
                     Process.myUid(), 0, n, Process.myUserHandle(), null, when + i);
             send.invoke(handlerObject, sbn, device);
             try {
                 Thread.sleep(700);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                return;
+                return false;
             }
         }
+        return true;
     }
 
     /** Right after the sync service starts, offer the app list to every subscribed device. */
@@ -845,10 +1119,12 @@ public final class XNotifyModule extends XposedModule {
                 Class<?> handler = Class.forName(HANDLER, false, loader);
                 Object instance = handler.getMethod("getInstance", Context.class).invoke(null, context);
                 if (instance == null) return;
-                sendCatalogToAll(instance, context);
-                watchPackages(instance, context);
-                logLocalData(loader, context);
-                wakeModule(context);
+                try { sendCatalogToAll(instance, context); }
+                catch (Throwable t) { error("App list not sent at start", t); }
+                try { watchPackages(instance, context); }
+                catch (Throwable t) { error("Package watcher unavailable", t); }
+                try { logLocalData(loader, context); } catch (Throwable ignored) { }
+                try { wakeModule(context); } catch (Throwable ignored) { }
             } catch (Throwable t) {
                 error("App list not sent at start", t);
             }
@@ -873,15 +1149,18 @@ public final class XNotifyModule extends XposedModule {
             Object method = entity == null ? null : call(entity, "getMethodName");
             if (deviceId != null && reportOnce("req:" + deviceId + ":" + method)) info("Request '" + method + "' from " + deviceId);
             if (deviceId != null && ("query".equals(method) || "sub".equals(method))) {
+                boolean explicitQuery = "query".equals(method);
+                long cooldown = explicitQuery ? 10_000L : 5_000L;
+                String reqKey = deviceId + ":" + method;
                 long now = System.currentTimeMillis();
                 Long last;
                 synchronized (REQUESTED_AT) {
-                    last = REQUESTED_AT.get(deviceId);
-                    if (last == null || now - last > 5_000L) {
-                        REQUESTED_AT.put(deviceId, now);
+                    last = REQUESTED_AT.get(reqKey);
+                    if (last == null || now - last > cooldown) {
+                        REQUESTED_AT.put(reqKey, now);
                     }
                 }
-                if (last == null || now - last > 5_000L) {
+                if (last == null || now - last > cooldown) {
                     catalogExecutor().schedule(() -> {
                         try {
                             Context context = currentApplication();
@@ -896,7 +1175,7 @@ public final class XNotifyModule extends XposedModule {
                                 for (Object device : new ArrayList<>(devices)) {
                                     if (device != null && deviceId.equals(call(device, "getDeviceId"))) {
                                         known = true;
-                                        maybeSendCatalog(handlerInstance, device, context, true, true);
+                                        maybeSendCatalog(handlerInstance, device, context, explicitQuery, explicitQuery);
                                     }
                                 }
                             }
@@ -917,7 +1196,7 @@ public final class XNotifyModule extends XposedModule {
         List<?> devices = (List<?>) call(subscriptions, "getSubDeviceAppList");
         if (devices == null) return;
         for (Object device : new ArrayList<>(devices)) {
-            if (device != null) maybeSendCatalog(handlerInstance, device, context, true, false);
+            if (device != null) maybeSendCatalog(handlerInstance, device, context, false, false);
         }
     }
 
@@ -932,7 +1211,10 @@ public final class XNotifyModule extends XposedModule {
         Handler main = new Handler(Looper.getMainLooper());
         Runnable refresh = () -> catalogExecutor().execute(() -> {
             try {
-                catalog = null;
+                String rebuilt = AppCatalog.build(appCtx);
+                if (rebuilt.equals(catalog)) return;
+                catalog = rebuilt;
+                catalogHash = sha256Prefix(rebuilt);
                 icons = null;
                 iconsFor = null;
                 clearSentCatalog();
@@ -951,15 +1233,15 @@ public final class XNotifyModule extends XposedModule {
                 main.removeCallbacks(refresh);
                 main.postDelayed(refresh, 10_000);
             }
-        }, filter, Context.RECEIVER_EXPORTED);
+        }, filter, Context.RECEIVER_NOT_EXPORTED);
     }
 
     private static boolean subscribed(Object device, String pkg) throws Exception {
         if (device == null || pkg == null) return false;
-        List<?> apps = (List<?>) call(device, "getSubscriptionAppInfoList");
-        if (apps == null) return false;
-        for (Object app : apps) {
-            if (app != null && pkg.equals(call(app, "getPackageName"))) return true;
+        Object rawApps = call(device, "getSubscriptionAppInfoList");
+        if (!(rawApps instanceof List<?> apps)) return false;
+        for (Object app : snapshotList(apps)) {
+            if (app != null && pkg.equals(callString(app, "getPackageName"))) return true;
         }
         return false;
     }
@@ -971,7 +1253,11 @@ public final class XNotifyModule extends XposedModule {
         if (n == null || (n.flags & SKIP_FLAGS) != 0 || !sbn.isClearable()) return false;
         if (n.category != null && EXCLUDED_CATEGORIES.contains(n.category)) return false;
         // Media playback controls.
-        return n.extras == null || !n.extras.containsKey(Notification.EXTRA_MEDIA_SESSION);
+        try {
+            return n.extras == null || !n.extras.containsKey(Notification.EXTRA_MEDIA_SESSION);
+        } catch (RuntimeException ignored) {
+            return true;
+        }
     }
 
     private static boolean lockedOrScreenOff(Context context) {
@@ -983,8 +1269,8 @@ public final class XNotifyModule extends XposedModule {
     // --- Receiving tablet ----------------------------------------------------------------------
 
     private void hookReceiver(ClassLoader loader) throws Exception {
-        hookReceiveFilter(loader);
         hookCatalogReceive(loader);
+        hookReceiveFilter(loader);
         try { hookPresentation(loader); } catch (Throwable t) { error("Notification look hook unavailable", t); }
         info("Accepting forwarded notifications from every app");
     }
@@ -1013,7 +1299,7 @@ public final class XNotifyModule extends XposedModule {
             Object result = chain.proceed();
             String deviceId = (String) chain.getArg(0);
             String pkg = (String) chain.getArg(1);
-            if (AppCatalog.SELF.equals(pkg)) return true;
+            if (AppCatalog.isSelfPackage(pkg)) return catalogReceiveHooked;
             if (Boolean.TRUE.equals(result) || !enabled()) return result;
             Object owner = chain.getThisObject();
             Context context = context(owner);
@@ -1049,43 +1335,66 @@ public final class XNotifyModule extends XposedModule {
         hook(show).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object data = chain.getArg(0);
             Context context = context(chain.getThisObject());
-            String pkg = data == null ? null : (String) call(data, "appIdentifier");
-            Object pkgId = (context != null && pkg != null && !AppCatalog.isSelfPackage(pkg))
+            String pkg = data == null ? null : callString(data, "appIdentifier");
+            String rawTitle = data == null ? null : callString(data, "title");
+            if (AppCatalog.isSelfPackage(pkg) || AppCatalog.isCatalogPartTitle(rawTitle)) return null;
+            Object pkgId = (context != null && pkg != null)
                     ? fromPackage.invoke(null, context, pkg) : null;
             boolean unlisted = pkgId instanceof Enum<?> e && "UNKNOWN".equals(e.name());
             if (!unlisted) return chain.proceed();
             Object source = call(data, "sourceDeviceInfo");
             Shown prev = showing.get();
-            showing.set(new Shown(pkg, (String) call(data, "title"), source == null ? null : (String) call(source, "deviceName")));
+            showing.set(new Shown(pkg, rawTitle, source == null ? null : callString(source, "deviceName")));
             try { return chain.proceed(); }
             finally { if (prev == null) showing.remove(); else showing.set(prev); }
         });
         Method notify = NotificationManager.class.getMethod("notify", String.class, int.class, Notification.class);
         hook(notify).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-            Shown shown = showing.get();
             Object[] args = chain.getArgs().toArray();
+            if (args[2] instanceof Notification original) {
+                String tag = args[0] instanceof String s ? s : null;
+                String nTitle = null;
+                if (original.extras != null) {
+                    try {
+                        CharSequence nRawTitle = original.extras.getCharSequence(Notification.EXTRA_TITLE);
+                        nTitle = nRawTitle == null ? null : nRawTitle.toString();
+                    } catch (RuntimeException ignored) { }
+                }
+                if (("xnotify_" + AppCatalog.MARKER).equals(tag) || AppCatalog.isCatalogPartTitle(nTitle)) return null;
+            }
+            Shown shown = showing.get();
             if (shown == null || !(args[2] instanceof Notification original)) return chain.proceed();
             Context context = currentApplication();
             if (context == null) return chain.proceed();
-            Notification.Builder builder = Notification.Builder.recoverBuilder(context, original);
-            // The phone leads the title with the app name for older receivers; the icon says it now.
-            String title = shown.title();
-            String label = appLabel(context, shown.pkg());
-            if (title != null && label != null && title.startsWith(label + ": ")) title = title.substring(label.length() + 2);
-            // HyperOS hides the sub text on the lock screen, so the source device leads the title.
-            if (title != null && original.extras != null && original.extras.getCharSequence(Notification.EXTRA_TITLE) != null)
-                builder.setContentTitle(shown.device() != null ? shown.device() + " · " + title : title);
-            // HyperOS message notifications draw "hyperOs.msgProfile" as the big round icon and the
-            // posting app (Interconnectivity) as the small badge, as Xiaomi does for SMS and calls.
-            Drawable icon = AppCatalog.icon(context, shown.pkg(), 192);
-            if (icon instanceof BitmapDrawable b && b.getBitmap() != null) {
-                builder.setLargeIcon(Icon.createWithBitmap(b.getBitmap()));
-                Bundle extra = new Bundle();
-                extra.putParcelable("hyperOs.msgProfile", b.getBitmap());
-                builder.addExtras(extra);
+            try {
+                Notification.Builder builder = Notification.Builder.recoverBuilder(context, original);
+                // The phone leads the title with the app name for older receivers; the icon says it now.
+                String title = shown.title();
+                String label = appLabel(context, shown.pkg());
+                if (title != null && label != null && title.startsWith(label + ": ")) title = title.substring(label.length() + 2);
+                // HyperOS hides the sub text on the lock screen, so the source device leads the title.
+                CharSequence existingTitle = null;
+                if (original.extras != null) {
+                    try { existingTitle = original.extras.getCharSequence(Notification.EXTRA_TITLE); }
+                    catch (RuntimeException ignored) { }
+                }
+                if (title != null && existingTitle != null)
+                    builder.setContentTitle(shown.device() != null ? shown.device() + " · " + title : title);
+                // HyperOS message notifications draw "hyperOs.msgProfile" as the big round icon and the
+                // posting app (Interconnectivity) as the small badge, as Xiaomi does for SMS and calls.
+                Drawable icon = AppCatalog.icon(context, shown.pkg(), 192);
+                if (icon instanceof BitmapDrawable b && b.getBitmap() != null && !b.getBitmap().isRecycled()) {
+                    builder.setLargeIcon(Icon.createWithBitmap(b.getBitmap()));
+                    Bundle extra = new Bundle();
+                    extra.putParcelable("hyperOs.msgProfile", b.getBitmap());
+                    builder.addExtras(extra);
+                }
+                args[2] = builder.build();
+                return chain.proceed(args);
+            } catch (Throwable t) {
+                error("Reshaping forwarded notification failed; showing original", t);
+                return chain.proceed();
             }
-            args[2] = builder.build();
-            return chain.proceed(args);
         });
         info("Forwarded notifications show the app icon and the source device");
     }
@@ -1106,43 +1415,55 @@ public final class XNotifyModule extends XposedModule {
         if (handle == null) throw new NoSuchMethodException("handleNotification");
         hook(handle).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object data = chain.getArg(0);
-            if (data == null || !AppCatalog.SELF.equals(call(data, "appIdentifier"))) return chain.proceed();
+            if (data == null) return chain.proceed();
+            Object rawPkg = call(data, "appIdentifier");
+            String pkg = rawPkg instanceof String s ? s : null;
             Object title = call(data, "title");
-            AppCatalog.PartHeader header = title instanceof String t ? AppCatalog.parsePartHeader(t) : null;
+            String titleStr = title instanceof String s ? s : null;
+            boolean selfPkg = AppCatalog.isSelfPackage(pkg);
+            boolean catalogTitle = AppCatalog.isCatalogPartTitle(titleStr);
+            if (!selfPkg && !catalogTitle) return chain.proceed();
+            AppCatalog.PartHeader header = selfPkg && titleStr != null ? AppCatalog.parsePartHeader(titleStr) : null;
             if (header != null && AppCatalog.MARKER.equals(header.kind)) {
-                Context context = context(chain.getThisObject());
+                Context context = appContext(context(chain.getThisObject()));
                 Object source = call(data, "sourceDeviceInfo");
-                String deviceId = source == null ? null : (String) call(source, "deviceId");
-                String payload = (String) call(data, "message");
+                String deviceId = source == null ? null : callString(source, "deviceId");
+                String payload = callString(data, "message");
                 if (context != null && deviceId != null && payload != null) {
-                    String full = AppCatalog.receivePart(context, deviceId, (String) title, payload);
-                    String address = AppCatalog.iconAddress(full);
-                    if (full != null) {
-                        Map<String, String> parsed = AppCatalog.parse(full);
-                        if (address != null && AppCatalog.missingIcons(context, parsed.keySet())
-                                && FETCHING_ICONS.compareAndSet(false, true)) {
-                            Context safeContext = appContext(context);
-                            Thread fetcher = new Thread(() -> {
-                                try {
-                                    String fetched = IconServer.fetch(address);
-                                    if (fetched == null) { info("Icons not fetched from the phone"); return; }
-                                    int saved = AppCatalog.saveIcons(safeContext, fetched, parsed.keySet());
-                                    info("Fetched " + saved + " icons over Wi-Fi");
-                                } catch (Throwable err) {
-                                    error("Icon fetch failed", err);
-                                } finally {
-                                    FETCHING_ICONS.set(false);
-                                }
-                            }, "xnotify-icon-fetch");
-                            fetcher.setDaemon(true);
-                            fetcher.start();
+                    // Offload part writes (fsync) and PackageManager icon checks off MiLink's handler thread.
+                    catalogExecutor().execute(() -> {
+                        try {
+                            String full = AppCatalog.receivePart(context, deviceId, titleStr, payload);
+                            if (full == null) return;
+                            String address = AppCatalog.iconAddress(full);
+                            Map<String, String> parsed = AppCatalog.parse(full);
+                            if (address != null && AppCatalog.missingIcons(context, parsed.keySet())
+                                    && FETCHING_ICONS.compareAndSet(false, true)) {
+                                Thread fetcher = new Thread(() -> {
+                                    try {
+                                        String fetched = IconServer.fetch(address);
+                                        if (fetched == null) { info("Icons not fetched from the phone"); return; }
+                                        int saved = AppCatalog.saveIcons(context, fetched, parsed.keySet());
+                                        info("Fetched " + saved + " icons over Wi-Fi");
+                                    } catch (Throwable err) {
+                                        error("Icon fetch failed", err);
+                                    } finally {
+                                        FETCHING_ICONS.set(false);
+                                    }
+                                }, "xnotify-icon-fetch");
+                                fetcher.setDaemon(true);
+                                fetcher.start();
+                            }
+                            info("Received the app list of " + deviceId + " (" + parsed.size() + " apps)");
+                        } catch (Throwable t) {
+                            error("Receiving app list failed", t);
                         }
-                        info("Received the app list of " + deviceId + " (" + parsed.size() + " apps)");
-                    }
+                    });
                 }
             }
             return null;
         });
+        catalogReceiveHooked = true;
     }
 
     // --- Tablet app picker ---------------------------------------------------------------------
@@ -1173,42 +1494,111 @@ public final class XNotifyModule extends XposedModule {
             if (group == null) return result;
             @SuppressWarnings("unchecked")
             Map<String, String> wired = (Map<String, String>) field(owner, "mSubscriptionCheckBoxMap");
-            String deviceId = (String) call(device, "getDeviceId");
+            String deviceId = callString(device, "getDeviceId");
             Map<String, String> apps = AppCatalog.parse(AppCatalog.load(context, deviceId));
             // Xiaomi fills this comment row only for tablet-to-tablet sync; for a phone it is an empty gap.
             Object comment = invoke(owner, "findPreference", "pref_key_list_comment");
-            if (comment != null && (int) call(device, "getDeviceType") != 2) invoke(comment, "setVisible", false);
-            Activity activity = (Activity) invoke(owner, "requireActivity");
+            if (comment != null && callInt(device, "getDeviceType", -1) != 2) invoke(comment, "setVisible", false);
+            Object rawActivity = invoke(owner, "getActivity");
+            Activity activity = rawActivity instanceof Activity a ? a : null;
             Texts texts = Texts.of(context);
             String info = listInfo(context, texts, deviceId, apps.size());
-            activity.getWindow().getDecorView().post(() -> addRefreshIcon(activity, owner, info));
+            if (activity != null && activity.getWindow() != null) {
+                activity.getWindow().getDecorView().post(() -> addRefreshIcon(activity, owner, info));
+            }
             if (apps.isEmpty()) {
-                Object hint = Class.forName("androidx.preference.Preference", false, loader).getConstructor(Context.class).newInstance(context);
-                invoke(hint, "setKey", "xnotify_hint");
-                invoke(hint, "setTitle", texts.hintTitle);
-                invoke(hint, "setSummary", texts.hintSummary);
-                invoke(hint, "setSelectable", false);
-                addToGroup(group, hint);
+                if (invoke(owner, "findPreference", "xnotify_hint") == null) {
+                    Object hint = Class.forName("androidx.preference.Preference", false, loader).getConstructor(Context.class).newInstance(context);
+                    invoke(hint, "setKey", "xnotify_hint");
+                    invoke(hint, "setTitle", texts.hintTitle);
+                    invoke(hint, "setSummary", texts.hintSummary);
+                    invoke(hint, "setSelectable", false);
+                    addToGroup(group, hint);
+                }
                 return result;
             }
             // Same icon size as Xiaomi's own rows (Phone, Messaging).
             int iconPx = Math.max(1, Math.round(40 * context.getResources().getDisplayMetrics().density));
             Object ownIcon = invoke(sms, "getIcon");
             if (ownIcon instanceof Drawable d && d.getIntrinsicWidth() > 0) iconPx = d.getIntrinsicWidth();
+            final int targetIconPx = iconPx;
+            List<Object[]> pendingDecorations = new ArrayList<>();
             for (Map.Entry<String, String> app : apps.entrySet()) {
-                if (wired != null && wired.containsValue(app.getKey())) continue;
+                String pkg = app.getKey();
+                if (wired != null && wired.containsValue(pkg)) continue;
                 Object box = boxType.getConstructor(Context.class).newInstance(context);
-                invoke(box, "setKey", "xnotify_app_" + app.getKey());
+                invoke(box, "setKey", "xnotify_app_" + pkg);
                 invoke(box, "setTitle", app.getValue());
-                Drawable icon = AppCatalog.icon(context, app.getKey(), iconPx);
-                if (icon != null) invoke(box, "setIcon", icon);
+                // Fast memory-only lookup on the UI thread; uncached disk/PM decodes run off-thread.
+                Drawable cachedIcon = AppCatalog.cachedIcon(context, pkg, targetIconPx);
+                if (cachedIcon != null) invoke(box, "setIcon", cachedIcon);
                 invoke(box, "setPersistent", false);
-                if (label(context, app.getKey()) != null) invoke(box, "setSummary", texts.alsoHere);
                 addToGroup(group, box);
-                setup.invoke(owner, box, app.getKey());
+                setup.invoke(owner, box, pkg);
+                pendingDecorations.add(new Object[]{new WeakReference<>(box), pkg, Boolean.valueOf(cachedIcon != null)});
+            }
+            if (!pendingDecorations.isEmpty()) {
+                Context safeCtx = appContext(context);
+                WeakReference<Activity> actRef = activity == null ? null : new WeakReference<>(activity);
+                Handler main = new Handler(Looper.getMainLooper());
+                catalogExecutor().execute(() -> {
+                    Set<String> installedPkgs = new HashSet<>();
+                    try {
+                        PackageManager pm = safeCtx == null ? null : safeCtx.getPackageManager();
+                        if (pm != null) {
+                            List<ApplicationInfo> installed = pm.getInstalledApplications(0);
+                            if (installed != null) {
+                                for (ApplicationInfo ai : installed) {
+                                    if (ai != null && ai.packageName != null) installedPkgs.add(ai.packageName);
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) { }
+                    List<Object[]> batch = new ArrayList<>(16);
+                    for (Object[] item : pendingDecorations) {
+                        Activity act = actRef == null ? null : actRef.get();
+                        if (act != null && (act.isFinishing() || act.isDestroyed())) return;
+                        @SuppressWarnings("unchecked")
+                        WeakReference<Object> boxRef = (WeakReference<Object>) item[0];
+                        if (boxRef.get() == null) continue;
+                        String pkg = (String) item[1];
+                        boolean alreadyHadIcon = Boolean.TRUE.equals(item[2]);
+                        Drawable icon = alreadyHadIcon || safeCtx == null ? null : AppCatalog.icon(safeCtx, pkg, targetIconPx);
+                        boolean alsoHere = installedPkgs.contains(pkg);
+                        if (icon != null || alsoHere) {
+                            batch.add(new Object[]{boxRef, icon, Boolean.valueOf(alsoHere)});
+                        }
+                        if (batch.size() >= 16) {
+                            List<Object[]> flush = new ArrayList<>(batch);
+                            batch.clear();
+                            postPickerDecorationBatch(main, actRef, flush, texts.alsoHere);
+                        }
+                    }
+                    if (!batch.isEmpty()) {
+                        postPickerDecorationBatch(main, actRef, batch, texts.alsoHere);
+                    }
+                });
             }
             info("Added " + apps.size() + " phone apps to the picker");
             return result;
+        });
+    }
+
+    private static void postPickerDecorationBatch(Handler main, WeakReference<Activity> actRef,
+            List<Object[]> batch, String alsoHereText) {
+        main.post(() -> {
+            Activity act = actRef == null ? null : actRef.get();
+            if (act != null && (act.isFinishing() || act.isDestroyed())) return;
+            for (Object[] entry : batch) {
+                @SuppressWarnings("unchecked")
+                WeakReference<Object> boxRef = (WeakReference<Object>) entry[0];
+                Object box = boxRef.get();
+                if (box == null) continue;
+                try {
+                    if (entry[1] instanceof Drawable icon) invoke(box, "setIcon", icon);
+                    if (Boolean.TRUE.equals(entry[2])) invoke(box, "setSummary", alsoHereText);
+                } catch (Throwable ignored) { }
+            }
         });
     }
 
@@ -1230,7 +1620,7 @@ public final class XNotifyModule extends XposedModule {
      * list filters the apps by name.
      */
     private void addRefreshIcon(Activity activity, Object fragment, String info) {
-        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        if (activity == null || activity.isFinishing() || activity.isDestroyed() || activity.getWindow() == null) return;
         try {
             View bar = find(activity.getWindow().getDecorView(), "miuix.appcompat.internal.app.widget.ActionBarView");
             if (bar == null) { info("Refresh icon skipped: no action bar"); return; }
@@ -1249,8 +1639,10 @@ public final class XNotifyModule extends XposedModule {
             icon.setImageDrawable(refreshGlyph(activity, color));
             icon.setContentDescription(texts.refresh);
             icon.setPadding(pad, pad, pad, pad);
+            WeakReference<Activity> activityRef = new WeakReference<>(activity);
             Runnable reopen = () -> {
-                if (!activity.isFinishing() && !activity.isDestroyed()) activity.recreate();
+                Activity a = activityRef.get();
+                if (a != null && !a.isFinishing() && !a.isDestroyed()) a.recreate();
             };
             icon.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
                 @Override public void onViewAttachedToWindow(View v) { }
@@ -1358,20 +1750,24 @@ public final class XNotifyModule extends XposedModule {
             if (stripParams.topMargin != top) { stripParams.topMargin = top; strip.setLayoutParams(stripParams); }
             return true;
         };
-        boolean[] listenerAttached = {false};
+        @SuppressWarnings("unchecked")
+        WeakReference<ViewTreeObserver>[] registeredVto = new WeakReference[1];
         Runnable attachListener = () -> {
-            if (listenerAttached[0]) return;
+            if (registeredVto[0] != null && registeredVto[0].get() != null) return;
             ViewTreeObserver vto = recycler.getViewTreeObserver();
             if (vto != null && vto.isAlive()) {
                 vto.addOnPreDrawListener(preDraw);
-                listenerAttached[0] = true;
+                registeredVto[0] = new WeakReference<>(vto);
             }
         };
         Runnable detachListener = () -> {
-            if (!listenerAttached[0]) return;
-            ViewTreeObserver vto = recycler.getViewTreeObserver();
-            if (vto != null && vto.isAlive()) vto.removeOnPreDrawListener(preDraw);
-            listenerAttached[0] = false;
+            ViewTreeObserver prevVto = registeredVto[0] == null ? null : registeredVto[0].get();
+            registeredVto[0] = null;
+            if (prevVto != null && prevVto.isAlive()) prevVto.removeOnPreDrawListener(preDraw);
+            ViewTreeObserver currentVto = recycler.getViewTreeObserver();
+            if (currentVto != null && currentVto != prevVto && currentVto.isAlive()) {
+                currentVto.removeOnPreDrawListener(preDraw);
+            }
         };
         attachListener.run();
         recycler.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
@@ -1379,16 +1775,43 @@ public final class XNotifyModule extends XposedModule {
             @Override public void onViewDetachedFromWindow(View v) { detachListener.run(); }
         });
 
+        final List<Object> cachedRows = new ArrayList<>();
+        final List<String> cachedTitles = new ArrayList<>();
+        final Method[] cachedSetVisible = new Method[1];
+        final int[] cachedWiredSize = {-1};
         box.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence q, int st, int c, int af) { }
             @Override public void onTextChanged(CharSequence q, int st, int b, int c) { }
             @Override public void afterTextChanged(Editable q) {
-                String query = q.toString().trim().toLowerCase(Locale.ROOT);
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                String query = normalizeSearchText(q);
                 try {
-                    for (Object row : appRows(fragment).keySet()) {
-                        Object title = call(row, "getTitle");
-                        boolean match = query.isEmpty() || (title != null && title.toString().toLowerCase(Locale.ROOT).contains(query));
-                        invoke(row, "setVisible", match);
+                    @SuppressWarnings("unchecked")
+                    Map<String, String> wired = (Map<String, String>) field(fragment, "mSubscriptionCheckBoxMap");
+                    int wiredSize = wired == null ? 0 : wired.size();
+                    if (cachedWiredSize[0] != wiredSize || cachedRows.isEmpty()) {
+                        cachedRows.clear();
+                        cachedTitles.clear();
+                        cachedSetVisible[0] = null;
+                        for (Object row : appRows(fragment).keySet()) {
+                            Object title = call(row, "getTitle");
+                            cachedRows.add(row);
+                            cachedTitles.add(normalizeSearchText(title == null ? null : title.toString()));
+                            if (cachedSetVisible[0] == null) {
+                                cachedSetVisible[0] = findMethodByArgTypes(row.getClass(), "setVisible", boolean.class);
+                            }
+                        }
+                        cachedWiredSize[0] = wiredSize;
+                    }
+                    Method setVis = cachedSetVisible[0];
+                    for (int i = 0; i < cachedRows.size(); i++) {
+                        Object row = cachedRows.get(i);
+                        boolean match = query.isEmpty() || cachedTitles.get(i).contains(query);
+                        if (setVis != null && setVis.getDeclaringClass().isInstance(row)) {
+                            setVis.invoke(row, match);
+                        } else {
+                            invoke(row, "setVisible", match);
+                        }
                     }
                 } catch (Throwable t) {
                     error("Search failed", t);
@@ -1397,8 +1820,30 @@ public final class XNotifyModule extends XposedModule {
         });
     }
 
+    /**
+     * Case-folds search query / app title safely across Turkish dotted 'İ' (which Locale.ROOT
+     * turns into "i\u0307", failing to match "işcep"/"istanbul") without locale-specific quirks.
+     */
+    static String normalizeSearchText(CharSequence raw) {
+        if (raw == null) return "";
+        String lower = raw.toString().trim().toLowerCase(Locale.ROOT);
+        return lower.indexOf('\u0307') >= 0 ? lower.replace("\u0307", "") : lower;
+    }
+
+    private static Method findMethodByArgTypes(Class<?> type, String name, Class<?>... argTypes) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+            try {
+                Method m = c.getDeclaredMethod(name, argTypes);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) { }
+        }
+        return null;
+    }
+
     /** Asks first, then unsubscribes every app that is on, through Xiaomi's own switch handling. */
     private void confirmAllOff(Activity activity, Object fragment, Texts texts) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
         try {
             List<Object[]> on = new ArrayList<>();
             for (Map.Entry<Object, String> row : appRows(fragment).entrySet())
@@ -1443,9 +1888,11 @@ public final class XNotifyModule extends XposedModule {
 
     private static int textColor(Context context) {
         TypedArray a = context.obtainStyledAttributes(new int[]{android.R.attr.textColorPrimary});
-        int color = a.getColor(0, 0xFF000000);
-        a.recycle();
-        return color;
+        try {
+            return a.getColor(0, 0xFF000000);
+        } finally {
+            a.recycle();
+        }
     }
 
     /** A switch in the off position: "turn all off". */
@@ -1522,24 +1969,51 @@ public final class XNotifyModule extends XposedModule {
     }
 
     /**
-     * PreferenceGroup.addPreference is obfuscated in this app; its void single-Preference
-     * wrapper is the one method of that shape on the class.
+     * PreferenceGroup.addPreference is obfuscated in MiLink; try explicit addPreference first,
+     * then structurally invoke single-Preference methods and verify getParent() == group so an
+     * unrelated R8-renamed method can never be mistaken for addPreference.
      */
-    private static void addToGroup(Object group, Object preference) throws Exception {
+    static void addToGroup(Object group, Object preference) throws Exception {
+        try {
+            invoke(group, "addPreference", preference);
+            if (isChildOfGroup(preference, group)) return;
+        } catch (NoSuchMethodException ignored) { }
+
         for (Class<?> c = group.getClass(); c != null; c = c.getSuperclass()) {
-            if (!c.getName().equals("androidx.preference.PreferenceGroup")) continue;
-            Class<?> prefType = Class.forName("androidx.preference.Preference", false, c.getClassLoader());
-            for (Method m : c.getDeclaredMethods()) {
-                Class<?>[] p = m.getParameterTypes();
-                if (m.getReturnType() == void.class && p.length == 1 && p[0] == prefType
-                        && !Modifier.isStatic(m.getModifiers())) {
-                    m.setAccessible(true);
-                    m.invoke(group, preference);
-                    return;
+            if (!c.getName().equals("androidx.preference.PreferenceGroup")
+                    && !c.getSimpleName().contains("PreferenceGroup")) continue;
+            // Pass 1: void(Preference) wrappers (standard R8 MiLink shape); Pass 2: boolean(Preference).
+            for (int pass = 0; pass < 2; pass++) {
+                Class<?> expectedRet = pass == 0 ? void.class : boolean.class;
+                for (Method m : c.getDeclaredMethods()) {
+                    Class<?>[] p = m.getParameterTypes();
+                    if (m.getReturnType() != expectedRet || p.length != 1
+                            || p[0] == Object.class
+                            || preference == null || !p[0].isInstance(preference)
+                            || Modifier.isStatic(m.getModifiers())
+                            || m.isSynthetic() || m.isBridge()) {
+                        continue;
+                    }
+                    String name = m.getName();
+                    if (name.startsWith("remove") || name.startsWith("onPrepare")) continue;
+                    try {
+                        m.setAccessible(true);
+                        m.invoke(group, preference);
+                        if (isChildOfGroup(preference, group)) return;
+                    } catch (Throwable ignored) { }
                 }
             }
         }
         invoke(group, "addPreference", preference);
+    }
+
+    private static boolean isChildOfGroup(Object preference, Object group) {
+        if (preference == null || group == null) return false;
+        try {
+            return call(preference, "getParent") == group;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /** Calls a public or declared method by name with matching argument count. */
@@ -1590,10 +2064,10 @@ public final class XNotifyModule extends XposedModule {
 
     private static Context context(Object owner) {
         if (owner == null) return null;
-        Field cached = CONTEXT_FIELD_CACHE.get(owner.getClass());
-        if (cached != MISSING_FIELD) {
+        Optional<Field> cached = CONTEXT_FIELD_CACHE.get(owner.getClass());
+        if (cached.isPresent()) {
             try {
-                Object value = cached.get(owner);
+                Object value = cached.get().get(owner);
                 if (value instanceof Context ctx) return ctx;
             } catch (IllegalAccessException ignored) { }
         }
@@ -1614,23 +2088,24 @@ public final class XNotifyModule extends XposedModule {
 
     private static Object field(Object owner, String name) {
         if (owner == null || name == null) return null;
-        ConcurrentHashMap<String, Field> map = NAMED_FIELD_CACHE.get(owner.getClass());
-        Field f = map.get(name);
+        ConcurrentHashMap<String, Optional<Field>> map = NAMED_FIELD_CACHE.get(owner.getClass());
+        Optional<Field> f = map.get(name);
         if (f == null) {
-            Field found = MISSING_FIELD;
+            Optional<Field> found = Optional.empty();
             for (Class<?> c = owner.getClass(); c != null; c = c.getSuperclass()) {
                 try {
-                    found = c.getDeclaredField(name);
-                    found.setAccessible(true);
+                    Field declared = c.getDeclaredField(name);
+                    declared.setAccessible(true);
+                    found = Optional.of(declared);
                     break;
                 } catch (NoSuchFieldException ignored) { }
             }
             map.put(name, found);
             f = found;
         }
-        if (f == MISSING_FIELD) return null;
+        if (f.isEmpty()) return null;
         try {
-            return f.get(owner);
+            return f.get().get(owner);
         } catch (IllegalAccessException ignored) {
             return null;
         }
@@ -1653,6 +2128,39 @@ public final class XNotifyModule extends XposedModule {
             map.put(name, m);
         }
         return m.invoke(target);
+    }
+
+    private static int callInt(Object target, String name, int fallback) {
+        if (target == null) return fallback;
+        try {
+            Object val = call(target, name);
+            return val instanceof Number n ? n.intValue() : fallback;
+        } catch (Throwable ignored) {
+            return fallback;
+        }
+    }
+
+    private static String callString(Object target, String name) {
+        if (target == null) return null;
+        try {
+            Object val = call(target, name);
+            return val instanceof String s ? s : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static List<Object> snapshotList(List<?> source) {
+        if (source == null || source.isEmpty()) return java.util.Collections.emptyList();
+        try {
+            return new ArrayList<>(source);
+        } catch (Throwable concurrent) {
+            List<Object> copy = new ArrayList<>();
+            try {
+                for (int i = 0; i < source.size(); i++) copy.add(source.get(i));
+            } catch (Throwable ignored) { }
+            return copy;
+        }
     }
 
     private void info(String message) {

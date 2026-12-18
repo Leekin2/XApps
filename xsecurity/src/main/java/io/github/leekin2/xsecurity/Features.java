@@ -1,6 +1,9 @@
 package io.github.leekin2.xsecurity;
 
+import android.content.Context;
 import android.content.SharedPreferences;
+import io.github.leekin2.xapps.common.DeviceCapabilities;
+import java.lang.reflect.Method;
 import java.util.Set;
 
 /** Switch keys shared by the settings screen and the hooks, with their defaults. */
@@ -115,6 +118,7 @@ public final class Features {
     public static final String NET_QUOTA_KEEP = "net_quota_keep_data";
     public static final String NET_HOTSPOT_KEEP = "net_hotspot_keep";
     public static final String NET_APP_CONTROLS = "network_app_controls";
+    public static final String NET_ACCEL_ALL_APPS = "net_accel_all_apps";
     public static final String IMS_ICONS = "ims_global_icons";
     public static final String SIM_MENUS = "sim_volte_wfc_menus";
     public static final String BACKUP_CALLING = "sim_backup_calling";
@@ -159,6 +163,7 @@ public final class Features {
     public static final String MMS_COPY_CODE = "mms_verification_code_auto_copy";
     public static final String HOME_PRESTART = "home_other_disable_prestart";
     public static final String HOME_REPORT = "home_title_hide_report";
+    public static final String HOME_SEARCH_GOOGLE = "home_search_google";
     public static final String DOCK = "dock_50_apps";
     public static final String CAR_SICKNESS = "car_sickness_relief";
     public static final String APPLOCK_SCRAMBLE = "applock_pin_scramble";
@@ -176,6 +181,7 @@ public final class Features {
     public static final String APPLIST_UPLOAD_OFF = "applist_upload_off";
     // Display
     public static final String DARK_MODE_ALL_APPS = "dark_mode_all_apps";
+    public static final String NIGHT_EYE_PROTECTION = "night_eye_protection";
     // App store redirects
     public static final String STORE_FORCE_CHOOSER = "store_force_chooser";
     public static final String STORE_GETAPPS_MINI = "store_getapps_detailmini";
@@ -203,6 +209,8 @@ public final class Features {
     // System updater
     public static final String UPDATER_OTA_VALIDATE = "updater_ota_validate_off";
     public static final String UPDATER_NO_AUTO_DIALOG = "updater_no_auto_dialog";
+    // Backup
+    public static final String BACKUP_SEARCH = "backup_search";
 
     public static final String[] ALL = {
             FIND_DEVICE, FIND_DEVICE_GOOGLE_MAP,
@@ -210,19 +218,20 @@ public final class Features {
             SMART_CHARGE, SUPER_WIRELESS, POWER_SAVE_REFRESH, POWER_SAVE_BRIGHTNESS, POWER_SAVE_BOOT, POWER_SAVE_NO_CPU_CAP, POWERKEEPER_MENU, VIDEO_NO_HEADSUP, GAME_SHADE_BUTTON, GAME_SESSION_SUMMARY, GAME_MEDIA, APP_INFO_MORE, APP_BATCH, FORCE_CN_PERM, BATTERY_LIVE, CRASH_LOGS, AOD_GRAYSCALE, AOD_LUNAR, AOD_EDITOR_UNLOCK, AOD_FULLSCREEN, AOD_FLAGSHIP, AOD_TIMEOUT, AOD_BATTERY_CUTOFF, AOD_BURNIN, AOD_GLOW, AOD_CHARGING, AOD_NOW_PLAYING, AOD_DARK_OFF, KASHI_GAME_ALL, KASHI_VIDEO_ALL, KASHI_CALL_ALL, KASHI_POWER_ALL, KASHI_SYSTEM_ALL, KASHI_ADS_OFF, AOD_ALL, SIDEBAR_CLIPBOARD, SIDEBAR_GRID, PANEL_GLASS_BLUR, DAILY_DATA_LIMIT, NET_LIVE_SPEED, BUBBLES_ALL_APPS, SEC_HOME_CUBE, ANTI_PEEP, SCREENSHOT_MAX_QUALITY, SCREENSHOT_NO_CROP_LIMIT, GALLERY_EDITOR_UNLOCK, AOD_KITS, AOD_SCREEN_STATE, AOD_SMART_SENSOR, AOD_STANDARD_SENSORS, VIDEO_SLEEP_LOCK, CHARGE_LIMIT, LOCK_SCORE,
             GAME_LOCK_MAX_FPS, FPS_THERMAL_OFF, POWERKEEPER_TASK_BOOST, GAME_FPS, GAME_KEEP_ENABLED, GT_HDR, GT_SUPER_RES, GT_DYNAMIC_PERF, GT_TOUCH, GT_MI_TIME, GT_EXTRAS, GAME_MODES,
             GAME_CENTER_ADS_OFF, GAME_TOAST_OFF, GAME_MACRO, GAME_NETWORK, JOYOSE_GPU, JOYOSE_CLOUD_OFF, JOYOSE_NO_FC,
-            NET_QUOTA_KEEP, NET_HOTSPOT_KEEP, NET_APP_CONTROLS, IMS_ICONS, SIM_MENUS, BACKUP_CALLING,
+            NET_QUOTA_KEEP, NET_HOTSPOT_KEEP, NET_APP_CONTROLS, NET_ACCEL_ALL_APPS, IMS_ICONS, SIM_MENUS, BACKUP_CALLING,
             VIDEO_TOOLBOX, VIDEO_THEATRE, VIDEO_DOLBY, VIDEO_MEMC, VIDEO_SUPER_RES, VIDEO_CONTOURS, VIDEO_TEMP_LIMIT,
             VIDEO_MUSIC_RADAR, VIDEO_SCREEN_OFF_SOUND, CALL_TOOLBOX, CALL_NOISE_REDUCTION, FREEFORM_MOTION_CUES, VOLUME_SAFETY_OFF, NOTIFY_SHORT_VIBRATION,
             FLAG_SECURE, PERM_NO_WAIT, SECOND_SPACE, WARNINGS, FBO, TOOLBOX, DATA_USAGE, APP_INFO, DOCK, CAR_SICKNESS, APPLOCK_SCRAMBLE, LOW_BATTERY_QUIET,
             SIM_SUCCESS_DIALOG_OFF, ROOT_CHECK_OFF, USB_INSTALL_CHECK_OFF, LOCKSCREEN_PIN_SCRAMBLE, EXTEND_UNLOCK, CLOCK_SECONDS,
-            APP_INFO_BUTTONS, APP_ICON_LAUNCH, MMS_ADS, MMS_FRAUD, MMS_OVERSEAS, MMS_OLD_DEVICE, MMS_COPY_CODE, HOME_PRESTART, HOME_REPORT,
-            DARK_MODE_ALL_APPS, STORE_FORCE_CHOOSER, STORE_GETAPPS_MINI,
+            APP_INFO_BUTTONS, APP_ICON_LAUNCH, MMS_ADS, MMS_FRAUD, MMS_OVERSEAS, MMS_OLD_DEVICE, MMS_COPY_CODE, HOME_PRESTART, HOME_REPORT, HOME_SEARCH_GOOGLE,
+            DARK_MODE_ALL_APPS, NIGHT_EYE_PROTECTION, STORE_FORCE_CHOOSER, STORE_GETAPPS_MINI,
             CLIPBOARD_WHITELIST, ENHANCED_KEYBOARD, APPLIST_UPLOAD_OFF, CHAIN_START_ONCE,
             PRIVACY_OPERATOR, PRIVACY_TELECOM, PRIVACY_MISIGHT, PRIVACY_AD_USAGE,
             THEME_THIRD_PARTY, THEME_FIX_RESET,
             CP_DOWNGRADE, CP_VERIFY, CP_ARSC, CP_DIGEST, CP_EXACT, CP_PREVIOUS, CP_HIDDEN, CP_SHARED, CP_AGENT, CP_BLOCK, CP_PERSISTENT, CP_SYSTEM_UI_UID,
             CP_APK_PROTECTION_REMOVE, CP_DISABLE_SIG_VERIFY,
-            UPDATER_OTA_VALIDATE, UPDATER_NO_AUTO_DIALOG
+            UPDATER_OTA_VALIDATE, UPDATER_NO_AUTO_DIALOG,
+            BACKUP_SEARCH
     };
 
     /**
@@ -234,15 +243,92 @@ public final class Features {
             GAME_LOCK_MAX_FPS, FPS_THERMAL_OFF, JOYOSE_NO_FC, POWER_SAVE_NO_CPU_CAP, POWERKEEPER_MENU, POWERKEEPER_TASK_BOOST, VIDEO_NO_HEADSUP, GAME_SHADE_BUTTON, GAME_SESSION_SUMMARY, GAME_MEDIA, APP_INFO_MORE, APP_BATCH, FORCE_CN_PERM, BATTERY_LIVE, CRASH_LOGS, AOD_GRAYSCALE, AOD_LUNAR, AOD_EDITOR_UNLOCK, AOD_FULLSCREEN, AOD_FLAGSHIP, AOD_TIMEOUT, AOD_BATTERY_CUTOFF, AOD_BURNIN, AOD_GLOW, AOD_CHARGING, AOD_NOW_PLAYING, AOD_DARK_OFF, KASHI_GAME_ALL, KASHI_VIDEO_ALL, KASHI_CALL_ALL, KASHI_POWER_ALL, KASHI_SYSTEM_ALL, KASHI_ADS_OFF, AOD_ALL, SIDEBAR_CLIPBOARD, SIDEBAR_GRID, PANEL_GLASS_BLUR, DAILY_DATA_LIMIT, NET_LIVE_SPEED, BUBBLES_ALL_APPS, SEC_HOME_CUBE, ANTI_PEEP, SCREENSHOT_MAX_QUALITY, SCREENSHOT_NO_CROP_LIMIT, GALLERY_EDITOR_UNLOCK, AOD_KITS, AOD_SCREEN_STATE, AOD_SMART_SENSOR, AOD_STANDARD_SENSORS, VIDEO_SLEEP_LOCK, CHARGE_LIMIT, LOCK_SCORE,
             FIND_DEVICE_GOOGLE_MAP, VIDEO_SCREEN_OFF_SOUND, CALL_NOISE_REDUCTION, UPDATER_OTA_VALIDATE, UPDATER_NO_AUTO_DIALOG, JOYOSE_CLOUD_OFF, JOYOSE_GPU,
             APPLOCK_SCRAMBLE, LOCKSCREEN_PIN_SCRAMBLE, EXTEND_UNLOCK, CLOCK_SECONDS, LOW_BATTERY_QUIET, GAME_CENTER_ADS_OFF, GAME_TOAST_OFF, GAME_MACRO, GAME_NETWORK,
-            APP_INFO_BUTTONS, APP_ICON_LAUNCH, MMS_ADS, MMS_FRAUD, MMS_OVERSEAS, MMS_OLD_DEVICE, MMS_COPY_CODE, HOME_PRESTART, HOME_REPORT,
+            APP_INFO_BUTTONS, APP_ICON_LAUNCH, MMS_ADS, MMS_FRAUD, MMS_OVERSEAS, MMS_OLD_DEVICE, MMS_COPY_CODE, HOME_PRESTART, HOME_REPORT, HOME_SEARCH_GOOGLE,
             NET_QUOTA_KEEP, NET_HOTSPOT_KEEP, SMART_CHARGE, SUPER_WIRELESS, CAR_SICKNESS,
-            SIM_SUCCESS_DIALOG_OFF, ROOT_CHECK_OFF, USB_INSTALL_CHECK_OFF, DARK_MODE_ALL_APPS,
+            SIM_SUCCESS_DIALOG_OFF, ROOT_CHECK_OFF, USB_INSTALL_CHECK_OFF, DARK_MODE_ALL_APPS, NIGHT_EYE_PROTECTION,
             STORE_FORCE_CHOOSER, STORE_GETAPPS_MINI, THEME_THIRD_PARTY, THEME_FIX_RESET, FLAG_SECURE, VOLUME_SAFETY_OFF, NOTIFY_SHORT_VIBRATION,
             CLIPBOARD_WHITELIST, ENHANCED_KEYBOARD, APPLIST_UPLOAD_OFF, CHAIN_START_ONCE,
             PRIVACY_OPERATOR, PRIVACY_TELECOM, PRIVACY_MISIGHT, PRIVACY_AD_USAGE,
-            POWER_SAVE_REFRESH, POWER_SAVE_BRIGHTNESS, POWER_SAVE_BOOT, GAME_KEEP_ENABLED, NET_APP_CONTROLS, IMS_ICONS, SIM_MENUS, BACKUP_CALLING,
+            POWER_SAVE_REFRESH, POWER_SAVE_BRIGHTNESS, POWER_SAVE_BOOT, GAME_KEEP_ENABLED, NET_APP_CONTROLS, NET_ACCEL_ALL_APPS, IMS_ICONS, SIM_MENUS, BACKUP_CALLING,
             CP_DOWNGRADE, CP_VERIFY, CP_ARSC, CP_DIGEST, CP_EXACT, CP_PREVIOUS, CP_HIDDEN, CP_SHARED, CP_AGENT, CP_BLOCK, CP_PERSISTENT, CP_SYSTEM_UI_UID,
-            CP_APK_PROTECTION_REMOVE, CP_DISABLE_SIG_VERIFY);
+            CP_APK_PROTECTION_REMOVE, CP_DISABLE_SIG_VERIFY, BACKUP_SEARCH);
+
+    private static volatile Method cachedCurrentApplication;
+    private static volatile boolean currentApplicationLookupFailed;
+
+    static Context currentApplication() {
+        if (currentApplicationLookupFailed) return null;
+        try {
+            Method m = cachedCurrentApplication;
+            if (m == null) {
+                m = Class.forName("android.app.ActivityThread").getMethod("currentApplication");
+                cachedCurrentApplication = m;
+            }
+            Object app = m.invoke(null);
+            return app instanceof Context ? (Context) app : null;
+        } catch (ClassNotFoundException | NoSuchMethodException unavailable) {
+            currentApplicationLookupFailed = true;
+            return null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String moduleFor(String key) {
+        return key != null && key.startsWith("aod_")
+                ? DeviceCapabilities.MODULE_XAOD
+                : DeviceCapabilities.MODULE_XSECURITY;
+    }
+
+    /** True when the current device supports {@code key}. Phones always allow every feature; tablets filter unsupported hardware. */
+    public static boolean isSupported(Context context, String key) {
+        if (!DeviceCapabilities.isTablet()) return true;
+        return DeviceCapabilities.isFeatureSupported(context, moduleFor(key), key);
+    }
+
+    /** Context-free capability check delegating to {@link DeviceCapabilities}. */
+    public static boolean isSupported(String key) {
+        return isSupported(currentApplication(), key);
+    }
+
+    /** Returns a {@code DeviceCapabilities.REASON_*} code when unsupported on a tablet, or {@code null} on phones. */
+    public static String unsupportedReasonCode(Context context, String key) {
+        if (!DeviceCapabilities.isTablet()) return null;
+        return DeviceCapabilities.unsupportedReasonCode(context, moduleFor(key), key);
+    }
+
+    /** Tablet-scoped hardware gates: phones always get every XApps hook/kit/scope; tablets skip missing hardware. */
+    public static boolean allowTelephony(Context context) {
+        return !DeviceCapabilities.isTablet() || DeviceCapabilities.hasTelephony(context);
+    }
+
+    public static boolean allowTelephony() {
+        return allowTelephony(currentApplication());
+    }
+
+    public static boolean allowMms(Context context) {
+        return !DeviceCapabilities.isTablet() || DeviceCapabilities.hasMmsApp(context);
+    }
+
+    public static boolean allowVibrator(Context context) {
+        return !DeviceCapabilities.isTablet() || DeviceCapabilities.hasVibrator(context);
+    }
+
+    public static boolean allowAodHardware() {
+        return !DeviceCapabilities.isTablet() || DeviceCapabilities.hasAodHardware();
+    }
+
+    public static boolean allowWirelessCharging() {
+        return !DeviceCapabilities.isTablet() || DeviceCapabilities.hasWirelessCharging();
+    }
+
+    public static boolean allowStepCounter(Context context) {
+        return !DeviceCapabilities.isTablet() || DeviceCapabilities.hasStepCounter(context);
+    }
+
+    public static boolean allowCameraFlash(Context context) {
+        return !DeviceCapabilities.isTablet() || DeviceCapabilities.hasCameraFlash(context);
+    }
 
     /**
      * A brand-new install starts with every switch off except the Find Device fix, which stays on
@@ -251,6 +337,7 @@ public final class Features {
      * settings once (see MainActivity), so this change never turns anything off for them.
      */
     public static boolean defaultValue(String key) {
+        if (!isSupported(key)) return false;
         return FIND_DEVICE.equals(key) || FREEFORM_MOTION_CUES.equals(key);
     }
 
@@ -259,6 +346,7 @@ public final class Features {
      * once into an existing install's settings so an update never resets what they already had.
      */
     public static boolean legacyDefault(String key) {
+        if (!isSupported(key)) return false;
         return !OFF_BY_DEFAULT.contains(key);
     }
 
@@ -268,6 +356,7 @@ public final class Features {
 
     /** A plain stored switch that is not one of the feature switches (see AOD_KITS_ON_AOD). */
     static boolean flag(String key, boolean byDefault) {
+        if (!isSupported(key)) return false;
         SharedPreferences p = preferences;
         try { return p == null ? byDefault : p.getBoolean(key, byDefault); } catch (Throwable t) { return byDefault; }
     }
@@ -275,6 +364,7 @@ public final class Features {
     static SharedPreferences preferences() { return preferences; }
 
     static boolean enabled(String key) {
+        if (!isSupported(key)) return false;
         return read(preferences, key);
     }
 
@@ -288,19 +378,29 @@ public final class Features {
             case CALL_TOOLBOX, CALL_NOISE_REDUCTION -> KASHI_CALL_ALL;
             case BATTERY_LIFE, POWER_EXTRAS -> KASHI_POWER_ALL;
             case TOOLBOX, DOCK, CAR_SICKNESS, SECOND_SPACE, WARNINGS -> KASHI_SYSTEM_ALL;
-            case APP_INFO_MORE, APP_INFO_BUTTONS -> APP_INFO;
+            case APP_INFO_MORE -> APP_INFO;
             default -> null;
         };
     }
 
     /** Reads a feature switch, delegating consolidated sub-features to their master switch. */
     public static boolean read(SharedPreferences p, String key) {
+        return read(currentApplication(), p, key);
+    }
+
+    /** Reads a feature switch with an explicit Context for capability gating. */
+    public static boolean read(Context context, SharedPreferences p, String key) {
+        if (!isSupported(context, key)) return false;
         if (p == null) return defaultValue(key);
         try {
             String master = masterOf(key);
             if (master != null) {
+                if (!isSupported(context, master)) return false;
                 if (p.contains(master)) return p.getBoolean(master, false);
                 return p.getBoolean(key, false);
+            }
+            if (APP_INFO_BUTTONS.equals(key) && !p.contains(APP_INFO_BUTTONS)) {
+                return read(context, p, APP_INFO);
             }
             boolean fallback = FIND_DEVICE.equals(key) || FREEFORM_MOTION_CUES.equals(key);
             return p.getBoolean(key, fallback);

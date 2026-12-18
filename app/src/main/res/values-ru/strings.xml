@@ -8,8 +8,10 @@
     <string name="not_connected_summary">Включите XApps в LSPosed и снова откройте этот экран.</string>
     <string name="group_parts">Части</string>
     <string name="google_summary">Google Ассистент, Gemini, «Обвести и найти», Lens, Wallet и сервисы Google в HyperOS</string>
+    <string name="google_summary_tablet_no_nfc">Google Ассистент, Gemini, «Обвести и найти», Lens и сервисы Google в HyperOS</string>
     <string name="security_summary">Разблокировки приложения «Безопасность», дополнения Game Turbo, состояние батареи, значки VoLTE и системные настройки</string>
-    <string name="notify_summary">Сообщения на Суперострове, поле ответа Xiaomi для любых приложений и уведомления телефона на планшете Xiaomi</string>
+    <string name="security_summary_tablet_no_telephony">Разблокировки приложения «Безопасность», дополнения Game Turbo, состояние батареи и системные настройки</string>
+    <string name="notify_summary">Сообщения на Суперострове, поле ответа Xiaomi для любых приложений и синхронизация уведомлений между устройствами на планшетах Xiaomi</string>
     <string name="open_settings">Настройки</string>
     <string name="xapps_restart_hint">Включение или выключение части вступает в силу после перезагрузки.</string>
     <string name="group_old">Старые модули</string>
@@ -18,6 +20,7 @@
     <string name="xapps_hide_icon">Скрыть значок на главном экране</string>
     <string name="xapps_hide_icon_summary">После скрытия открывайте XApps из настроек модуля в LSPosed.</string>
     <string name="aod_summary">Always-on дисплей: таймеры, отключение при низком заряде, подсветка краёв, зарядка, музыка, виджеты и скрытые стили</string>
+    <string name="aod_summary_no_hw">На этом устройстве нет дисплея AOD; доступны только редактор экрана блокировки и виджеты</string>
     <string name="group_backup">Резервное копирование</string>
     <string name="backup_export">Сохранить настройки</string>
     <string name="backup_export_summary">Сохранить все настройки XGoogle, XSecurity, XNotify и XAod в файл JSON.</string>
@@ -25,6 +28,23 @@
     <string name="backup_import_summary">Загрузить сохранённый файл резервной копии XApps и перезагрузить устройство.</string>
     <string name="backup_exported">Резервная копия сохранена (%1$d настроек)</string>
     <string name="backup_restored">Восстановлено настроек: %1$d. Перезагрузите устройство для применения.</string>
+    <string name="backup_restored_with_skipped">Восстановлено настроек: %1$d (пропущено неподдерживаемых на этом устройстве: %2$d). Перезагрузите устройство для применения.</string>
     <string name="backup_failed">Не удалось сохранить файл резервной копии.</string>
     <string name="backup_invalid">Не удалось восстановить: неверный файл резервной копии.</string>
+    <string name="group_links">Обновления и сообщество</string>
+    <string name="link_github">GitHub</string>
+    <string name="link_github_summary">Официальные релизы и исходный код (github.com/Leekin2/XApps)</string>
+    <string name="link_telegram">Группа Telegram</string>
+    <string name="link_telegram_summary">Обновления, поддержка и отзывы (t.me/Xgooogle)</string>
+    <string name="link_open_failed">Не удалось открыть ссылку: %1$s</string>
+    <string name="freepps_state_on">Активен</string>
+    <string name="freepps_state_off">Выкл</string>
+    <string name="freepps_toast_enabled">FreePPS включён</string>
+    <string name="freepps_toast_enabled_replug">FreePPS включён. Отключите и снова подключите кабель для полной мощности PPS.</string>
+    <string name="freepps_toast_disabled">FreePPS отключён</string>
+    <string name="freepps_toast_standalone_disabled">Отдельный модуль FreePPS отключён; теперь активен XApps FreePPS.</string>
+    <string name="freepps_toast_unsupported">На этом устройстве не найден поддерживаемый узел PPS-зарядки.</string>
+    <string name="freepps_toast_no_root">Требуется root-доступ. Предоставьте XApps права суперпользователя.</string>
+    <string name="freepps_toast_module_missing">Root-модуль XApps не обновлён. Обновите его через XGoogle или переустановите ZIP.</string>
+    <string name="freepps_toast_failed">Не удалось изменить состояние FreePPS.</string>
 </resources>

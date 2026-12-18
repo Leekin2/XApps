@@ -20,4 +20,7 @@
     <string name="settings_custom_carrier">自定义运营商名称</string>
     <string name="settings_custom_carrier_summary">在锁屏、通知栏和控制中心显示自定义运营商文字。</string>
     <string name="settings_carrier_text">运营商文字</string>
+    <string name="settings_custom_carrier_tablet">自定义状态栏/网络名称</string>
+    <string name="settings_custom_carrier_summary_tablet">替换锁屏与面板上显示的网络名称（在 Wi-Fi 平板上是否显示取决于系统状态栏布局）。</string>
+    <string name="settings_carrier_text_tablet">状态栏文字</string>
 </resources>

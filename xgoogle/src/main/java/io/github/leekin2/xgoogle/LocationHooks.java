@@ -22,7 +22,6 @@ final class LocationHooks {
     static void hookSystem(HookInstaller hooks, ClassLoader loader) {
         try {
             Class<?> supplier = Class.forName(SUPPLIER, false, loader);
-            Method fromConfig = supplier.getDeclaredMethod("createFromConfig", Context.class, String.class, int.class, int.class);
             Method create = supplier.getDeclaredMethod("create", Context.class, String.class, String.class, String.class, String.class);
             create.setAccessible(true);
             // The providers are created once at boot; keep ART from inlining the config call into them.
@@ -36,20 +35,31 @@ final class LocationHooks {
                     }
                 } catch (ClassNotFoundException ignored) { }
             }
-            hooks.install(fromConfig, chain -> {
-                Object rawAction = chain.getArg(1);
-                if (!(rawAction instanceof String action) || !ACTIONS.contains(action)
-                        || !FeatureConfig.enabled(FeaturePolicy.LOCATION)) return chain.proceed();
-                hooks.info("LOCATION: " + action + " picks the best system provider");
-                try {
-                    return create.invoke(null, chain.getArg(0), action, null, null, null);
-                } catch (InvocationTargetException failure) {
-                    Throwable cause = failure.getCause();
-                    if (cause != null) throw cause;
-                    throw failure;
-                }
-            });
-            hooks.info("LOCATION: provider selection hooked");
+            int hooked = 0;
+            for (Method fromConfig : supplier.getDeclaredMethods()) {
+                Class<?>[] params = fromConfig.getParameterTypes();
+                if (!"createFromConfig".equals(fromConfig.getName()) || Modifier.isAbstract(fromConfig.getModifiers())
+                        || params.length < 4 || params[0] != Context.class || params[1] != String.class) continue;
+                hooks.install(fromConfig, chain -> {
+                    Object rawAction = chain.getArg(1);
+                    if (!(rawAction instanceof String action) || !ACTIONS.contains(action)
+                            || !FeatureConfig.enabled(FeaturePolicy.LOCATION)) return chain.proceed();
+                    hooks.info("LOCATION: " + action + " picks the best system provider");
+                    try {
+                        return create.invoke(null, chain.getArg(0), action, null, null, null);
+                    } catch (InvocationTargetException failure) {
+                        Throwable cause = failure.getCause();
+                        hooks.error("LOCATION: provider override failed; keeping ROM provider", cause != null ? cause : failure);
+                        return chain.proceed();
+                    } catch (Throwable failure) {
+                        hooks.error("LOCATION: provider override failed; keeping ROM provider", failure);
+                        return chain.proceed();
+                    }
+                });
+                hooked++;
+            }
+            if (hooked == 0) throw new NoSuchMethodException("createFromConfig");
+            hooks.info("LOCATION: provider selection hooked (" + hooked + " overload(s))");
         } catch (Throwable error) {
             hooks.error("LOCATION: ROM provider kept", error);
         }

@@ -33,7 +33,8 @@ internal object AssistantFeatureHooks {
                 .filter { method ->
                     method.name == "hasSystemFeature" &&
                         !Modifier.isAbstract(method.modifiers) &&
-                        method.returnType == java.lang.Boolean.TYPE &&
+                        (method.returnType == Boolean::class.javaPrimitiveType ||
+                            method.returnType == Boolean::class.javaObjectType) &&
                         method.parameterTypes.firstOrNull() == String::class.java
                 }
                 .forEach { method ->

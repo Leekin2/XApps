@@ -60,8 +60,7 @@ final class ClockSecondsHooks {
             controllerField.setAccessible(true);
             hooks.install(updateTime, chain -> {
                 Object result = chain.proceed();
-                TextView view = (TextView) chain.getThisObject();
-                if (isStatusBarClock(view)) {
+                if (chain.getThisObject() instanceof TextView view && isStatusBarClock(view)) {
                     addSeconds(view);
                     if (!ticking && !screenIsOff && view.isAttachedToWindow() && screenOn(view)) {
                         startTicking();
@@ -71,8 +70,7 @@ final class ClockSecondsHooks {
             });
             hooks.install(attach, chain -> {
                 Object result = chain.proceed();
-                TextView view = (TextView) chain.getThisObject();
-                if (isStatusBarClock(view)) {
+                if (chain.getThisObject() instanceof TextView view && isStatusBarClock(view)) {
                     ensureScreenWatcher(view);
                     clocks.add(view);
                     if (screenOn(view)) {
@@ -83,7 +81,11 @@ final class ClockSecondsHooks {
                 return result;
             });
             hooks.install(detach, chain -> {
-                clocks.remove((TextView) chain.getThisObject());
+                Object self = chain.getThisObject();
+                if (self instanceof TextView view) {
+                    clocks.remove(view);
+                    if (clocks.isEmpty()) stopTicking();
+                }
                 return chain.proceed();
             });
             hooks.info("Clock seconds ready");
@@ -141,8 +143,13 @@ final class ClockSecondsHooks {
     }
 
     private void addSeconds(TextView view) {
-        CharSequence text = view.getText();
-        if (text == null || text.length() == 0 || HAS_SECONDS.matcher(text).find()) return;
+        long at = shownAt != 0 ? shownAt : System.currentTimeMillis();
+        String updated = appendSeconds(view.getText(), at);
+        if (updated != null) view.setText(updated);
+    }
+
+    static String appendSeconds(CharSequence text, long atMillis) {
+        if (text == null || text.length() == 0 || HAS_SECONDS.matcher(text).find()) return null;
         // A date such as "06.11" also looks like a time, before or after the real one. A time
         // with ":" wins; only without one is the last "." match taken (locales writing 14.05).
         Matcher time = TIME.matcher(text);
@@ -152,16 +159,15 @@ final class ClockSecondsHooks {
             if (time.group(1).indexOf(':') >= 0) colon = time.end(1);
         }
         int end = colon >= 0 ? colon : any;
-        if (end < 0) return;
-        long at = shownAt != 0 ? shownAt : System.currentTimeMillis();
-        int sec = (int) ((at / 1000L) % 60L);
+        if (end < 0) return null;
+        int sec = (int) (Math.floorMod(atMillis / 1000L, 60L));
         StringBuilder updated = new StringBuilder(text.length() + 3);
         updated.append(text, 0, end)
                 .append(':')
                 .append((char) ('0' + sec / 10))
                 .append((char) ('0' + sec % 10))
                 .append(text, end, text.length());
-        view.setText(updated);
+        return updated.toString();
     }
 
     /** Moves the clock's calendar to now; it is otherwise moved only by the minute tick. */

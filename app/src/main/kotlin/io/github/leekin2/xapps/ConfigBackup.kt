@@ -1,7 +1,9 @@
 package io.github.leekin2.xapps
 
+import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
+import io.github.leekin2.xapps.common.DeviceCapabilities
 import io.github.leekin2.xgoogle.CompanionInstaller
 import io.github.leekin2.xgoogle.FeaturePolicy
 import io.github.leekin2.xgoogle.SystemCompatibility
@@ -67,6 +69,7 @@ internal object ConfigBackup {
         FeaturePolicy.PHOTOS_DCIM,
         FeaturePolicy.POWER_KEY,
         FeaturePolicy.LOCATION,
+        FeaturePolicy.GOOGLE_TTS,
     ).associateWith { ExpectedType.BOOL }
 
     private val XSECURITY_SCHEMA: Map<String, ExpectedType> = buildMap {
@@ -74,6 +77,7 @@ internal object ConfigBackup {
         put(Features.AOD_KITS_ON_AOD, ExpectedType.BOOL)
         put(Features.AOD_KITS_HIDE_NOTIF, ExpectedType.BOOL)
         put(Features.AOD_KITS_SQUARE, ExpectedType.BOOL)
+        put("enhanced_keyboard_compact", ExpectedType.BOOL)
         put("defaults_materialized", ExpectedType.BOOL)
         put(Features.CHARGE_LIMIT_PERCENT, ExpectedType.INT)
         put(Features.VIDEO_HEADSUP_MODE, ExpectedType.INT)
@@ -102,6 +106,14 @@ internal object ConfigBackup {
         "carrier_text" to ExpectedType.STRING,
     )
 
+    internal fun schemaKeys(group: String): Set<String> = when (group) {
+        Parts.GROUP -> XAPPS_SCHEMA.keys
+        "xgoogle" -> XGOOGLE_SCHEMA.keys
+        "xsecurity" -> XSECURITY_SCHEMA.keys
+        "settings" -> XNOTIFY_SCHEMA.keys
+        else -> emptySet()
+    }
+
     private fun expectedType(group: String, key: String): ExpectedType? = when (group) {
         Parts.GROUP -> XAPPS_SCHEMA[key]
         "xgoogle" -> XGOOGLE_SCHEMA[key]
@@ -110,16 +122,34 @@ internal object ConfigBackup {
         else -> null
     }
 
-    private fun matchesExpected(value: TypedValue, expected: ExpectedType): Boolean = when (expected) {
+    private fun isValidIntRange(group: String, key: String, value: Int): Boolean {
+        if (group != "xsecurity") return true
+        return when (key) {
+            Features.CHARGE_LIMIT_PERCENT -> value in 50..100
+            Features.VIDEO_HEADSUP_MODE -> value in 0..2
+            Features.AOD_TIMEOUT_SECONDS -> value in 1..86_400
+            Features.AOD_BATTERY_CUTOFF_PERCENT -> value in 0..100
+            Features.AOD_GLOW_COLOR -> value in 0..9
+            Features.AOD_CHARGING_POS -> value in 0..1000
+            Features.AOD_PERF_LEVEL -> value in 1..3
+            Features.AOD_SCREEN_STATE_VALUE -> value in 1..4
+            Features.AOD_NOW_PLAYING_STYLE -> value in 0..2
+            Features.AOD_BURNIN_SECONDS -> value in 1..3600
+            Features.AOD_KITS_Y -> value in 0..900
+            else -> true
+        }
+    }
+
+    private fun matchesExpected(group: String, key: String, value: TypedValue, expected: ExpectedType): Boolean = when (expected) {
         ExpectedType.BOOL -> value is TypedValue.BoolVal
-        ExpectedType.INT -> value is TypedValue.IntVal
+        ExpectedType.INT -> value is TypedValue.IntVal && isValidIntRange(group, key, value.value)
         ExpectedType.STRING -> value is TypedValue.StringVal && value.value.length <= MAX_STRING_LENGTH
         ExpectedType.STRING_SET -> value is TypedValue.StringSetVal
             && value.value.size <= MAX_SET_SIZE
             && value.value.all { it.length <= MAX_SET_ITEM_LENGTH }
     }
 
-    data class Result(val groups: Int, val entries: Int)
+    data class Result(val groups: Int, val entries: Int, val skippedUnsupportedCount: Int = 0)
 
     private sealed interface TypedValue {
         data class BoolVal(val value: Boolean) : TypedValue
@@ -148,10 +178,13 @@ internal object ConfigBackup {
             }
             out.write(buf, 0, read)
         }
-        return out.toString(Charsets.UTF_8.name())
+        return out.toString(Charsets.UTF_8.name()).removePrefix("\uFEFF")
     }
 
-    fun exportJson(service: XposedService): Pair<String, Result> {
+    fun exportJson(service: XposedService): Pair<String, Result> =
+        exportJson { name -> service.getRemotePreferences(name) }
+
+    internal fun exportJson(prefsProvider: (String) -> SharedPreferences?): Pair<String, Result> {
         val root = JSONObject()
         root.put("format", FORMAT)
         root.put("version", VERSION)
@@ -163,11 +196,11 @@ internal object ConfigBackup {
         var groupCount = 0
         var entryCount = 0
         for (name in GROUPS) {
-            val prefs: SharedPreferences? = service.getRemotePreferences(name)
+            val prefs: SharedPreferences? = prefsProvider(name)
             if (prefs == null) throw IOException("Remote preferences unavailable for $name")
             val all = prefs.all.orEmpty()
             val groupJson = JSONObject()
-            for (key in all.keys.sorted()) {
+            for (key in all.keys.filterNotNull().sorted()) {
                 if (name == "xgoogle" && key in DEVICE_LOCAL_XGOOGLE_KEYS) continue
                 val encoded = encodeValue(all[key]) ?: continue
                 groupJson.put(key, encoded)
@@ -181,16 +214,36 @@ internal object ConfigBackup {
         return root.toString(2) to Result(groupCount, entryCount)
     }
 
-    fun importJson(service: XposedService, raw: String): Result {
+    fun importJson(service: XposedService, raw: String, context: Context? = null): Result =
+        importJson(
+            prefsProvider = { name -> service.getRemotePreferences(name) },
+            raw = raw,
+            context = context,
+            postRestore = { targets -> applyPostRestoreEffects(service, targets) },
+        )
+
+    internal fun importJson(
+        prefsProvider: (String) -> SharedPreferences?,
+        raw: String,
+        context: Context? = null,
+        postRestore: ((Map<String, SharedPreferences>) -> Unit)? = null,
+    ): Result {
         // Phase 1: Parse and validate every entry against known schemas and entry limits.
-        val root = JSONObject(raw)
+        val normalizedRaw = raw.removePrefix("\uFEFF")
+        val root = try {
+            JSONObject(normalizedRaw)
+        } catch (e: Throwable) {
+            throw IllegalArgumentException("Malformed backup JSON", e)
+        }
         require(root.optString("format") == FORMAT) { "Invalid backup file" }
         val version = root.opt("version")
-        require(version is Int && version == VERSION) { "Unsupported backup version: $version" }
+        val versionOk = (version is Int && version == VERSION) || (version is Long && version == VERSION.toLong())
+        require(versionOk) { "Unsupported backup version: $version" }
         val groupsObj = root.optJSONObject("groups") ?: throw IllegalArgumentException("Missing groups")
 
         val parsed = LinkedHashMap<String, List<Pair<String, TypedValue>>>()
         var totalEntries = 0
+        var skippedUnsupportedCount = 0
         var inspectedEntries = 0
         for (name in GROUPS) {
             if (!groupsObj.has(name)) continue
@@ -200,6 +253,8 @@ internal object ConfigBackup {
                 "Backup group '$name' exceeds maximum entry count"
             }
             val entries = ArrayList<Pair<String, TypedValue>>(groupJson.length())
+            var malformedInGroup = 0
+            var unknownInGroup = 0
             val keys = groupJson.keys()
             while (keys.hasNext()) {
                 inspectedEntries++
@@ -210,21 +265,35 @@ internal object ConfigBackup {
                 if (name == "xgoogle" && key in DEVICE_LOCAL_XGOOGLE_KEYS) continue
                 val expected = expectedType(name, key)
                 if (expected == null) {
+                    unknownInGroup++
                     Log.w(TAG, "Skipping unknown backup entry: $name.$key")
                     continue
                 }
                 val item = groupJson.opt(key) as? JSONObject
                 if (item == null) {
+                    malformedInGroup++
                     Log.w(TAG, "Skipping malformed backup entry: $name.$key")
                     continue
                 }
                 val value = runCatching { parseValue(name, key, item) }.getOrNull()
-                if (value == null || !matchesExpected(value, expected)) {
+                if (value == null || !matchesExpected(name, key, value, expected)) {
+                    malformedInGroup++
                     Log.w(TAG, "Skipping wrongly typed backup entry: $name.$key")
+                    continue
+                }
+                if (value is TypedValue.BoolVal && value.value && !isSupportedEntry(context, name, key)) {
+                    Log.i(TAG, "Disabling unsupported backup entry for this device: $name.$key")
+                    entries.add(key to TypedValue.BoolVal(false))
+                    skippedUnsupportedCount++
                     continue
                 }
                 entries.add(key to value)
                 totalEntries++
+            }
+            // Never clear and wipe a preference group when its backup section had entries but every
+            // entry was corrupted/malformed or unrecognized.
+            require(!(groupJson.length() > 0 && entries.isEmpty() && (malformedInGroup > 0 || unknownInGroup > 0))) {
+                "Backup group '$name' contains only malformed or unrecognized entries"
             }
             parsed[name] = entries
         }
@@ -234,18 +303,19 @@ internal object ConfigBackup {
         val targets = LinkedHashMap<String, SharedPreferences>(parsed.size)
         val snapshots = LinkedHashMap<String, Map<String, Any?>>(parsed.size)
         for (name in parsed.keys) {
-            val prefs: SharedPreferences? = service.getRemotePreferences(name)
+            val prefs: SharedPreferences? = prefsProvider(name)
             if (prefs == null) throw IOException("Remote preferences unavailable for $name")
             targets[name] = prefs
             snapshots[name] = HashMap(prefs.all.orEmpty())
         }
 
-        // Phase 3: Commit each group, rolling back earlier groups on failure.
-        val committed = ArrayList<String>(parsed.size)
+        // Phase 3: Commit each group, rolling back earlier (and any partially mutated) groups on failure.
+        val attempted = ArrayList<String>(parsed.size)
         try {
             for ((name, entries) in parsed) {
                 val prefs = targets.getValue(name)
                 val prev = snapshots.getValue(name)
+                attempted.add(name)
                 val editor = prefs.edit().clear()
                 for ((key, value) in entries) {
                     if (name == "xgoogle" && key in DEVICE_LOCAL_XGOOGLE_KEYS) continue
@@ -260,45 +330,117 @@ internal object ConfigBackup {
                 if (!editor.commit()) {
                     throw IOException("Failed to commit preference group: $name")
                 }
-                committed.add(name)
-            }
-            val xappsPrefs = targets[Parts.GROUP]
-                ?: runCatching { service.getRemotePreferences(Parts.GROUP) }.getOrNull()
-            val googleEnabled = runCatching {
-                xappsPrefs?.getBoolean(Parts.GOOGLE, true) ?: true
-            }.getOrDefault(true)
-            if (parsed.containsKey("xgoogle")) {
-                val xg = targets.getValue("xgoogle")
-                val walletOn = xg.getBoolean(FeaturePolicy.WALLET, FeaturePolicy.defaultValue(FeaturePolicy.WALLET))
-                if (!googleEnabled || !walletOn) {
-                    runCatching {
-                        if (service.scope.contains(WALLET_PACKAGE)) {
-                            service.removeScope(listOf(WALLET_PACKAGE))
-                        }
-                    }
-                }
-                if (googleEnabled && SystemCompatibility.isHyperOs()) {
-                    val powerOn = xg.getBoolean(FeaturePolicy.POWER_KEY, FeaturePolicy.defaultValue(FeaturePolicy.POWER_KEY))
-                    val navOn = xg.getBoolean(FeaturePolicy.NAVIGATION, FeaturePolicy.defaultValue(FeaturePolicy.NAVIGATION))
-                    val dspOn = xg.getBoolean(FeaturePolicy.HEY_GOOGLE_DSP, FeaturePolicy.defaultValue(FeaturePolicy.HEY_GOOGLE_DSP))
-                    runCatching { CompanionInstaller.applyHyperOsPowerKey(powerOn) }
-                    runCatching { CompanionInstaller.applyHyperOsNavigationKey(navOn) }
-                    runCatching { CompanionInstaller.applyHyperOsWalletPower(walletOn) }
-                    runCatching { CompanionInstaller.applyHyperOsHotwordDsp(dspOn) }
-                }
             }
         } catch (failure: Throwable) {
-            for (name in committed) {
-                runCatching {
+            for (name in attempted) {
+                try {
                     val prefs = targets.getValue(name)
                     val editor = prefs.edit().clear()
                     writeRawMap(editor, snapshots.getValue(name))
                     editor.commit()
-                }
+                } catch (_: Throwable) {}
             }
             throw failure
         }
-        return Result(parsed.size, totalEntries)
+
+        // Phase 4: Best-effort post-restore sync (never rolls back an already-committed restore).
+        if (postRestore != null) {
+            try {
+                postRestore(targets)
+            } catch (_: Throwable) {}
+        }
+        return Result(parsed.size, totalEntries, skippedUnsupportedCount)
+    }
+
+    private fun isSupportedEntry(context: Context?, group: String, key: String): Boolean {
+        if (!DeviceCapabilities.isTablet()) return true
+        return when (group) {
+            // XAod also hosts lock screen editor & lock kits on LCD tablets; OLED-only keys are
+            // filtered individually under "xsecurity".
+            Parts.GROUP -> true
+            "xsecurity" -> DeviceCapabilities.isFeatureSupported(context, DeviceCapabilities.MODULE_XSECURITY, key)
+            "xgoogle" -> DeviceCapabilities.isFeatureSupported(context, DeviceCapabilities.MODULE_XGOOGLE, key)
+            "settings" -> DeviceCapabilities.isFeatureSupported(context, DeviceCapabilities.MODULE_XNOTIFY, key)
+            else -> true
+        }
+    }
+
+    internal data class HyperOsRestoreActions(
+        val removeWalletScope: Boolean,
+        val applyHyperOs: Boolean,
+        val powerOn: Boolean,
+        val navOn: Boolean,
+        val walletOn: Boolean,
+        val dspOn: Boolean,
+    )
+
+    internal fun resolvePostRestoreActions(
+        googleEnabled: Boolean,
+        xgooglePrefs: SharedPreferences?,
+        isHyperOs: Boolean,
+    ): HyperOsRestoreActions {
+        if (!googleEnabled) {
+            return HyperOsRestoreActions(
+                removeWalletScope = true,
+                applyHyperOs = isHyperOs,
+                powerOn = false,
+                navOn = false,
+                walletOn = false,
+                dspOn = false,
+            )
+        }
+        if (xgooglePrefs == null) {
+            return HyperOsRestoreActions(
+                removeWalletScope = false,
+                applyHyperOs = false,
+                powerOn = false,
+                navOn = false,
+                walletOn = false,
+                dspOn = false,
+            )
+        }
+        val walletOn = runCatching {
+            xgooglePrefs.getBoolean(FeaturePolicy.WALLET, FeaturePolicy.defaultValue(FeaturePolicy.WALLET))
+        }.getOrDefault(FeaturePolicy.defaultValue(FeaturePolicy.WALLET))
+        val powerOn = runCatching {
+            xgooglePrefs.getBoolean(FeaturePolicy.POWER_KEY, FeaturePolicy.defaultValue(FeaturePolicy.POWER_KEY))
+        }.getOrDefault(FeaturePolicy.defaultValue(FeaturePolicy.POWER_KEY))
+        val navOn = runCatching {
+            xgooglePrefs.getBoolean(FeaturePolicy.NAVIGATION, FeaturePolicy.defaultValue(FeaturePolicy.NAVIGATION))
+        }.getOrDefault(FeaturePolicy.defaultValue(FeaturePolicy.NAVIGATION))
+        val dspOn = runCatching {
+            xgooglePrefs.getBoolean(FeaturePolicy.HEY_GOOGLE_DSP, FeaturePolicy.defaultValue(FeaturePolicy.HEY_GOOGLE_DSP))
+        }.getOrDefault(FeaturePolicy.defaultValue(FeaturePolicy.HEY_GOOGLE_DSP))
+        return HyperOsRestoreActions(
+            removeWalletScope = !walletOn,
+            applyHyperOs = isHyperOs,
+            powerOn = powerOn,
+            navOn = navOn,
+            walletOn = walletOn,
+            dspOn = dspOn,
+        )
+    }
+
+    private fun applyPostRestoreEffects(service: XposedService, targets: Map<String, SharedPreferences>) {
+        val xappsPrefs = targets[Parts.GROUP]
+            ?: runCatching { service.getRemotePreferences(Parts.GROUP) }.getOrNull()
+        val googleEnabled = runCatching {
+            xappsPrefs?.getBoolean(Parts.GOOGLE, true) ?: true
+        }.getOrDefault(true)
+        val actions = resolvePostRestoreActions(googleEnabled, targets["xgoogle"], SystemCompatibility.isHyperOs())
+        if (actions.removeWalletScope) {
+            try {
+                if (service.scope.contains(WALLET_PACKAGE)) {
+                    service.removeScope(listOf(WALLET_PACKAGE))
+                }
+            } catch (_: Throwable) {}
+        }
+        if (actions.applyHyperOs) {
+            try { CompanionInstaller.applyHyperOsPowerKey(actions.powerOn) } catch (_: Throwable) {}
+            try { CompanionInstaller.applyHyperOsNavigationKey(actions.navOn) } catch (_: Throwable) {}
+            try { CompanionInstaller.applyHyperOsWalletPower(actions.walletOn) } catch (_: Throwable) {}
+            try { CompanionInstaller.applyHyperOsHotwordDsp(actions.dspOn) } catch (_: Throwable) {}
+        }
     }
 
     private fun encodeValue(value: Any?): JSONObject? {

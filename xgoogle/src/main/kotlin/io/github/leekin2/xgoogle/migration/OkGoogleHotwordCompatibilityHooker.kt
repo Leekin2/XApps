@@ -26,6 +26,9 @@ internal object OkGoogleHotwordCompatibilityHooker {
     private const val ATTRIBUTION_SOURCE_CLASS = "android.content.AttributionSource"
     private const val ATTRIBUTION_SOURCE_STATE_CLASS = "android.content.AttributionSourceState"
     private const val PERMISSION_GRANTED = 0
+    private const val AUDIOSERVER_UID = 1041
+    private const val FIRST_ISOLATED_APP_ID = 90_000
+    private const val LAST_ISOLATED_APP_ID = 99_999
     private const val PER_USER_RANGE = 100_000
     private const val MAX_ATTRIBUTION_CHAIN_DEPTH = 16
 
@@ -44,15 +47,16 @@ internal object OkGoogleHotwordCompatibilityHooker {
 
     private val permissionManagerClasses = listOf(
         "com.android.server.pm.permission.PermissionManagerService",
+        "com.android.server.pm.permission.PermissionManagerService\$PermissionManagerServiceInternalImpl",
         "com.android.server.pm.permission.PermissionManagerServiceImpl",
         "com.android.server.pm.permission.PermissionManagerService\$PermissionCheckerService",
+        "com.android.server.permission.access.permission.PermissionService",
     )
     private data class UidEntry(val isGoogle: Boolean, val expiresAtMs: Long)
     private sealed interface PermissionCheckBinding {
-        val permissionIndex: Int
-        data class UidCheck(override val permissionIndex: Int, val uidIndex: Int) : PermissionCheckBinding
-        data class AttributionCheck(override val permissionIndex: Int, val attributionIndex: Int) : PermissionCheckBinding
-        data class PackageCheck(override val permissionIndex: Int, val packageIndex: Int, val userIdIndex: Int) : PermissionCheckBinding
+        data class UidCheck(val permissionIndex: Int, val uidIndex: Int) : PermissionCheckBinding
+        data class AttributionCheck(val permissionIndex: Int, val attributionIndex: Int) : PermissionCheckBinding
+        data class PackageCheck(val firstStringIndex: Int, val secondStringIndex: Int, val userIdIndex: Int) : PermissionCheckBinding
     }
     private data class AttributionAccessors(
         val asStateMethod: Method?,
@@ -99,7 +103,9 @@ internal object OkGoogleHotwordCompatibilityHooker {
     }
     private val installedClasses = ConcurrentHashMap.newKeySet<String>()
     private val googleUidCache = ConcurrentHashMap<Int, UidEntry>()
-    private val attributionAccessors = ConcurrentHashMap<Class<*>, AttributionAccessors>()
+    private val attributionAccessors = object : ClassValue<AttributionAccessors>() {
+        override fun computeValue(type: Class<*>): AttributionAccessors = resolveAttributionAccessors(type)
+    }
     private val getPackageUidAsUserMethod: Method? by lazy {
         runCatching {
             PackageManager::class.java.getMethod("getPackageUidAsUser", String::class.java, Int::class.javaPrimitiveType)
@@ -108,6 +114,7 @@ internal object OkGoogleHotwordCompatibilityHooker {
     private val loggedFirstPackageBypass = AtomicBoolean(false)
     private val loggedFirstUidBypass = AtomicBoolean(false)
     private val loggedIdentityPresentation = AtomicBoolean(false)
+    private val inPermissionLookup = ThreadLocal<Boolean>()
 
     @Volatile
     private var systemContext: Context? = null
@@ -120,12 +127,17 @@ internal object OkGoogleHotwordCompatibilityHooker {
             val classKey = "${targetClass.name}@${System.identityHashCode(targetClass.classLoader)}"
             if (!installedClasses.add(classKey)) return@forEach
 
+            var classInstalled = 0
             targetClass.declaredMethods
                 .asSequence()
                 .mapNotNull { method -> resolveBinding(method)?.let { binding -> method to binding } }
                 .forEach { (method, binding) ->
-                    if (installPermissionCheckHook(classKey, method, binding)) installedChecks++
+                    if (installPermissionCheckHook(classKey, method, binding)) {
+                        classInstalled++
+                        installedChecks++
+                    }
                 }
+            if (classInstalled == 0) installedClasses.remove(classKey)
         }
 
         if (installedChecks > 0) {
@@ -166,6 +178,7 @@ internal object OkGoogleHotwordCompatibilityHooker {
                         executable = method,
                         callback = object : ModernMethodHook() {
                             override fun afterHookedMethod(param: MethodHookParam) {
+                                if (param.throwable != null) return
                                 if (param.args.firstOrNull() != GOOGLE_APP_PACKAGE) return
                                 if (!isHotwordEnabled()) return
                                 when (val result = param.result) {
@@ -188,6 +201,7 @@ internal object OkGoogleHotwordCompatibilityHooker {
             }
 
         if (installedChecks == 0) {
+            installedClasses.remove(classKey)
             HookLog.w(TAG, "Google App package-manager identity methods were not found")
         }
     }
@@ -222,13 +236,15 @@ internal object OkGoogleHotwordCompatibilityHooker {
             }
         }
 
-        // checkPermission overloads: (String perm, String pkgName, [deviceId,] int userId) or (String perm, int pid, int uid).
+        // checkPermission overloads:
+        // - PermissionManagerService(Impl): (String packageName, String permissionName, [String deviceId,] int userId)
+        // - Legacy/alternate overloads: (String permissionName, String packageName, ...) or (String perm, int pid, int uid)
         if (method.name == "checkPermission") {
             if (params.size >= 2 && params[0] == String::class.java && params[1] == String::class.java) {
                 val userIdIndex = (2 until params.size).lastOrNull { params[it] == Int::class.javaPrimitiveType } ?: -1
                 return PermissionCheckBinding.PackageCheck(
-                    permissionIndex = 0,
-                    packageIndex = 1,
+                    firstStringIndex = 0,
+                    secondStringIndex = 1,
                     userIdIndex = userIdIndex,
                 )
             }
@@ -274,35 +290,60 @@ internal object OkGoogleHotwordCompatibilityHooker {
         owner: Any?,
         binding: PermissionCheckBinding,
     ): String? {
-        val permission = args.getOrNull(binding.permissionIndex) as? String ?: return null
-        // Most system permission checks are unrelated; avoid copies and identity lookups.
-        if (permission !in hotwordPermissions) return null
-        if (!isHotwordEnabled()) return null
-        rememberSystemContext(owner)
         return when (binding) {
             is PermissionCheckBinding.UidCheck -> {
-                val uid = args.getOrNull(binding.uidIndex) as? Int ?: return null
-                if (!isGoogleUid(uid)) return null
-                logFirstUidBypass(permission)
-                permission
+                val permission = args.getOrNull(binding.permissionIndex) as? String ?: return null
+                // Most system permission checks are unrelated; avoid copies and identity lookups.
+                if (permission !in hotwordPermissions) return null
+                if (!isHotwordEnabled()) return null
+                withLookupGuard {
+                    rememberSystemContext(owner)
+                    val uid = args.getOrNull(binding.uidIndex) as? Int ?: return@withLookupGuard null
+                    if (!isGoogleUid(uid)) return@withLookupGuard null
+                    logFirstUidBypass(permission)
+                    permission
+                }
             }
             is PermissionCheckBinding.AttributionCheck -> {
-                val attribution = args.getOrNull(binding.attributionIndex) ?: return null
-                if (!verifyAttributionChain(attribution)) return null
-                logFirstPackageBypass(permission)
-                permission
+                val permission = args.getOrNull(binding.permissionIndex) as? String ?: return null
+                if (permission !in hotwordPermissions) return null
+                if (!isHotwordEnabled()) return null
+                withLookupGuard {
+                    rememberSystemContext(owner)
+                    val attribution = args.getOrNull(binding.attributionIndex) ?: return@withLookupGuard null
+                    if (!verifyAttributionChain(attribution)) return@withLookupGuard null
+                    logFirstPackageBypass(permission)
+                    permission
+                }
             }
             is PermissionCheckBinding.PackageCheck -> {
-                val packageName = args.getOrNull(binding.packageIndex) as? String ?: return null
-                if (packageName != GOOGLE_APP_PACKAGE) return null
-                val callingUid = Binder.getCallingUid()
-                if (!isSystemOrRootUid(callingUid) && !isGoogleUid(callingUid)) return null
-                val userId = if (binding.userIdIndex >= 0) args.getOrNull(binding.userIdIndex) as? Int else null
-                val resolvedUid = resolvePackageUid(GOOGLE_APP_PACKAGE, userId) ?: return null
-                if (!isGoogleUid(resolvedUid)) return null
-                logFirstPackageBypass(permission)
-                permission
+                val first = args.getOrNull(binding.firstStringIndex) as? String ?: return null
+                val second = args.getOrNull(binding.secondStringIndex) as? String ?: return null
+                val permission = when {
+                    first == GOOGLE_APP_PACKAGE && second in hotwordPermissions -> second
+                    second == GOOGLE_APP_PACKAGE && first in hotwordPermissions -> first
+                    else -> return null
+                }
+                if (!isHotwordEnabled()) return null
+                withLookupGuard {
+                    rememberSystemContext(owner)
+                    val userId = if (binding.userIdIndex >= 0) args.getOrNull(binding.userIdIndex) as? Int else null
+                    val resolvedUid = resolvePackageUid(GOOGLE_APP_PACKAGE, userId) ?: return@withLookupGuard null
+                    if (!isGoogleUid(resolvedUid)) return@withLookupGuard null
+                    logFirstPackageBypass(permission)
+                    permission
+                }
             }
+        }
+    }
+
+    private inline fun <T> withLookupGuard(block: () -> T?): T? {
+        if (inPermissionLookup.get() == true) return null
+        inPermissionLookup.set(true)
+        return try {
+            block()
+        } finally {
+            inPermissionLookup.remove()
         }
     }
 
@@ -319,28 +360,33 @@ internal object OkGoogleHotwordCompatibilityHooker {
     }
 
     private fun rememberSystemContext(owner: Any?) {
-        if (systemContext != null || owner == null) return
-        var current: Class<*>? = owner.javaClass
-        while (current != null) {
-            val context = runCatching {
-                current.getDeclaredField("mContext").also { it.isAccessible = true }.get(owner)
-            }.getOrNull() as? Context
-            if (context != null) {
-                systemContext = context.applicationContext ?: context
-                return
-            }
-            current = current.superclass
+        if (systemContext != null) return
+        AssistantRuntime.systemContext?.let {
+            systemContext = it.applicationContext ?: it
+            return
+        }
+        if (owner == null) return
+        AssistantRuntime.findContext(owner)?.let { context ->
+            systemContext = context.applicationContext ?: context
         }
     }
 
-    private fun isSystemOrRootUid(uid: Int): Boolean {
+    private fun isTrustedIntermediaryUid(uid: Int): Boolean {
         if (uid < 0) return false
         val appId = uid % PER_USER_RANGE
-        return appId == Process.SYSTEM_UID || appId == Process.ROOT_UID
+        return appId == Process.SYSTEM_UID || appId == Process.ROOT_UID || appId == AUDIOSERVER_UID
+    }
+
+    private fun isIsolatedUid(uid: Int): Boolean {
+        if (uid < 0) return false
+        val appId = uid % PER_USER_RANGE
+        return appId in FIRST_ISOLATED_APP_ID..LAST_ISOLATED_APP_ID
     }
 
     private fun isGoogleUid(uid: Int): Boolean {
-        if (uid < 0 || (uid % PER_USER_RANGE) < Process.FIRST_APPLICATION_UID) return false
+        if (uid < 0) return false
+        val appId = uid % PER_USER_RANGE
+        if (appId < Process.FIRST_APPLICATION_UID || appId > Process.LAST_APPLICATION_UID) return false
         val now = SystemClock.elapsedRealtime()
         googleUidCache[uid]?.let { entry ->
             if (now < entry.expiresAtMs) return entry.isGoogle
@@ -368,7 +414,11 @@ internal object OkGoogleHotwordCompatibilityHooker {
                 val asUser = runCatching {
                     getPackageUidAsUserMethod?.invoke(pm, packageName, userId) as? Int
                 }.getOrNull()
-                if (asUser != null && asUser >= 0) asUser else null
+                when {
+                    asUser != null && asUser >= 0 -> asUser
+                    userId == 0 -> runCatching { pm.getPackageUid(packageName, 0) }.getOrNull()
+                    else -> null
+                }
             } else {
                 runCatching { pm.getPackageUid(packageName, 0) }.getOrNull()
             }
@@ -391,13 +441,13 @@ internal object OkGoogleHotwordCompatibilityHooker {
         while (queue.isNotEmpty()) {
             if (++steps > MAX_ATTRIBUTION_CHAIN_DEPTH) return false
             val raw = queue.removeFirst()
-            val rawAccessors = attributionAccessors.computeIfAbsent(raw.javaClass, ::resolveAttributionAccessors)
+            val rawAccessors = attributionAccessors.get(raw.javaClass)
             val node = rawAccessors.unwrap(raw)
             if (!visited.add(node)) return false
             val accessors = if (node === raw) {
                 rawAccessors
             } else {
-                attributionAccessors.computeIfAbsent(node.javaClass, ::resolveAttributionAccessors)
+                attributionAccessors.get(node.javaClass)
             }
             val uid = accessors.readUid(node) ?: return false
             if (uid < 0) return false
@@ -407,12 +457,18 @@ internal object OkGoogleHotwordCompatibilityHooker {
                     if (pkg != null && pkg != GOOGLE_APP_PACKAGE) return false
                     hasGoogle = true
                 }
-                isSystemOrRootUid(uid) -> Unit
+                isTrustedIntermediaryUid(uid) -> Unit
+                isIsolatedUid(uid) && (pkg == null || pkg == GOOGLE_APP_PACKAGE) -> Unit
                 else -> return false
             }
             when (val next = accessors.readNext(node)) {
                 null -> Unit
                 is Array<*> -> {
+                    for (item in next) {
+                        if (item != null) queue.addLast(item)
+                    }
+                }
+                is Iterable<*> -> {
                     for (item in next) {
                         if (item != null) queue.addLast(item)
                     }
@@ -451,7 +507,7 @@ internal object OkGoogleHotwordCompatibilityHooker {
         while (current != null) {
             runCatching { current.getDeclaredField(name) }.getOrNull()?.let { field ->
                 if (expectedType == null || field.type == expectedType) {
-                    runCatching { field.isAccessible = true }
+                    try { field.isAccessible = true } catch (_: Throwable) {}
                     return field
                 }
             }

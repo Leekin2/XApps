@@ -9,10 +9,12 @@ import java.util.concurrent.ConcurrentHashMap
 
 /** Reflection helpers required by ONextBox hook targets, with no legacy API dependency. */
 internal object ModernReflect {
-    private data class FieldKey(val targetClass: Class<*>, val fieldName: String)
-
-    private val methodTableCache = ConcurrentHashMap<Class<*>, Map<String, List<Method>>>()
-    private val fieldCache = ConcurrentHashMap<FieldKey, Field>()
+    private val methodTableCache = object : ClassValue<Map<String, List<Method>>>() {
+        override fun computeValue(type: Class<*>): Map<String, List<Method>> = buildMethodTable(type)
+    }
+    private val fieldCache = object : ClassValue<ConcurrentHashMap<String, Field>>() {
+        override fun computeValue(type: Class<*>): ConcurrentHashMap<String, Field> = ConcurrentHashMap()
+    }
 
     fun findClassIfExists(name: String, classLoader: ClassLoader?): Class<*>? =
         runCatching { findClass(name, classLoader) }.getOrNull()
@@ -116,45 +118,48 @@ internal object ModernReflect {
         )
     }
 
-    private fun allMethods(targetClass: Class<*>): Map<String, List<Method>> {
-        methodTableCache[targetClass]?.let { return it }
+    private fun allMethods(targetClass: Class<*>): Map<String, List<Method>> =
+        methodTableCache.get(targetClass)
+
+    private fun buildMethodTable(targetClass: Class<*>): Map<String, List<Method>> {
         val methods = LinkedHashMap<String, Method>()
         val interfaces = LinkedHashSet<Class<*>>()
         var current: Class<*>? = targetClass
         while (current != null) {
-            current.declaredMethods.forEach { method ->
+            val declared = runCatching { current.declaredMethods }.getOrElse { emptyArray() }
+            declared.forEach { method ->
                 val key = method.name + method.parameterTypes.joinToString(prefix = "(") { it.name }
                 if (!methods.containsKey(key)) {
-                    runCatching { method.isAccessible = true }
+                    try { method.isAccessible = true } catch (_: Throwable) {}
                     methods[key] = method
                 }
             }
-            interfaces.addAll(current.interfaces)
+            runCatching { current.interfaces }.getOrNull()?.let { interfaces.addAll(it) }
             current = current.superclass
         }
         interfaces.forEach { intf ->
-            intf.methods.forEach { method ->
+            val ifaceMethods = runCatching { intf.methods }.getOrElse { emptyArray() }
+            ifaceMethods.forEach { method ->
                 val key = method.name + method.parameterTypes.joinToString(prefix = "(") { it.name }
                 if (!methods.containsKey(key)) {
-                    runCatching { method.isAccessible = true }
+                    try { method.isAccessible = true } catch (_: Throwable) {}
                     methods[key] = method
                 }
             }
         }
-        val grouped = methods.values.groupBy { it.name }
-        return methodTableCache.putIfAbsent(targetClass, grouped) ?: grouped
+        return methods.values.groupBy { it.name }
     }
 
     internal fun findField(targetClass: Class<*>, fieldName: String): Field {
-        val key = FieldKey(targetClass, fieldName)
-        fieldCache[key]?.let { return it }
+        val perClass = fieldCache.get(targetClass)
+        perClass[fieldName]?.let { return it }
         var current: Class<*>? = targetClass
         while (current != null) {
             runCatching { current.getDeclaredField(fieldName) }
                 .getOrNull()
                 ?.let { field ->
                     field.isAccessible = true
-                    return fieldCache.putIfAbsent(key, field) ?: field
+                    return perClass.putIfAbsent(fieldName, field) ?: field
                 }
             current = current.superclass
         }

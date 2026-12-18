@@ -64,11 +64,19 @@ final class HomeCubeHooks {
             });
         } catch (Throwable ignored) { }
 
-        // Subtle glass card border on MainFragment views when inflated.
+        // Subtle glass card border on MainFragment views when inflated (HyperOS 4 uses onInflateView; older ROMs use onViewCreated).
         try {
             Class<?> mainFrag = Class.forName("com.miui.securityscan.MainFragment", false, loader);
-            for (Method m : mainFrag.getDeclaredMethods()) {
-                if (m.getName().equals("onViewCreated") && m.getParameterCount() == 2) {
+            for (Method m : resolveMainFragmentViewHooks(mainFrag)) {
+                if ("onInflateView".equals(m.getName())) {
+                    hooks.install(m, chain -> {
+                        Object res = chain.proceed();
+                        if (res instanceof View root) {
+                            root.post(() -> decorateGlassCards(root));
+                        }
+                        return res;
+                    });
+                } else {
                     hooks.install(m, chain -> {
                         Object res = chain.proceed();
                         if (chain.getArg(0) instanceof View root) {
@@ -76,10 +84,25 @@ final class HomeCubeHooks {
                         }
                         return res;
                     });
-                    break;
                 }
             }
         } catch (Throwable ignored) { }
+    }
+
+    /** Resolves MainFragment view-inflation callbacks across HyperOS 4 (onInflateView) and older ROMs (onViewCreated). */
+    static java.util.List<Method> resolveMainFragmentViewHooks(Class<?> mainFrag) {
+        java.util.List<Method> found = new java.util.ArrayList<>(2);
+        if (mainFrag == null) return found;
+        for (Method m : mainFrag.getDeclaredMethods()) {
+            String name = m.getName();
+            if ("onInflateView".equals(name) && m.getParameterCount() == 3
+                    && View.class.isAssignableFrom(m.getReturnType())) {
+                found.add(m);
+            } else if ("onViewCreated".equals(name) && m.getParameterCount() == 2) {
+                found.add(m);
+            }
+        }
+        return found;
     }
 
     private static void attachCube(FrameLayout host) {

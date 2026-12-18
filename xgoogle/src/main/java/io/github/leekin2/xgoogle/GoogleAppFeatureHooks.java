@@ -20,11 +20,6 @@ final class GoogleAppFeatureHooks {
     private static boolean done;
 
     static void install(HookInstaller hooks, ClassLoader loader) {
-        boolean camera = FeatureConfig.enabled(FeaturePolicy.CAMERA_LENS);
-        boolean lens = FeatureConfig.enabled(FeaturePolicy.LENS);
-        boolean powerMenu = FeatureConfig.enabled(FeaturePolicy.NAVIGATION) || FeatureConfig.enabled(FeaturePolicy.POWER_KEY);
-        boolean heyGoogle = FeatureConfig.enabled(FeaturePolicy.HEY_GOOGLE);
-        if (!camera && !lens && !powerMenu && !heyGoogle) return;
         synchronized (GoogleAppFeatureHooks.class) {
             if (done) return;
             done = true;
@@ -49,7 +44,7 @@ final class GoogleAppFeatureHooks {
                                 || FeatureConfig.enabled(FeaturePolicy.POWER_KEY);
                         default -> false;
                     };
-                    if (enabled && (!versioned || (chain.getArg(1) instanceof Integer version && version <= 0))) return true;
+                    if (enabled) return true;
                     return chain.proceed();
                 });
                 installed = true;
@@ -57,16 +52,17 @@ final class GoogleAppFeatureHooks {
             if (!installed) throw new NoSuchMethodException("Google feature query missing");
             Class<?> sp = HookInstaller.target(loader, "android.os.SystemProperties");
             io.github.libxposed.api.XposedInterface.Hooker propHook = chain -> {
-                Object original = chain.proceed();
                 Object name = chain.getArg(0);
-                if (OPA_ELIGIBLE.equals(name)) return "true";
+                if (OPA_ELIGIBLE.equals(name) && isOpaFeatureEnabled()) return "true";
                 if (IMAGE_PROPERTY.equals(name) && FeatureConfig.enabled(FeaturePolicy.LENS)) {
+                    Object original = chain.proceed();
                     return append(original instanceof String s ? s : null, XIAOMI_GALLERY);
                 }
                 if (CAMERA_PROPERTY.equals(name) && FeatureConfig.enabled(FeaturePolicy.CAMERA_LENS)) {
+                    Object original = chain.proceed();
                     return append(original instanceof String s ? s : null, XIAOMI_CAMERA);
                 }
-                return original;
+                return chain.proceed();
             };
             Method property = sp.getDeclaredMethod("get", String.class, String.class);
             hooks.install(property, propHook);
@@ -75,7 +71,8 @@ final class GoogleAppFeatureHooks {
             } catch (NoSuchMethodException ignored) { }
             try {
                 Method getBool = sp.getDeclaredMethod("getBoolean", String.class, boolean.class);
-                hooks.install(getBool, chain -> OPA_ELIGIBLE.equals(chain.getArg(0)) ? (Object) true : chain.proceed());
+                hooks.install(getBool, chain -> OPA_ELIGIBLE.equals(chain.getArg(0)) && isOpaFeatureEnabled()
+                        ? (Object) true : chain.proceed());
             } catch (NoSuchMethodException ignored) { }
             hooks.info("Google App feature declarations installed (Gemini power menu + Lens integration)");
         } catch (Throwable failure) {
@@ -83,6 +80,13 @@ final class GoogleAppFeatureHooks {
             hooks.unhookSince(mark);
             hooks.error("Google App feature declarations unavailable", failure);
         }
+    }
+
+    private static boolean isOpaFeatureEnabled() {
+        return FeatureConfig.enabled(FeaturePolicy.NAVIGATION)
+                || FeatureConfig.enabled(FeaturePolicy.POWER_KEY)
+                || FeatureConfig.enabled(FeaturePolicy.HEY_GOOGLE)
+                || FeatureConfig.enabled(FeaturePolicy.LENS);
     }
 
     private static String append(String value, String caller) {

@@ -2,6 +2,9 @@ package io.github.leekin2.xsecurity;
 
 import android.content.Context;
 import android.content.Intent;
+import android.hardware.Sensor;
+import android.hardware.SensorManager;
+import io.github.leekin2.xapps.common.DeviceCapabilities;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -19,6 +22,26 @@ import org.luckypray.dexkit.wrap.DexMethod;
  */
 final class KashiFlags {
     private KashiFlags() { }
+
+    /**
+     * Runtime sensor gate returned when {@link #resolveGroup} runs during early {@code onPackageReady}
+     * before {@code ActivityThread.currentApplication()} exists.
+     */
+    enum SensorGate {
+        GYROSCOPE,
+        CAR_SICKNESS;
+
+        boolean isSatisfied() {
+            Context ctx = Features.currentApplication();
+            return switch (this) {
+                case GYROSCOPE -> hasGyroscope(ctx);
+                case CAR_SICKNESS -> Features.enabled(Features.CAR_SICKNESS) && hasCarSicknessSensors(ctx);
+            };
+        }
+    }
+
+    private static volatile Boolean cachedHasGyroscope;
+    private static volatile Boolean cachedHasCarSicknessSensors;
 
     record Exact(String group, String className, String methodName, int argc, String answer) { }
 
@@ -39,11 +62,11 @@ final class KashiFlags {
             Map.entry("#q8_v", new String[] {"ConversationManager", "pref_is_phone_support_conversation"}),
             Map.entry("#s8_b", new String[] {"conversation_box_support_feature", "ConversationManager"}),
             Map.entry("#w8_ga", new String[] {"support_voip_record", "support_conversation_toolbox_voiprecord"}),
+            Map.entry("#w8_ha", new String[] {"isSupportCallTranslation", "ruyi", "rothko"}),
             Map.entry("#w8_ia", new String[] {"read state from cache : ", "remote support: ", "checkIsDeviceSupport fail "}),
             Map.entry("#gb_perf", new String[] {"support_displayfeature_gamemode_HDR", "DisplayEnhanceHelper"}),
             Map.entry("#gb_b", new String[] {"ro.vendor.touchfeature.type", "support_game_turbo_func_flags"}),
             Map.entry("#gb_b2", new String[] {"GyroBoostHelper", "ro.miui.support.gyroboost"}),
-            Map.entry("#gb_l1", new String[] {"gamebooster_perf_level_cross_process_"}),
             Map.entry("#gb_o0", new String[] {"GameBoosterFeatureUtils", "support_game_gunsight", "remove_vgpaper"}),
             Map.entry("#gb_t", new String[] {"DisplayFeatureGameModeU", "ro.vendor.gcp.enable"}),
             Map.entry("#gb_v1", new String[] {"com.tencent.tmgp.sgame", "com.tencent.lolm", "com.netease.sky5"}),
@@ -103,12 +126,14 @@ final class KashiFlags {
             new StrFlag("CALL", "call_q8v_meet", "#q8_v", 0, "true", "ro.vendor.audio.meeting.mode"),
             new StrFlag("CALL", "call_q8v_gest", "#q8_v", 0, "true", "isAppSupportGesture :"),
             new StrFlag("CALL", "call_s8b_denoise", "#s8_b", 1, "true", "android.media.audiofx.DeNoiseUtils", "isDeNoiseAvailable"),
+            new StrFlag("CALL", "call_s8b_prop", "#s8_b", 0, "true", "ro.vendor.audio.denoiseutils"),
             new StrFlag("CALL", "call_w8g_voiprec", "#w8_ga", 0, "true", "support_voip_record", "support_conversation_toolbox_voiprecord"),
+            new StrFlag("CALL", "call_w8g_region", "#w8_ga", 0, "true", "ro.miui.region", "CN"),
+            new StrFlag("CALL", "call_w8h_dev", "#w8_ha", 0, "true", "ruyi", "rothko", "degas"),
             new StrFlag("CALL", "call_w8i_vtcam", "#w8_ia", 0, "true", "read state from cache : ", "remote support: "),
 
             // --- POWER ---
             new StrFlag("POWER", "pwr_night_chg", "@com.miui.powercenter.charge.protect.NightChargeProtectManager", 0, "true", "persist.vendor.night.charge"),
-            new StrFlag("POWER", "pwr_cp_e_smart", "#cp_e", 0, "true", "persist.vendor.smartchg"),
             new StrFlag("POWER", "pwr_cp_s_key", "#cp_s", 0, "true", "key_support_night_charge"),
             new StrFlag("POWER", "pwr_cp_s_prop", "#cp_s", 0, "true", "persist.vendor.night.charge"),
             new StrFlag("POWER", "pwr_nhg_perf", "#nh_g", 0, "true", "persist.sys.power_mode_support"),
@@ -122,7 +147,6 @@ final class KashiFlags {
             new StrFlag("POWER", "pwr_top_speed", null, 0, "true", "persist.vendor.accelerate.charge"),
 
             // --- SYSTEM ---
-            new StrFlag("SYSTEM", "sys_am_del", "@com.miui.appmanager.AppManageUtils", 1, "null", "com.miui.home.settings.action.DELETED_SYSTEM_APPS_SETTINGS"),
             new StrFlag("SYSTEM", "sys_am_force", "@com.miui.appmanager.AppManageUtils", 1, "true", "ro.miui.support_force_enable", "miui.supportDisabled"),
             new StrFlag("SYSTEM", "sys_am_blk", "@com.miui.appmanager.AppManageUtils", 2, "false", "com.facemoji.lite.xiaomi", "com.tiktok.manager"),
             new StrFlag("SYSTEM", "sys_b0_prot", "#cm_b0", 3, "false", "isProtectedDataApp"),
@@ -134,6 +158,8 @@ final class KashiFlags {
             new StrFlag("VIDEO", "vid_snd_surr", "@com.miui.gamebooster.videobox.utils.MiSoundEffectUtils", 0, "true", "ro.vendor.audio.surround.support"),
             new StrFlag("VIDEO", "vid_snd_voc", "@com.miui.gamebooster.videobox.utils.MiSoundEffectUtils", 0, "true", "ro.vendor.audio.vocal.support"),
             new StrFlag("VIDEO", "vid_lbg_3d", "#lb_g", 0, "true", "support_videobox_cinema_adapt_ce"),
+            new StrFlag("VIDEO", "vid_lbg_disp", "#lb_g", 0, "true", "support_videobox_display_effect"),
+            new StrFlag("VIDEO", "vid_lbg_style", "#lb_g", 0, "true", "ro.vendor.media.video.style.support"),
             new StrFlag("VIDEO", "vid_lbp_cin", "#lb_p", 0, "true", "persist.vendor.audio.cinema.support"),
             new StrFlag("VIDEO", "vid_lbp_imm", "#lb_p", 0, "true", "isSupportImmersionSound: "),
             new StrFlag("VIDEO", "vid_lbq_3d", "#lb_q", 1, "true", "isSupportCinemaVisionWith3d: "),
@@ -152,15 +178,12 @@ final class KashiFlags {
             new StrFlag("GAME", "gm_beauty", "@com.miui.gamebooster.beauty.BeautyService", 1, "true", "topActivity = ", "sceneOneSupport = "),
             new StrFlag("GAME", "gm_perf_hdr", "#gb_perf", 1, "true", "support_displayfeature_gamemode_HDR"),
             new StrFlag("GAME", "gm_mute_start", "@com.miui.gamebooster.utils.AppVolumeController$a", 1, "true", "isMuteStartSupported: false, is international build"),
-            new StrFlag("GAME", "gm_ve_perfbar", "@com.miui.gamebooster.utils.GameBoxVisionEnhanceUtils", 0, "true", "issupport performance bar："),
             new StrFlag("GAME", "gm_ve_res", "@com.miui.gamebooster.utils.GameBoxVisionEnhanceUtils", 0, "true", "isSupportResolution "),
             new StrFlag("GAME", "gm_upq_prop", "@com.miui.gamebooster.utils.UPQModeUtils", 0, "true", "persist.sys.smartop.support_ysre"),
             new StrFlag("GAME", "gm_b_touch", "#gb_b", 0, "true", "ro.vendor.touchfeature.type", "support_game_turbo_func_flags"),
             new StrFlag("GAME", "gm_b2_gyro_g", "#gb_b2", 1, "true", "GyroBoostHelper", ", support: "),
             new StrFlag("GAME", "gm_b2_gyro_d", "#gb_b2", 0, "true", "ro.miui.support.gyroboost"),
             new StrFlag("GAME", "gm_gpu_upq_0", "@com.miui.gamebooster.utils.gpu.GpuUPQModeUtils", 0, "true", "persist.sys.smartop.support_ysre"),
-            new StrFlag("GAME", "gm_gpu_upq_1", "@com.miui.gamebooster.utils.gpu.GpuUPQModeUtils", 1, "true", "pkgName"),
-            new StrFlag("GAME", "gm_l1_perf", "#gb_l1", 0, "true", "GameInfoUtils", "not support performance by device"),
             new StrFlag("GAME", "gm_o0_vgpaper", "#gb_o0", 0, "false", "remove_vgpaper"),
             new StrFlag("GAME", "gm_o0_dfps", "#gb_o0", 0, "true", "support_video_dfps"),
             new StrFlag("GAME", "gm_o0_voice", "#gb_o0", 0, "true", "ro.vendor.audio.voice.change.support"),
@@ -173,7 +196,7 @@ final class KashiFlags {
             new StrFlag("GAME", "gm_o0_netopt", "#gb_o0", 0, "true", "isSupportNetworkOpt : "),
             new StrFlag("GAME", "gm_o0_paper", "#gb_o0", 0, "true", "support_paper_eyecare"),
             new StrFlag("GAME", "gm_o0_mirihi", "#gb_o0", 0, "true", "hasMirihiSupport"),
-            new StrFlag("GAME", "gm_o0_smartchg", "#gb_o0", 0, "true", "persist.vendor.smartchg"),
+            new StrFlag("GAME", "gm_o0_smartchg", "#gb_o0", 0, "true", "isSupportSlowCharging: persist.vendor.smartchg = "),
             new StrFlag("GAME", "gm_o0_touch", "#gb_o0", 0, "true", "support_touchfeature_gamemode"),
             new StrFlag("GAME", "gm_o0_mitime", "#gb_o0", 0, "true", "support_game_mi_time"),
             new StrFlag("GAME", "gm_o0_dsda", "#gb_o0", 0, "true", "miui_dsda"),
@@ -201,7 +224,7 @@ final class KashiFlags {
             new StrFlag("GAME", "gm_i9_vib", "#i9_b", 0, "true", "ro.vendor.audio.game.vibrate"),
             new StrFlag("GAME", "gm_i9_pubg", "#i9_b", 0, "true", "com.tencent.tmgp.pubgmhd"),
             new StrFlag("GAME", "gm_l9_dba", "#l9_b", 1, "true", "config_dba_game_whitelist"),
-            new StrFlag("GAME", "gm_s9_imm", "#s9_a", 0, "true", "AudioGameEffectSupported"),
+            new StrFlag("GAME", "gm_s9_imm", "#s9_a", 0, "true", "isGameImmersionSoundSupported: "),
             new StrFlag("GAME", "gm_ua_algo", "#ua_b", 0, "true", "SUPER ALGO"),
             new StrFlag("GAME", "gm_ua_chip", "#ua_b", 0, "true", "SUPER CHIP"),
             new StrFlag("GAME", "gm_ua_core", "#ua_b", 0, "true", "SUPER CORE"),
@@ -214,11 +237,24 @@ final class KashiFlags {
     /** Resolves all methods and constant answers for one flag group using DexKit. */
     static Map<Method, Object> resolveGroup(String group, DexTargets targets, ClassLoader loader) {
         Map<Method, Object> out = new LinkedHashMap<>();
+        Context ctx = Features.currentApplication();
+        boolean hasTelephony = Features.allowTelephony(ctx);
+        boolean hasVibrator = Features.allowVibrator(ctx);
+        boolean hasWireless = Features.allowWirelessCharging();
+        boolean allowSuperRes = isSuperResFlagsAllowed(
+                Features.enabled(Features.GT_SUPER_RES),
+                DeviceCapabilities.isXringSoc(),
+                DeviceCapabilities.hasGpp(),
+                SecurityHooks.isSuperResHardwareSupported());
+        if ("CALL".equals(group) && !hasTelephony) {
+            return out;
+        }
         Map<String, Class<?>> classCache = new HashMap<>();
 
         // 1. Exact non-obfuscated methods
         for (Exact e : EXACTS) {
             if (!e.group().equals(group)) continue;
+            if (!isExactAllowed(e.className(), e.methodName(), hasTelephony, hasVibrator, hasWireless)) continue;
             try {
                 Class<?> cls = Class.forName(e.className(), false, loader);
                 for (Method m : cls.getDeclaredMethods()) {
@@ -233,6 +269,12 @@ final class KashiFlags {
         // 2. String-anchored methods
         for (StrFlag f : STRING_FLAGS) {
             if (!f.group().equals(group)) continue;
+            if (!isStringFlagAllowed(f.id(), hasTelephony, hasVibrator, hasWireless, allowSuperRes)) continue;
+            SensorGate gate = sensorGateForFlag(f.id());
+            if (gate != null) {
+                if (gate == SensorGate.CAR_SICKNESS && !Features.enabled(Features.CAR_SICKNESS)) continue;
+                if (ctx != null && !isSensorGateSatisfied(gate, ctx)) continue;
+            }
             try {
                 Class<?> owner = resolveClass(f.classAnchor(), classCache, targets, loader);
                 if (f.classAnchor() != null && owner == null) continue;
@@ -245,8 +287,9 @@ final class KashiFlags {
                             return mm;
                         });
                 for (Method m : found) {
-                    if (fits(m.getReturnType(), f.answer())) {
-                        out.putIfAbsent(m, answer(m.getReturnType(), f.answer()));
+                    if (acceptStringFlagMethod(f.id(), m) && fits(m.getReturnType(), f.answer())) {
+                        Object value = (gate != null && ctx == null) ? gate : answer(m.getReturnType(), f.answer());
+                        out.putIfAbsent(m, value);
                     }
                 }
             } catch (Throwable ignored) { }
@@ -257,13 +300,168 @@ final class KashiFlags {
             switch (group) {
                 case "CALL" -> resolveCallStructural(out, classCache, targets, loader);
                 case "VIDEO" -> resolveVideoStructural(out, classCache, targets, loader);
-                case "GAME" -> resolveGameStructural(out, classCache, targets, loader);
+                case "GAME" -> resolveGameStructural(out, classCache, targets, loader, hasTelephony, hasVibrator, hasWireless, allowSuperRes);
                 case "POWER" -> resolvePowerStructural(out, classCache, targets, loader);
-                case "SYSTEM" -> resolveSystemStructural(out, classCache, targets, loader);
+                case "SYSTEM" -> resolveSystemStructural(out, classCache, targets, loader, ctx, hasTelephony, hasVibrator, hasWireless);
             }
         } catch (Throwable ignored) { }
 
         return out;
+    }
+
+    /** Gates exact-named cellular/scam/accident flags on real device hardware. */
+    static boolean isExactAllowed(String className, String methodName,
+            boolean hasTelephony, boolean hasVibrator, boolean hasWireless) {
+        if (className == null || methodName == null) return false;
+        if (!hasTelephony) {
+            if ("com.miui.securitycenter.osbot.handler.FraudProtectHandler".equals(className)) return false;
+            if ("com.miui.warningcenter.caraccident.CarAccidentUtils".equals(className)) return false;
+            if ("com.miui.electricrisk.AiGuardUtils".equals(className)
+                    && "isPhoneScamSupported".equals(methodName)) return false;
+        }
+        return true;
+    }
+
+    /** Gates SR/FRC/GPP/UPQ game flags strictly on feature toggle + non-XRING GPP/SR hardware. */
+    static boolean isSuperResFlagsAllowed(boolean featureEnabled, boolean xringSoc,
+            boolean hasGpp, boolean superResHwSupported) {
+        return featureEnabled && !xringSoc && (hasGpp || superResHwSupported);
+    }
+
+    private static SensorGate sensorGateForFlag(String flagId) {
+        if ("gm_b2_gyro_d".equals(flagId) || "gm_b2_gyro_g".equals(flagId)) {
+            return SensorGate.GYROSCOPE;
+        }
+        if ("sys_r6b_travel".equals(flagId)) {
+            return SensorGate.CAR_SICKNESS;
+        }
+        return null;
+    }
+
+    private static boolean isSensorGateSatisfied(SensorGate gate, Context ctx) {
+        return switch (gate) {
+            case GYROSCOPE -> hasGyroscope(ctx);
+            case CAR_SICKNESS -> hasCarSicknessSensors(ctx);
+        };
+    }
+
+    static boolean hasGyroscope(Context ctx) {
+        Boolean cached = cachedHasGyroscope;
+        if (cached != null) return cached;
+        Context resolved = ctx != null ? ctx : Features.currentApplication();
+        if (resolved == null) return false;
+        try {
+            Object raw = resolved.getSystemService(Context.SENSOR_SERVICE);
+            if (raw instanceof SensorManager sm) {
+                boolean ok = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null;
+                cachedHasGyroscope = ok;
+                return ok;
+            }
+        } catch (Throwable ignored) { }
+        return false;
+    }
+
+    static boolean hasCarSicknessSensors(Context ctx) {
+        Boolean cached = cachedHasCarSicknessSensors;
+        if (cached != null) return cached;
+        Context resolved = ctx != null ? ctx : Features.currentApplication();
+        if (resolved == null) return false;
+        try {
+            Object raw = resolved.getSystemService(Context.SENSOR_SERVICE);
+            if (raw instanceof SensorManager sm) {
+                boolean hasGyro = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null;
+                boolean hasAccel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) != null
+                        || sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION) != null;
+                boolean ok = hasGyro && hasAccel;
+                cachedHasCarSicknessSensors = ok;
+                return ok;
+            }
+        } catch (Throwable ignored) { }
+        return false;
+    }
+
+    /** Gates string-anchored cellular/SIM, vibrator/4D-haptic, and reverse-wireless flags on device hardware. */
+    static boolean isStringFlagAllowed(String flagId,
+            boolean hasTelephony, boolean hasVibrator, boolean hasWireless) {
+        return isStringFlagAllowed(flagId, hasTelephony, hasVibrator, hasWireless, true);
+    }
+
+    /** Gates string-anchored flags including SR/FRC/GPP/UPQ hardware capability. */
+    static boolean isStringFlagAllowed(String flagId,
+            boolean hasTelephony, boolean hasVibrator, boolean hasWireless, boolean allowSuperRes) {
+        if (flagId == null) return false;
+        if (!allowSuperRes) {
+            switch (flagId) {
+                case "gm_ve_res":
+                case "gm_upq_prop":
+                case "gm_gpu_upq_0":
+                case "gm_gpu_upq_1":
+                    return false;
+                default:
+                    break;
+            }
+        }
+        if (!hasTelephony) {
+            if (flagId.startsWith("call_")) return false;
+            switch (flagId) {
+                case "gm_o0_dsda":
+                case "gm_o0_dualdata":
+                case "gm_o0_viceims":
+                case "gm_o0_gwsd":
+                case "gm_o0_cell":
+                case "gm_o0_ndds":
+                case "pwr_xhc0_hang":
+                    return false;
+                default:
+                    break;
+            }
+        }
+        if (!hasVibrator) {
+            switch (flagId) {
+                case "gm_i9_vib":
+                case "gm_i9_eff":
+                case "gm_i9_pubg":
+                case "gm_ua_vib":
+                    return false;
+                default:
+                    break;
+            }
+        }
+        if (!hasWireless) {
+            String lower = flagId.toLowerCase(java.util.Locale.ROOT);
+            if (lower.contains("wls") || lower.contains("wireless")) return false;
+        }
+        return true;
+    }
+
+    /** Gates structural DexKit matchers that touch telephony or SMS/SIM APIs. */
+    static boolean isStructuralAllowed(String id,
+            boolean hasTelephony, boolean hasVibrator, boolean hasWireless) {
+        return isStructuralAllowed(id, hasTelephony, hasVibrator, hasWireless, true);
+    }
+
+    static boolean isStructuralAllowed(String id,
+            boolean hasTelephony, boolean hasVibrator, boolean hasWireless, boolean allowSuperRes) {
+        if (id == null) return false;
+        if (!hasTelephony && ("kf_o0_u0".equals(id) || "kf_elm_o".equals(id) || "CALL".equals(id))) {
+            return false;
+        }
+        if (!allowSuperRes && ("kf_ve".equals(id) || "kf_upq".equals(id) || "kf_gpu_upq".equals(id))) {
+            return false;
+        }
+        return true;
+    }
+
+    /** Builds a parameter-signature-aware cache key for {@link DexTargets#invokedBy} so R8 overloads never collide. */
+    static String invokedByCacheKey(String prefix, Method method) {
+        StringBuilder sb = new StringBuilder(prefix).append('_').append(method.getName()).append('(');
+        Class<?>[] params = method.getParameterTypes();
+        for (int i = 0; i < params.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(params[i].getName());
+        }
+        sb.append(")->").append(method.getReturnType().getName());
+        return sb.toString();
     }
 
     private static Class<?> resolveClass(String anchor, Map<String, Class<?>> cache, DexTargets targets, ClassLoader loader) {
@@ -277,7 +475,7 @@ final class KashiFlags {
                 String[] strings = CLASS_ANCHORS.get(anchor);
                 if (strings != null) {
                     // Explicit inner-class anchors keep inner class; all others climb to the outer class.
-                    boolean allowInner = anchor.equals("#w8_ga") || anchor.equals("#w8_ia");
+                    boolean allowInner = anchor.equals("#w8_ga") || anchor.equals("#w8_ha") || anchor.equals("#w8_ia");
                     cls = allowInner
                             ? targets.classUsing("kf_cls_" + anchor.substring(1), strings)
                             : targets.outerClassUsing("kf_cls_" + anchor.substring(1), strings);
@@ -386,7 +584,7 @@ final class KashiFlags {
             }
             // l, n, o, p are 1-arg (String) boolean helpers in lbx invoked by w, x, z
             for (Method caller : concat(wList, xList, zList)) {
-                for (Method called : targets.invokedBy("kf_lbx_sub_" + caller.getName(), caller)) {
+                for (Method called : targets.invokedBy(invokedByCacheKey("kf_lbx_sub", caller), caller)) {
                     if (called.getDeclaringClass() == lbx && called.getReturnType() == boolean.class
                             && called.getParameterCount() == 1 && called.getParameterTypes()[0] == String.class) {
                         out.putIfAbsent(called, true);
@@ -397,7 +595,7 @@ final class KashiFlags {
             Class<?> lbq = resolveClass("#lb_q", cache, targets, loader);
             if (lbq != null) {
                 for (Method c : targets.inClassUsing("kf_vid_lbq_3d", lbq, "boolean", 1, "isSupportCinemaVisionWith3d: ")) {
-                    for (Method called : targets.invokedBy("kf_lbq_c_inv", c)) {
+                    for (Method called : targets.invokedBy(invokedByCacheKey("kf_lbq_c_inv", c), c)) {
                         if (called.getDeclaringClass() == lbx && called.getReturnType() == boolean.class
                                 && called.getParameterCount() == 1 && called.getParameterTypes()[0] == String.class) {
                             out.putIfAbsent(called, true);
@@ -409,94 +607,119 @@ final class KashiFlags {
     }
 
     private static void resolveGameStructural(Map<Method, Object> out, Map<String, Class<?>> cache,
-                                              DexTargets targets, ClassLoader loader) throws Throwable {
-        // GameBoxVisionEnhanceUtils: W/X invoke m(int[], int); S/T/c0/f0 invoke W/X; Q invoked by T
-        try {
-            Class<?> ve = Class.forName("com.miui.gamebooster.utils.GameBoxVisionEnhanceUtils", false, loader);
-            Method helperM = null;
-            for (Method m : ve.getDeclaredMethods()) {
-                Class<?>[] p = m.getParameterTypes();
-                if (m.getReturnType() == boolean.class && p.length == 2 && p[0] == int[].class && p[1] == int.class) {
-                    helperM = m;
-                    break;
+                                              DexTargets targets, ClassLoader loader,
+                                              boolean hasTelephony, boolean hasVibrator, boolean hasWireless,
+                                              boolean allowSuperRes) throws Throwable {
+        // GameBoxVisionEnhanceUtils, UPQModeUtils and GpuUPQModeUtils are strictly gated on GT_SUPER_RES + GPP hardware.
+        if (isStructuralAllowed("kf_ve", hasTelephony, hasVibrator, hasWireless, allowSuperRes)) {
+            // GameBoxVisionEnhanceUtils: W/X invoke m(int[], int); S/T/c0/f0 invoke W/X; Q invoked by T
+            try {
+                Class<?> ve = Class.forName("com.miui.gamebooster.utils.GameBoxVisionEnhanceUtils", false, loader);
+                Method helperM = null;
+                for (Method m : ve.getDeclaredMethods()) {
+                    Class<?>[] p = m.getParameterTypes();
+                    if (m.getReturnType() == boolean.class && p.length == 2 && p[0] == int[].class && p[1] == int.class) {
+                        helperM = m;
+                        break;
+                    }
                 }
-            }
-            if (helperM != null) {
-                String mDesc = new DexMethod(helperM).serialize();
-                List<Method> wx = targets.matching("kf_ve_wx", () -> MethodMatcher.create()
+                if (helperM != null) {
+                    String mDesc = new DexMethod(helperM).serialize();
+                    List<Method> wx = targets.matching("kf_ve_wx", () -> MethodMatcher.create()
+                            .declaredClass(ve.getName()).returnType("boolean").paramCount(0)
+                            .addInvoke(MethodMatcher.create().descriptor(mDesc)));
+                    for (Method m : wx) out.putIfAbsent(m, true);
+                    List<Method> callers = findCallersInClass(targets, "kf_ve_stcf", ve, wx, 0);
+                    for (Method m : callers) {
+                        out.putIfAbsent(m, true);
+                        for (Method sub : targets.invokedBy(invokedByCacheKey("kf_ve_sub", m), m)) {
+                            if (sub.getDeclaringClass() == ve && sub.getReturnType() == boolean.class
+                                    && sub.getParameterCount() == 0 && Modifier.isStatic(sub.getModifiers())) {
+                                out.putIfAbsent(sub, true);
+                            }
+                        }
+                    }
+                }
+                // O(): static boolean() referencing miui.os.Build.IS_INTERNATIONAL_BUILD
+                for (Method m : targets.matching("kf_ve_o", () -> MethodMatcher.create()
                         .declaredClass(ve.getName()).returnType("boolean").paramCount(0)
-                        .addInvoke(MethodMatcher.create().descriptor(mDesc)));
-                for (Method m : wx) out.putIfAbsent(m, true);
-                List<Method> callers = findCallersInClass(targets, "kf_ve_stcf", ve, wx, 0);
-                for (Method m : callers) {
-                    out.putIfAbsent(m, true);
-                    for (Method sub : targets.invokedBy("kf_ve_sub_" + m.getName(), m)) {
-                        if (sub.getDeclaringClass() == ve && sub.getReturnType() == boolean.class
-                                && sub.getParameterCount() == 0 && Modifier.isStatic(sub.getModifiers())) {
-                            out.putIfAbsent(sub, true);
+                        .addUsingField(org.luckypray.dexkit.query.matchers.FieldMatcher.create()
+                                .declaredClass("miui.os.Build").name("IS_INTERNATIONAL_BUILD")))) {
+                    if (Modifier.isStatic(m.getModifiers())) out.putIfAbsent(m, true);
+                }
+                // h0(): private static boolean() reading volatile boolean field (enableSuperResolutionWithFrameInsert)
+                for (Method m : targets.matching("kf_ve_h0", () -> MethodMatcher.create()
+                        .declaredClass(ve.getName()).returnType("boolean").paramCount(0)
+                        .addUsingField(org.luckypray.dexkit.query.matchers.FieldMatcher.create()
+                                .declaredClass(ve.getName()).type("boolean").modifiers(Modifier.VOLATILE)))) {
+                    if (Modifier.isStatic(m.getModifiers())) out.putIfAbsent(m, true);
+                }
+                // V() (isGameSupportVisionEnhance) & g0() (isSupportSuperResolutionWithFrameInsert):
+                // t.c() invokes Y() (static boolean) and V() (volatile instance boolean).
+                List<Method> tInvokedVe = new ArrayList<>();
+                Class<?> gbt = resolveClass("#gb_t", cache, targets, loader);
+                if (gbt != null) {
+                    for (Method tc : targets.inClassUsing("kf_gm_t_hdr", gbt, "boolean", 0, "support_displayfeature_gamemode_HDR")) {
+                        for (Method called : targets.invokedBy(invokedByCacheKey("kf_gbt_inv", tc), tc)) {
+                            if (called.getDeclaringClass() == ve && called.getReturnType() == boolean.class && called.getParameterCount() == 0) {
+                                tInvokedVe.add(called);
+                            }
                         }
                     }
                 }
-            }
-            // O(): static boolean() referencing miui.os.Build.IS_INTERNATIONAL_BUILD
-            for (Method m : targets.matching("kf_ve_o", () -> MethodMatcher.create()
-                    .declaredClass(ve.getName()).returnType("boolean").paramCount(0)
-                    .addUsingField(org.luckypray.dexkit.query.matchers.FieldMatcher.create()
-                            .declaredClass("miui.os.Build").name("IS_INTERNATIONAL_BUILD")))) {
-                if (Modifier.isStatic(m.getModifiers())) out.putIfAbsent(m, true);
-            }
-            // h0(): private static boolean() reading volatile boolean field (enableSuperResolutionWithFrameInsert)
-            for (Method m : targets.matching("kf_ve_h0", () -> MethodMatcher.create()
-                    .declaredClass(ve.getName()).returnType("boolean").paramCount(0)
-                    .addUsingField(org.luckypray.dexkit.query.matchers.FieldMatcher.create()
-                            .declaredClass(ve.getName()).type("boolean").modifiers(Modifier.VOLATILE)))) {
-                if (Modifier.isStatic(m.getModifiers())) out.putIfAbsent(m, true);
-            }
-            // V() (isGameSupportVisionEnhance) & g0() (isSupportSuperResolutionWithFrameInsert):
-            // t.c() invokes Y() (static boolean) and V() (volatile instance boolean).
-            List<Method> tInvokedVe = new ArrayList<>();
-            Class<?> gbt = resolveClass("#gb_t", cache, targets, loader);
-            if (gbt != null) {
-                for (Method tc : targets.inClassUsing("kf_gm_t_hdr", gbt, "boolean", 0, "support_displayfeature_gamemode_HDR")) {
-                    for (Method called : targets.invokedBy("kf_gbt_inv_" + tc.getName(), tc)) {
-                        if (called.getDeclaringClass() == ve && called.getReturnType() == boolean.class && called.getParameterCount() == 0) {
-                            tInvokedVe.add(called);
-                        }
+                for (Method m : targets.matching("kf_ve_v", () -> MethodMatcher.create()
+                        .declaredClass(ve.getName()).returnType("boolean").paramCount(0)
+                        .addUsingField(org.luckypray.dexkit.query.matchers.FieldMatcher.create()
+                                .declaredClass(ve.getName()).type("boolean").modifiers(Modifier.VOLATILE)))) {
+                    if (!Modifier.isStatic(m.getModifiers()) && tInvokedVe.contains(m)) {
+                        out.putIfAbsent(m, true);
                     }
                 }
-            }
-            for (Method m : targets.matching("kf_ve_v", () -> MethodMatcher.create()
-                    .declaredClass(ve.getName()).returnType("boolean").paramCount(0)
-                    .addUsingField(org.luckypray.dexkit.query.matchers.FieldMatcher.create()
-                            .declaredClass(ve.getName()).type("boolean").modifiers(Modifier.VOLATILE)))) {
-                if (!Modifier.isStatic(m.getModifiers()) && tInvokedVe.contains(m)) {
-                    out.putIfAbsent(m, true);
+                // g0(): public instance boolean() reading a static boolean field directly, with 0 invokes, excluding Y() (invoked by t.c)
+                for (Method m : targets.matching("kf_ve_g0", () -> MethodMatcher.create()
+                        .declaredClass(ve.getName()).returnType("boolean").paramCount(0)
+                        .addUsingField(org.luckypray.dexkit.query.matchers.FieldMatcher.create()
+                                .declaredClass(ve.getName()).type("boolean").modifiers(Modifier.STATIC)))) {
+                    if (!Modifier.isStatic(m.getModifiers()) && Modifier.isPublic(m.getModifiers())
+                            && !tInvokedVe.contains(m)
+                            && targets.invokedBy(invokedByCacheKey("kf_ve_g0_inv", m), m).isEmpty()) {
+                        out.putIfAbsent(m, true);
+                    }
                 }
-            }
-            // g0(): public instance boolean() reading a static boolean field directly, with 0 invokes, excluding Y() (invoked by t.c)
-            for (Method m : targets.matching("kf_ve_g0", () -> MethodMatcher.create()
-                    .declaredClass(ve.getName()).returnType("boolean").paramCount(0)
-                    .addUsingField(org.luckypray.dexkit.query.matchers.FieldMatcher.create()
-                            .declaredClass(ve.getName()).type("boolean").modifiers(Modifier.STATIC)))) {
-                if (!Modifier.isStatic(m.getModifiers()) && Modifier.isPublic(m.getModifiers())
-                        && !tInvokedVe.contains(m)
-                        && targets.invokedBy("kf_ve_g0_inv_" + m.getName(), m).isEmpty()) {
-                    out.putIfAbsent(m, true);
-                }
-            }
-        } catch (Throwable ignored) { }
+            } catch (Throwable ignored) { }
 
-        // UPQModeUtils: f(String) invokes g() ("persist.sys.smartop.support_ysre"); j(String) invokes TextUtils.equals
-        try {
-            Class<?> upq = Class.forName("com.miui.gamebooster.utils.UPQModeUtils", false, loader);
-            List<Method> gList = targets.inClassUsing("kf_gm_upq_prop", upq, "boolean", 0, "persist.sys.smartop.support_ysre");
-            for (Method m : findCallersInClass(targets, "kf_upq_f", upq, gList, 1)) out.putIfAbsent(m, true);
-            for (Method m : targets.matching("kf_upq_j", () -> MethodMatcher.create()
-                    .declaredClass(upq.getName()).returnType("boolean").paramTypes("java.lang.String")
-                    .addInvoke(MethodMatcher.create().declaredClass("android.text.TextUtils").name("equals")))) {
-                out.putIfAbsent(m, true);
-            }
-        } catch (Throwable ignored) { }
+            // UPQModeUtils: f(String) invokes g() ("persist.sys.smartop.support_ysre"); j(String) invokes TextUtils.equals
+            try {
+                Class<?> upq = Class.forName("com.miui.gamebooster.utils.UPQModeUtils", false, loader);
+                List<Method> gList = targets.inClassUsing("kf_gm_upq_prop", upq, "boolean", 0, "persist.sys.smartop.support_ysre");
+                for (Method m : findCallersInClass(targets, "kf_upq_f", upq, gList, 1)) out.putIfAbsent(m, true);
+                for (Method m : targets.matching("kf_upq_j", () -> MethodMatcher.create()
+                        .declaredClass(upq.getName()).returnType("boolean").paramTypes("java.lang.String")
+                        .addInvoke(MethodMatcher.create().declaredClass("android.text.TextUtils").name("equals")))) {
+                    out.putIfAbsent(m, true);
+                }
+            } catch (Throwable ignored) { }
+
+            // GpuUPQModeUtils: narrow 1-arg boolean(String) lookup to the static method that both
+            // validates "pkgName" and invokes the 0-arg persist.sys.smartop.support_ysre checker.
+            try {
+                Class<?> gpuUpq = Class.forName("com.miui.gamebooster.utils.gpu.GpuUPQModeUtils", false, loader);
+                List<Method> propChecks = targets.inClassUsing("kf_gm_gpu_upq_0", gpuUpq, "boolean", 0, "persist.sys.smartop.support_ysre");
+                for (int i = 0; i < propChecks.size(); i++) {
+                    String propDesc = new DexMethod(propChecks.get(i)).serialize();
+                    for (Method m : targets.matching("kf_gpu_upq_1_v2_" + i, () -> MethodMatcher.create()
+                            .declaredClass(gpuUpq.getName())
+                            .returnType("boolean")
+                            .paramTypes("java.lang.String")
+                            .usingStrings(List.of("pkgName"))
+                            .addInvoke(MethodMatcher.create().descriptor(propDesc)))) {
+                        if (Modifier.isStatic(m.getModifiers())) {
+                            out.putIfAbsent(m, true);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) { }
+        }
 
         // o0 (GameBoosterFeatureUtils): c0 (90321), e0 (invokes C), w (invokes K), u0 (SubscriptionManager), D(boolean), x/z (>= 12)
         Class<?> o0 = resolveClass("#gb_o0", cache, targets, loader);
@@ -509,10 +732,12 @@ final class KashiFlags {
             for (Method m : findCallersInClass(targets, "kf_o0_e0", o0, voice, 0)) out.putIfAbsent(m, true);
             List<Method> disp = targets.inClassUsing("kf_gm_o0_disp", o0, "boolean", 0, "support_displayfeature_gamemode");
             for (Method m : findCallersInClass(targets, "kf_o0_w", o0, disp, 0)) out.putIfAbsent(m, true);
-            for (Method m : targets.matching("kf_o0_u0", () -> MethodMatcher.create()
-                    .declaredClass(o0.getName()).returnType("boolean").paramCount(0)
-                    .addInvoke(MethodMatcher.create().declaredClass("miui.telephony.SubscriptionManager").name("getDefault")))) {
-                out.putIfAbsent(m, true);
+            if (isStructuralAllowed("kf_o0_u0", hasTelephony, hasVibrator, hasWireless)) {
+                for (Method m : targets.matching("kf_o0_u0", () -> MethodMatcher.create()
+                        .declaredClass(o0.getName()).returnType("boolean").paramCount(0)
+                        .addInvoke(MethodMatcher.create().declaredClass("miui.telephony.SubscriptionManager").name("getDefault")))) {
+                    out.putIfAbsent(m, true);
+                }
             }
             for (Method m : targets.matching("kf_o0_d_bool", () -> MethodMatcher.create()
                     .declaredClass(o0.getName()).returnType("boolean").paramTypes("boolean")
@@ -534,7 +759,7 @@ final class KashiFlags {
             // listeners/helpers are not touched on newer builds.
             List<Method> gbbInvokedInner = new ArrayList<>();
             for (Method gm : gbb.getDeclaredMethods()) {
-                for (Method called : targets.invokedBy("kf_gbb_inv_" + gm.getName(), gm)) {
+                for (Method called : targets.invokedBy(invokedByCacheKey("kf_gbb_inv", gm), gm)) {
                     Class<?> decl = called.getDeclaringClass();
                     if (decl.getEnclosingClass() == gbb && called.getReturnType() == boolean.class
                             && called.getParameterCount() == 0
@@ -561,17 +786,32 @@ final class KashiFlags {
             }
         }
 
-        // q9.a (GBToolsFunctionManager): s(Context, String) -> false (narrowed via getSupportFunctions)
+        // q9.a (GBToolsFunctionManager): (Context, String) -> boolean = false, resolved via getLocalFunctionData / getSupportFunctions call graph.
         Class<?> q9a = resolveClass("#q9_a", cache, targets, loader);
         if (q9a != null) {
             List<Method> q9aMatched = new ArrayList<>();
-            for (Method gs : targets.matching("kf_q9a_gs", () -> MethodMatcher.create()
-                    .declaredClass(q9a.getName()).usingStrings(List.of("getSupportFunctions: error")))) {
-                for (Method called : targets.invokedBy("kf_q9a_inv_" + gs.getName(), gs)) {
+            for (Method localData : targets.matching("kf_q9a_local_v2", () -> MethodMatcher.create()
+                    .declaredClass(q9a.getName()).returnType("java.util.List")
+                    .usingStrings(List.of("getLocalFunctionData: ")))) {
+                for (Method called : targets.invokedBy(invokedByCacheKey("kf_q9a_local_inv", localData), localData)) {
                     Class<?>[] p = called.getParameterTypes();
                     if (called.getDeclaringClass() == q9a && called.getReturnType() == boolean.class
-                            && p.length == 2 && p[0] == Context.class && p[1] == String.class) {
+                            && p.length == 2 && p[0] == Context.class && p[1] == String.class
+                            && !q9aMatched.contains(called)) {
                         q9aMatched.add(called);
+                    }
+                }
+            }
+            if (q9aMatched.isEmpty()) {
+                for (Method gs : targets.matching("kf_q9a_gs", () -> MethodMatcher.create()
+                        .declaredClass(q9a.getName()).usingStrings(List.of("getSupportFunctions: error")))) {
+                    for (Method called : targets.invokedBy(invokedByCacheKey("kf_q9a_inv", gs), gs)) {
+                        Class<?>[] p = called.getParameterTypes();
+                        if (called.getDeclaringClass() == q9a && called.getReturnType() == boolean.class
+                                && p.length == 2 && p[0] == Context.class && p[1] == String.class
+                                && !q9aMatched.contains(called)) {
+                            q9aMatched.add(called);
+                        }
                     }
                 }
             }
@@ -587,32 +827,15 @@ final class KashiFlags {
                 }
                 if (allTwoArg.size() == 1) {
                     q9aMatched.add(allTwoArg.get(0));
-                } else {
-                    for (Method m : allTwoArg) {
-                        if ("s".equals(m.getName())) {
-                            q9aMatched.add(m);
-                            break;
-                        }
-                    }
                 }
             }
             for (Method m : q9aMatched) out.putIfAbsent(m, false);
         }
 
-        // v1: k(String)=false (invoked by GameInfoUtils.p), g(String)=true (gunsight whitelist), m(String)=false (macro blacklist)
+        // v1: g(String)=true (gunsight whitelist), m(String)=false (macro blacklist).
+        // Deliberately skip overriding GameInfoUtils.p / v1.k so automatic migratePerformanceLevel FRC migration never triggers.
         Class<?> v1 = resolveClass("#gb_v1", cache, targets, loader);
-        Class<?> l1 = resolveClass("#gb_l1", cache, targets, loader);
         if (v1 != null) {
-            if (l1 != null) {
-                for (Method p : targets.inClassUsing("kf_gm_l1_perf", l1, "boolean", 0, "GameInfoUtils", "not support performance by device")) {
-                    for (Method called : targets.invokedBy("kf_l1_p_inv", p)) {
-                        if (called.getDeclaringClass() == v1 && called.getReturnType() == boolean.class
-                                && called.getParameterCount() == 1 && called.getParameterTypes()[0] == String.class) {
-                            out.putIfAbsent(called, false);
-                        }
-                    }
-                }
-            }
             List<Method> gunList = targets.inClassUsing("kf_v1_gunlist", v1, "java.util.ArrayList", 0, "gb_game_gunsight");
             for (Method m : findCallersInClass(targets, "kf_v1_g", v1, gunList, 1)) {
                 if (m.getParameterTypes()[0] == String.class) out.putIfAbsent(m, true);
@@ -626,6 +849,15 @@ final class KashiFlags {
 
     private static void resolvePowerStructural(Map<Method, Object> out, Map<String, Class<?>> cache,
                                                DexTargets targets, ClassLoader loader) throws Throwable {
+        // #cp_e (ChargeProtectionUtils): Bit 2 (80% protect) only; excludes Bit 16 (e.l()).
+        Class<?> cpe = resolveClass("#cp_e", cache, targets, loader);
+        if (cpe != null) {
+            for (Method m : targets.matching("kf_pwr_cp_e_smart_bit2", () -> MethodMatcher.create()
+                    .declaredClass(cpe.getName()).returnType("boolean").paramCount(0)
+                    .usingStrings(List.of("persist.vendor.smartchg")).usingNumbers(2))) {
+                if (Modifier.isStatic(m.getModifiers())) out.putIfAbsent(m, true);
+            }
+        }
         // nh.g.N(): static boolean() referencing miui.os.Build.IS_INTERNATIONAL_BUILD (skip A() which invokes external user/e checks)
         Class<?> nhg = resolveClass("#nh_g", cache, targets, loader);
         if (nhg != null) {
@@ -635,7 +867,7 @@ final class KashiFlags {
                             .declaredClass("miui.os.Build").name("IS_INTERNATIONAL_BUILD")))) {
                 if (!Modifier.isStatic(m.getModifiers())) continue;
                 boolean onlyLocal = true;
-                for (Method sub : targets.invokedBy("kf_nhg_inv_" + m.getName(), m)) {
+                for (Method sub : targets.invokedBy(invokedByCacheKey("kf_nhg_inv", m), m)) {
                     if (sub.getDeclaringClass() != nhg) { onlyLocal = false; break; }
                 }
                 if (onlyLocal) out.putIfAbsent(m, true);
@@ -654,22 +886,28 @@ final class KashiFlags {
     }
 
     private static void resolveSystemStructural(Map<Method, Object> out, Map<String, Class<?>> cache,
-                                                DexTargets targets, ClassLoader loader) throws Throwable {
+                                                DexTargets targets, ClassLoader loader, Context ctx,
+                                                boolean hasTelephony, boolean hasVibrator, boolean hasWireless) throws Throwable {
         // com.miui.electricrisk.m.o(): 0-arg boolean using number 10042 (OP_REAL_MIUI_END)
-        Class<?> elm = resolveClass("#el_m", cache, targets, loader);
-        if (elm != null) {
-            for (Method m : targets.matching("kf_elm_o", () -> MethodMatcher.create()
-                    .declaredClass(elm.getName()).returnType("boolean").paramCount(0).usingNumbers(10042))) {
-                out.putIfAbsent(m, true);
+        if (isStructuralAllowed("kf_elm_o", hasTelephony, hasVibrator, hasWireless)) {
+            Class<?> elm = resolveClass("#el_m", cache, targets, loader);
+            if (elm != null) {
+                for (Method m : targets.matching("kf_elm_o", () -> MethodMatcher.create()
+                        .declaredClass(elm.getName()).returnType("boolean").paramCount(0).usingNumbers(10042))) {
+                    out.putIfAbsent(m, true);
+                }
             }
         }
-        // r6.b.d(): 0-arg static boolean invoking List.contains
-        Class<?> r6b = resolveClass("#r6_b", cache, targets, loader);
-        if (r6b != null) {
-            for (Method m : targets.matching("kf_r6b_d", () -> MethodMatcher.create()
-                    .declaredClass(r6b.getName()).returnType("boolean").paramCount(0)
-                    .addInvoke(MethodMatcher.create().declaredClass("java.util.List").name("contains")))) {
-                if (Modifier.isStatic(m.getModifiers())) out.putIfAbsent(m, true);
+        // r6.b.d(): 0-arg static boolean invoking List.contains — gated on CAR_SICKNESS + gyro/accelerometer hardware.
+        if (Features.enabled(Features.CAR_SICKNESS) && (ctx == null || hasCarSicknessSensors(ctx))) {
+            Class<?> r6b = resolveClass("#r6_b", cache, targets, loader);
+            if (r6b != null) {
+                Object answerVal = (ctx == null) ? SensorGate.CAR_SICKNESS : Boolean.TRUE;
+                for (Method m : targets.matching("kf_r6b_d", () -> MethodMatcher.create()
+                        .declaredClass(r6b.getName()).returnType("boolean").paramCount(0)
+                        .addInvoke(MethodMatcher.create().declaredClass("java.util.List").name("contains")))) {
+                    if (Modifier.isStatic(m.getModifiers())) out.putIfAbsent(m, answerVal);
+                }
             }
         }
     }
@@ -705,6 +943,29 @@ final class KashiFlags {
         };
     }
 
+    /**
+     * Guards ambiguous string anchors against matching inverted/blacklist helper methods.
+     * In BatteryHealthUtils (xh.c), "obsidian"/"malachite" appears in both the public 4-level
+     * helper y() (intended true) and the private V2-SOH blacklist C() (forcing true breaks native
+     * battery health % on HyperOS 3/4 flagships).
+     */
+    static boolean acceptStringFlagMethod(String flagId, Method method) {
+        if (method == null) return false;
+        if ("pwr_xhc_obs".equals(flagId)) {
+            return Modifier.isPublic(method.getModifiers());
+        }
+        return true;
+    }
+
+    /** Exposes string-flag anchor strings by flag id for unit tests. */
+    static String[] stringFlagAnchors(String flagId) {
+        if (flagId == null) return null;
+        for (StrFlag f : STRING_FLAGS) {
+            if (flagId.equals(f.id())) return f.strings().clone();
+        }
+        return null;
+    }
+
     static boolean fits(Class<?> type, String value) {
         return switch (value) {
             case "true", "false" -> type == boolean.class;
@@ -714,11 +975,10 @@ final class KashiFlags {
     }
 
     static Object answer(Class<?> type, String value) {
-        return switch (value) {
-            case "true" -> true;
-            case "false" -> false;
-            case "null" -> null;
-            default -> type == long.class ? Long.parseLong(value) : Integer.parseInt(value);
-        };
+        if ("true".equals(value)) return Boolean.TRUE;
+        if ("false".equals(value)) return Boolean.FALSE;
+        if ("null".equals(value)) return null;
+        if (type == long.class) return Long.valueOf(Long.parseLong(value));
+        return Integer.valueOf(Integer.parseInt(value));
     }
 }

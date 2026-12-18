@@ -29,7 +29,7 @@ final class SecurityBehaviorHooks {
         }
         // A changed/ambiguous APK should keep stock behaviour, not hook a guessed method.
         if (matching.size() != 1) throw new NoSuchMethodException("Expected one power-mode entry, found " + matching.size());
-        hooks.install(matching.get(0), chain -> null);
+        hooks.constant(matching.get(0), null);
         // Leave-mode methods still run, restoring values set before the module was enabled.
     }
 

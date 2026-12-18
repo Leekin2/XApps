@@ -24,6 +24,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.widget.FrameLayout;
@@ -36,6 +37,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.WeakHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -49,13 +51,25 @@ import java.util.concurrent.Executors;
  */
 final class EditorKits {
     private static final String TAG = "xapps.editor.kits";
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static volatile Handler mainHandler;
     private static final ExecutorService SAVER = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "XAod-EditorSaver");
         t.setDaemon(true);
         return t;
     });
-    private static final Uri PROVIDER = Uri.parse("content://" + KitsProvider.AUTHORITY);
+    private static volatile Uri providerUri;
+
+    private static Handler mainHandler() {
+        Handler h = mainHandler;
+        if (h == null) { h = new Handler(Looper.getMainLooper()); mainHandler = h; }
+        return h;
+    }
+
+    private static Uri providerUri() {
+        Uri u = providerUri;
+        if (u == null) { u = Uri.parse("content://" + KitsProvider.AUTHORITY); providerUri = u; }
+        return u;
+    }
 
     private static List<String> order = new ArrayList<>();
     private static int chosenY;
@@ -71,6 +85,14 @@ final class EditorKits {
     private static View.OnLayoutChangeListener layouts;
     private static WeakReference<View> layoutsOn = new WeakReference<>(null);
     private static WeakReference<Frame> current = new WeakReference<>(null);
+    private static final WeakHashMap<View, Boolean> TEMPLATE_IN_EDITOR = new WeakHashMap<>();
+    private static final WeakHashMap<View, Boolean> CLOCK_INIT_LISTENER_SET = new WeakHashMap<>();
+
+    // Cached reflection handles for BaseTemplateView / BaseClockView / MiuiClockView.
+    private static volatile Method templateGetClockLayer;
+    private static volatile Method clockGetMiuiClockView;
+    private static volatile Method clockAddInitListener;
+    private static volatile Method miuiClockNotifBottom;
 
     // Cached com.miui.aod resource IDs (-1 = unresolved, 0 = absent).
     private static int idOverlayLayer = -1;
@@ -98,35 +120,65 @@ final class EditorKits {
 
     static void install(Hooks hooks, ClassLoader loader) throws Throwable {
         SharedPreferences prefs = Features.preferences();
-        order = LockKits.stored(prefs);
+        order = LockKits.filterSupported(Features.currentApplication(), LockKits.stored(prefs));
         chosenY = Features.intValue(Features.AOD_KITS_Y, 0);
         LockKits.grid = LockKits.Grid.read(prefs == null ? null : prefs.getString(Features.AOD_KITS_GRID, null));
         LockKits.square = Features.flag(Features.AOD_KITS_SQUARE, false);
-        Class<?> fragment = Class.forName("com.miui.keyguard.editor.edit.EditFragment", false, loader);
-        Method created = fragment.getDeclaredMethod("onViewCreated", View.class, Bundle.class);
-        hooks.install(created, chain -> {
-            Object result = chain.proceed();
-            Object arg0 = chain.getArg(0);
-            if (!(arg0 instanceof View)) return result;
-            View view = (View) arg0;
-            reload(view.getContext());
-            view.post(() -> {
+        // Primary HyperOS 3/4/Android 17 attachment: every lock screen template extends
+        // BaseTemplateView and hosts its clock inside getClockLayer() (BaseClockView).
+        try {
+            Class<?> baseTemplate = Class.forName("com.miui.keyguard.editor.edit.base.BaseTemplateView", false, loader);
+            Class<?> homeTemplate = null;
+            try { homeTemplate = Class.forName("com.miui.keyguard.editor.edit.base.HomeTemplateView", false, loader); }
+            catch (ClassNotFoundException ignored) { }
+            final Class<?> finalHomeTemplate = homeTemplate;
+            for (String methodName : new String[] {"onAttachedToWindow", "onClockInfoUpdate"}) {
                 try {
-                    View root = view.getRootView();
-                    if (root == null) return;
-                    ensure(root);
-                    // One listener at a time, on the newest editor view (its old one goes away with it).
-                    View old = layoutsOn.get();
-                    if (old != null && layouts != null) old.removeOnLayoutChangeListener(layouts);
-                    layouts = (v, l, t, r, b, ol, ot, or, ob) -> {
-                        try { ensure(v); } catch (Throwable ignored) { }
-                    };
-                    root.addOnLayoutChangeListener(layouts);
-                    layoutsOn = new WeakReference<>(root);
-                } catch (Throwable t) { hooks.error("editor kits", t); }
+                    Method m = baseTemplate.getDeclaredMethod(methodName);
+                    hooks.install(m, chain -> {
+                        Object result = chain.proceed();
+                        Object self = chain.getThisObject();
+                        if (self instanceof View && (finalHomeTemplate == null || !finalHomeTemplate.isInstance(self))) {
+                            View template = (View) self;
+                            reload(template.getContext());
+                            template.post(() -> retryTemplateAttach(template, 0));
+                        }
+                        return result;
+                    });
+                } catch (NoSuchMethodException ignored) { }
+            }
+        } catch (Throwable t) {
+            hooks.error("editor kits: BaseTemplateView unavailable", t);
+        }
+
+        // Secondary fallback for legacy templates that expose kg_editor_overlay_layer.
+        try {
+            Class<?> fragment = Class.forName("com.miui.keyguard.editor.edit.EditFragment", false, loader);
+            Method created = fragment.getDeclaredMethod("onViewCreated", View.class, Bundle.class);
+            hooks.install(created, chain -> {
+                Object result = chain.proceed();
+                Object arg0 = chain.getArg(0);
+                if (!(arg0 instanceof View)) return result;
+                View view = (View) arg0;
+                reload(view.getContext());
+                view.post(() -> {
+                    try {
+                        View root = view.getRootView();
+                        if (root == null) return;
+                        ensure(root);
+                        // One listener at a time, on the newest editor view (its old one goes away with it).
+                        View old = layoutsOn.get();
+                        if (old != null && layouts != null) old.removeOnLayoutChangeListener(layouts);
+                        layouts = (v, l, t, r, b, ol, ot, or, ob) -> {
+                            try { ensure(v); } catch (Throwable ignored) { }
+                        };
+                        root.addOnLayoutChangeListener(layouts);
+                        layoutsOn = new WeakReference<>(root);
+                    } catch (Throwable t) { hooks.error("editor kits", t); }
+                });
+                return result;
             });
-            return result;
-        });
+        } catch (Throwable ignored) { }
         // The editor handles touches over the preview itself; touches on the kits go to them.
         Class<?> combine = Class.forName("com.miui.keyguard.editor.edit.base.CombineEditView", false, loader);
         Method dispatch = combine.getDeclaredMethod("dispatchTouchEvent", MotionEvent.class);
@@ -189,9 +241,122 @@ final class EditorKits {
         });
     }
 
-    /** Puts the kits frame into the current template's frame layer, once. */
+    private static boolean inEditor(View view) {
+        for (ViewParent p = view.getParent(); p != null; p = p.getParent()) {
+            if (p.getClass().getName().endsWith("CombineEditView")) return true;
+        }
+        return false;
+    }
+
+    private static void retryTemplateAttach(View template, int attempt) {
+        if (template == null || !template.isAttachedToWindow()) return;
+        if (!TEMPLATE_IN_EDITOR.containsKey(template)) {
+            if (!inEditor(template)) {
+                if (attempt < 8) template.postDelayed(() -> retryTemplateAttach(template, attempt + 1), 250L);
+                return;
+            }
+            TEMPLATE_IN_EDITOR.put(template, Boolean.TRUE);
+        }
+        if (attachToTemplate(template)) return;
+        if (attempt < 24) template.postDelayed(() -> retryTemplateAttach(template, attempt + 1), 250L);
+    }
+
+    private static boolean attachToTemplate(View template) {
+        try {
+            Object clockLayerObj = callNoArg(template, "getClockLayer", templateGetClockLayer, m -> templateGetClockLayer = m);
+            if (!(clockLayerObj instanceof FrameLayout)) return false;
+            FrameLayout clockLayer = (FrameLayout) clockLayerObj;
+            View miuiClock = getMiuiClockView(clockLayer);
+            if (miuiClock == null) return false;
+            if (!CLOCK_INIT_LISTENER_SET.containsKey(clockLayer)) {
+                CLOCK_INIT_LISTENER_SET.put(clockLayer, Boolean.TRUE);
+                try {
+                    Method addInit = clockAddInitListener;
+                    if (addInit == null) {
+                        addInit = clockLayer.getClass().getMethod("addMiuiClockViewInitListener", Runnable.class);
+                        addInit.setAccessible(true);
+                        clockAddInitListener = addInit;
+                    }
+                    addInit.invoke(clockLayer, (Runnable) () -> template.post(() -> retryTemplateAttach(template, 0)));
+                } catch (Throwable ignored) { }
+            }
+            // If legacy fallback already placed a Frame on this template's overlay layer, avoid duplicates.
+            View existing = template.findViewWithTag(TAG);
+            Frame frame;
+            if (existing instanceof Frame && existing.getParent() == clockLayer) {
+                frame = (Frame) existing;
+            } else {
+                if (existing instanceof Frame && existing.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) existing.getParent()).removeView(existing);
+                }
+                frame = new Frame(clockLayer.getContext(), clockLayer);
+                frame.setTag(TAG);
+                clockLayer.addView(frame, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                frame.rebuild();
+            }
+            frame.bindClockView(miuiClock);
+            frame.place();
+            if (!tipShown && frame.getHeight() > 0) {
+                tipShown = true;
+                frame.post(frame::tip);
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static View getMiuiClockView(View clockLayer) {
+        Object v = callNoArg(clockLayer, "getMiuiClockView", clockGetMiuiClockView, m -> clockGetMiuiClockView = m);
+        return v instanceof View ? (View) v : null;
+    }
+
+    private static Object callNoArg(Object target, String name, Method cached, java.util.function.Consumer<Method> cache) {
+        if (target == null) return null;
+        try {
+            Method m = cached;
+            if (m == null || !m.getDeclaringClass().isInstance(target)) {
+                m = findMethod(target.getClass(), name);
+                if (m == null) return null;
+                cache.accept(m);
+            }
+            return m.invoke(target);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Method findMethod(Class<?> type, String name) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+            try {
+                Method m = c.getDeclaredMethod(name);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) { }
+        }
+        return null;
+    }
+
+    private static int offsetTop(View child, View ancestor) {
+        int top = 0;
+        View cur = child;
+        while (cur != null && cur != ancestor) {
+            top += cur.getTop();
+            ViewParent p = cur.getParent();
+            cur = p instanceof View ? (View) p : null;
+        }
+        return top;
+    }
+
+    /** Puts the kits frame into the current template's overlay layer if BaseTemplateView didn't attach one. */
     private static void ensure(View root) {
         if (root == null) return;
+        if (root.findViewWithTag(TAG) instanceof Frame) {
+            Frame existing = (Frame) root.findViewWithTag(TAG);
+            existing.place();
+            return;
+        }
         Context context = root.getContext();
         resolveIds(context.getResources());
         if (idOverlayLayer <= 0) return;
@@ -224,20 +389,20 @@ final class EditorKits {
         int before = edits;
         SAVER.execute(() -> {
             Bundle out;
-            try { out = app.getContentResolver().call(PROVIDER, KitsProvider.LOAD, null, null); } catch (Throwable t) { out = null; }
+            try { out = app.getContentResolver().call(providerUri(), KitsProvider.LOAD, null, null); } catch (Throwable t) { out = null; }
             if (out == null || !out.getBoolean("loaded")) return;
             List<String> list = new ArrayList<>();
             String text = out.getString("order", "");
             if (text != null) {
                 for (String raw : text.split(",")) {
                     String id = raw.trim();
-                    if (LockKits.known(id) && !list.contains(id)) list.add(id);
+                    if (LockKits.isKitSupported(app, id) && !list.contains(id)) list.add(id);
                 }
             }
             int y = Math.max(0, Math.min(900, out.getInt("y", 0)));
             LockKits.Grid grid = LockKits.Grid.read(out.getString("grid"));
             boolean square = out.getBoolean("square", LockKits.square);
-            MAIN.post(() -> {
+            mainHandler().post(() -> {
                 if (edits != before) return;
                 Frame frame = current.get();
                 if (frame != null && (frame.dragging || Frame.tracking == frame)) {
@@ -266,26 +431,35 @@ final class EditorKits {
         String grid = LockKits.grid.name();
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         SAVER.execute(() -> {
-            boolean onAod = Features.flag(Features.AOD_KITS_ON_AOD, false);
-            boolean hideNotif = Features.flag(Features.AOD_KITS_HIDE_NOTIF, false);
+            boolean saved = false;
+            boolean onAod = false;
+            boolean hideNotif = false;
             try {
                 Bundle extras = new Bundle();
                 extras.putString("order", text);
                 extras.putString("grid", grid);
                 // The place only when it was changed here, so a stale copy never overwrites it.
                 if (withY) extras.putInt("y", y);
-                Bundle out = app.getContentResolver().call(PROVIDER, KitsProvider.SAVE, null, extras);
+                Bundle out = app.getContentResolver().call(providerUri(), KitsProvider.SAVE, null, extras);
                 if (out != null && out.getBoolean("saved")) {
-                    onAod = out.getBoolean("on_aod", onAod);
-                    hideNotif = out.getBoolean("hide_notif", hideNotif);
+                    saved = true;
+                    onAod = out.getBoolean("on_aod", Features.flag(Features.AOD_KITS_ON_AOD, false));
+                    hideNotif = out.getBoolean("hide_notif", Features.flag(Features.AOD_KITS_HIDE_NOTIF, false));
                 }
             } catch (Throwable ignored) { }
-            try {
-                Intent tell = new Intent(AodOverlay.ACTION_KITS).setPackage("com.android.systemui")
-                        .putExtra("order", text).putExtra("grid", grid).putExtra("on_aod", onAod).putExtra("hide_notif", hideNotif);
-                if (withY) tell.putExtra("y", y);
-                app.sendBroadcast(tell);
-            } catch (Throwable ignored) { }
+            for (String targetPkg : new String[] {"com.android.systemui", "com.miui.aod"}) {
+                try {
+                    Intent tell = new Intent(AodOverlay.ACTION_KITS).setPackage(targetPkg)
+                            .putExtra("order", text).putExtra("grid", grid);
+                    // Only include on_aod/hide_notif when KitsProvider.SAVE succeeded so stale
+                    // :keyguardeditor prefs never clobber live choices made in KitsActivity.
+                    if (saved) {
+                        tell.putExtra("on_aod", onAod).putExtra("hide_notif", hideNotif);
+                    }
+                    if (withY) tell.putExtra("y", y);
+                    app.sendBroadcast(tell);
+                } catch (Throwable ignored) { }
+            }
         });
     }
 
@@ -309,9 +483,14 @@ final class EditorKits {
         private final Runnable longPress = this::startDrag;
         private Runnable reloadTask;
         private WeakReference<View> timeFrameRef = new WeakReference<>(null);
+        private WeakReference<View> miuiClockRef = new WeakReference<>(null);
         private WeakReference<TextView> activeTip = new WeakReference<>(null);
         private Dialog activeSheet;
+        private WeakReference<ViewTreeObserver> watchedVto = new WeakReference<>(null);
         private boolean watchRegistered;
+        private final View.OnLayoutChangeListener clockRelayout = (v, l, t, r, b, ol, ot, or, ob) -> {
+            if (t != ot || b != ob) post(this::place);
+        };
 
         Frame(Context context, FrameLayout layer) {
             super(context);
@@ -335,11 +514,20 @@ final class EditorKits {
             postDelayed(reloadTask, 600);
         }
 
+        void bindClockView(View miuiClock) {
+            View prev = miuiClockRef.get();
+            if (prev == miuiClock) return;
+            if (prev != null) prev.removeOnLayoutChangeListener(clockRelayout);
+            miuiClockRef = new WeakReference<>(miuiClock);
+            if (miuiClock != null) miuiClock.addOnLayoutChangeListener(clockRelayout);
+        }
+
         private View timeFrame() {
             View v = timeFrameRef.get();
             if (v != null && v.isAttachedToWindow()) return v;
             if (idTimeFrame <= 0) return null;
             v = layer.findViewById(idTimeFrame);
+            if (v == null && layer.getRootView() != null) v = layer.getRootView().findViewById(idTimeFrame);
             timeFrameRef = new WeakReference<>(v);
             return v;
         }
@@ -367,6 +555,7 @@ final class EditorKits {
                 ViewTreeObserver vto = getViewTreeObserver();
                 if (vto.isAlive()) {
                     vto.addOnPreDrawListener(watch);
+                    watchedVto = new WeakReference<>(vto);
                     watchRegistered = true;
                 }
             }
@@ -375,11 +564,14 @@ final class EditorKits {
         @Override
         protected void onDetachedFromWindow() {
             if (watchRegistered) {
-                ViewTreeObserver vto = getViewTreeObserver();
-                if (vto.isAlive()) vto.removeOnPreDrawListener(watch);
+                ViewTreeObserver oldVto = watchedVto.get();
+                if (oldVto != null && oldVto.isAlive()) oldVto.removeOnPreDrawListener(watch);
+                ViewTreeObserver curVto = getViewTreeObserver();
+                if (curVto != null && curVto != oldVto && curVto.isAlive()) curVto.removeOnPreDrawListener(watch);
+                watchedVto = new WeakReference<>(null);
                 watchRegistered = false;
             }
-            MAIN.removeCallbacks(longPress);
+            mainHandler().removeCallbacks(longPress);
             if (reloadTask != null) {
                 removeCallbacks(reloadTask);
                 reloadTask = null;
@@ -398,6 +590,9 @@ final class EditorKits {
                 layer.removeView(tip);
             }
             activeTip = new WeakReference<>(null);
+            View prevClock = miuiClockRef.get();
+            if (prevClock != null) prevClock.removeOnLayoutChangeListener(clockRelayout);
+            miuiClockRef = new WeakReference<>(null);
             if (current.get() == this) current = new WeakReference<>(null);
             super.onDetachedFromWindow();
         }
@@ -445,14 +640,55 @@ final class EditorKits {
             return g;
         }
 
-        /** The top for "right under the clock": below the clock's own frames. */
+        /** The top for "right under the clock": uses MiuiClockView bottom plus legacy frame fallback. */
         private int autoTop() {
+            int pad = Math.round(12 * density * scale);
             int bottom = 0;
+            View clock = miuiClockRef.get();
+            if (clock == null) clock = getMiuiClockView(layer);
+            if (clock != null && clock.getHeight() > 0) {
+                int baseOffset = offsetTop(clock, layer);
+                int notifBottom = readNotifClockBottom(clock);
+                if (notifBottom > 0) bottom = Math.max(bottom, baseOffset + notifBottom);
+                int childBottom = visibleContentBottom(clock, this);
+                if (childBottom > 0) bottom = Math.max(bottom, baseOffset + childBottom + pad);
+                if (bottom == 0) bottom = baseOffset + Math.round(clock.getHeight() * 0.36f);
+            }
             bottom = maxVisibleBottom(bottom, idTimeFrame);
             bottom = maxVisibleBottom(bottom, idSigFrame);
             bottom = maxVisibleBottom(bottom, idTextFrame);
             if (bottom == 0) bottom = Math.round(layer.getHeight() * 0.32f);
             return bottom + Math.round(8 * density * scale);
+        }
+
+        private static int readNotifClockBottom(View clock) {
+            Object v = callNoArg(clock, "getNotificationClockBottom", miuiClockNotifBottom, m -> miuiClockNotifBottom = m);
+            if (v instanceof Integer && (Integer) v > 0 && (Integer) v < clock.getHeight() * 0.75f) {
+                return (Integer) v;
+            }
+            return -1;
+        }
+
+        private static int visibleContentBottom(View root, View exclude) {
+            if (root == null || root == exclude || root.getVisibility() != VISIBLE || root.getAlpha() <= 0.02f) return -1;
+            int maxBottom = -1;
+            int rootH = root.getHeight();
+            if (root instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) root;
+                for (int i = 0; i < g.getChildCount(); i++) {
+                    View c = g.getChildAt(i);
+                    if (c == exclude || c.getVisibility() != VISIBLE || c.getAlpha() <= 0.02f) continue;
+                    int h = c.getHeight();
+                    if (h <= 0) continue;
+                    if (c instanceof ViewGroup && h > rootH * 0.7f) {
+                        int sub = visibleContentBottom(c, exclude);
+                        if (sub > 0) maxBottom = Math.max(maxBottom, c.getTop() + sub);
+                    } else if (h <= rootH * 0.7f) {
+                        maxBottom = Math.max(maxBottom, c.getBottom());
+                    }
+                }
+            }
+            return maxBottom;
         }
 
         private int maxVisibleBottom(int currentMax, int id) {
@@ -473,9 +709,7 @@ final class EditorKits {
             if (!(getLayoutParams() instanceof LayoutParams)) return;
             int[] side = sides();
             int auto = autoTop();
-            int top = chosenY > 0 ? Math.max(auto, Math.round(layer.getHeight() * Math.min(900, chosenY) / 1000f)) : auto;
-            // Same limit as on the lock screen: the kits end above the bottom tenth.
-            if (getHeight() > 0) top = Math.max(auto, Math.min(top, Math.round(layer.getHeight() * 0.9f) - getHeight()));
+            int top = AodOverlay.computeKitsTop(layer.getHeight(), auto, getHeight(), chosenY);
             LayoutParams lp = (LayoutParams) getLayoutParams();
             int width = Math.max(0, side[1] - side[0]);
             if (lp.leftMargin != side[0] || lp.topMargin != top || lp.width != width) {
@@ -611,7 +845,7 @@ final class EditorKits {
         }
 
         void cancelTouch() {
-            MAIN.removeCallbacks(longPress);
+            mainHandler().removeCallbacks(longPress);
             if (tracking == this) tracking = null;
             if (dragging) {
                 dragging = false;
@@ -642,8 +876,8 @@ final class EditorKits {
                     float[] p = local(e);
                     removeAt = indexAt(p[0], p[1], true);
                     dragAt = indexAt(p[0], p[1], false);
-                    MAIN.removeCallbacks(longPress);
-                    MAIN.postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
+                    mainHandler().removeCallbacks(longPress);
+                    mainHandler().postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
                     break;
                 }
                 case MotionEvent.ACTION_MOVE: {
@@ -652,13 +886,13 @@ final class EditorKits {
                     if (!dragging) {
                         if (Math.abs(dx) > slop || Math.abs(dy) > slop) {
                             moved = true;
-                            MAIN.removeCallbacks(longPress);
+                            mainHandler().removeCallbacks(longPress);
                         }
                         break;
                     }
                     if (!(getLayoutParams() instanceof LayoutParams)) break;
                     LayoutParams lp = (LayoutParams) getLayoutParams();
-                    float min = autoTop() - lp.topMargin;
+                    float min = Math.round(layer.getHeight() * 0.06f) - lp.topMargin;
                     float max = Math.max(min, layer.getHeight() * 0.9f - getHeight() - lp.topMargin);
                     setTranslationY(Math.max(min, Math.min(max, startTy + dy)));
                     // Sideways: the held kit takes the place of the kit under the finger.
@@ -676,7 +910,7 @@ final class EditorKits {
                 }
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL: {
-                    MAIN.removeCallbacks(longPress);
+                    mainHandler().removeCallbacks(longPress);
                     if (tracking == this) tracking = null;
                     boolean up = e.getActionMasked() == MotionEvent.ACTION_UP;
                     if (dragging) {
@@ -712,7 +946,9 @@ final class EditorKits {
                 LayoutParams lp = (LayoutParams) getLayoutParams();
                 int top = Math.round(lp.topMargin + getTranslationY());
                 int auto = autoTop();
-                chosenY = top <= auto + 4 * density ? 0 : Math.min(900, Math.round(top * 1000f / Math.max(1, layer.getHeight())));
+                chosenY = Math.abs(top - auto) <= Math.round(6 * density)
+                        ? 0
+                        : Math.max(60, Math.min(900, Math.round(top * 1000f / Math.max(1, layer.getHeight()))));
             }
             setTranslationY(0);
             dragging = false;
@@ -780,13 +1016,11 @@ final class EditorKits {
             title.setTextColor(Color.WHITE);
             title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
             head.addView(title, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
-            TextView close = new TextView(context);
-            close.setText("✕");
-            close.setTextColor(Color.WHITE);
-            close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-            close.setPadding(Math.round(8 * dp), 0, Math.round(4 * dp), 0);
+            View close = new CloseGlyphView(context, dp);
+            close.setContentDescription("Close");
             close.setOnClickListener(v -> dialog.dismiss());
-            head.addView(close, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END | Gravity.CENTER_VERTICAL));
+            int closeSize = Math.round(28 * dp);
+            head.addView(close, new FrameLayout.LayoutParams(closeSize, closeSize, Gravity.END | Gravity.CENTER_VERTICAL));
             LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             hp.bottomMargin = Math.round(8 * dp);
             box.addView(head, hp);
@@ -812,7 +1046,7 @@ final class EditorKits {
             List<String> ids = new ArrayList<>();
             LinearLayout row = null;
             int inRow = 0;
-            for (String id : LockKits.EDITOR_CATALOG) {
+            for (String id : LockKits.availableEditorKits(context)) {
                 boolean wide = LockKits.wide(id);
                 int per = wide ? 2 : 4;
                 if (row == null || inRow >= per || (wide && row.getTag() == null) || (!wide && Boolean.TRUE.equals(row.getTag()))) {
@@ -902,6 +1136,29 @@ final class EditorKits {
                 default: return new String[] {"Long-press a kit, then drag up or down to place the kits. Drag sideways to reorder.",
                         "Add kit", "This kit is already added", "No space left, remove a kit first"};
             }
+        }
+    }
+
+    /** Crisp vector close (X) icon button with zero emoji/dingbat characters. */
+    private static final class CloseGlyphView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final float inset;
+
+        CloseGlyphView(Context context, float dp) {
+            super(context);
+            paint.setColor(Color.WHITE);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1.5f, 1.8f * dp));
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            inset = 7f * dp;
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth(), h = getHeight();
+            if (w <= inset * 2 || h <= inset * 2) return;
+            canvas.drawLine(inset, inset, w - inset, h - inset, paint);
+            canvas.drawLine(w - inset, inset, inset, h - inset, paint);
         }
     }
 }

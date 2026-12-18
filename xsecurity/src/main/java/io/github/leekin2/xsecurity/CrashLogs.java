@@ -78,14 +78,14 @@ final class CrashLogs {
         });
     }
 
-    /** Title, summary, user, system, boot, empty, gone, copy. */
+    /** Title, summary, user, system, boot, empty, gone, copy, copied. */
     private static String[] words() {
         switch (java.util.Locale.getDefault().getLanguage()) {
-            case "tr": return new String[] {"Çökme kayıtları", "Sistemin tuttuğu çökme raporları", "Kullanıcı uygulaması çökmeleri", "Sistem uygulaması çökmeleri", "Sistem ve açılış çökmeleri", "Çökme kaydı yok", "Bu kayıt artık yok.", "Kopyala"};
-            case "ru": return new String[] {"Журналы сбоев", "Отчёты о сбоях, которые хранит система", "Сбои пользовательских приложений", "Сбои системных приложений", "Сбои системы и загрузки", "Нет журналов сбоев", "Этот журнал больше недоступен.", "Копировать"};
-            case "es": return new String[] {"Registros de fallos", "Informes de fallos que guarda el sistema", "Fallos de apps de usuario", "Fallos de apps del sistema", "Fallos del sistema y del arranque", "No hay registros", "Este registro ya no existe.", "Copiar"};
-            case "zh": return new String[] {"崩溃日志", "系统保存的崩溃报告", "用户应用崩溃", "系统应用崩溃", "系统与启动崩溃", "没有崩溃日志", "该日志已不存在。", "复制"};
-            default: return new String[] {"Crash logs", "Crash reports kept by the system", "User app crashes", "System app crashes", "System and boot crashes", "No crash logs", "This log is no longer available.", "Copy"};
+            case "tr": return new String[] {"Çökme kayıtları", "Sistemin tuttuğu çökme raporları", "Kullanıcı uygulaması çökmeleri", "Sistem uygulaması çökmeleri", "Sistem ve açılış çökmeleri", "Çökme kaydı yok", "Bu kayıt artık yok.", "Kopyala", "Kopyalandı"};
+            case "ru": return new String[] {"Журналы сбоев", "Отчёты о сбоях, которые хранит система", "Сбои пользовательских приложений", "Сбои системных приложений", "Сбои системы и загрузки", "Нет журналов сбоев", "Этот журнал больше недоступен.", "Копировать", "Скопировано"};
+            case "es": return new String[] {"Registros de fallos", "Informes de fallos que guarda el sistema", "Fallos de apps de usuario", "Fallos de apps del sistema", "Fallos del sistema y del arranque", "No hay registros", "Este registro ya no existe.", "Copiar", "Copiado"};
+            case "zh": return new String[] {"崩溃日志", "系统保存的崩溃报告", "用户应用崩溃", "系统应用崩溃", "系统与启动崩溃", "没有崩溃日志", "该日志已不存在。", "复制", "已复制"};
+            default: return new String[] {"Crash logs", "Crash reports kept by the system", "User app crashes", "System app crashes", "System and boot crashes", "No crash logs", "This log is no longer available.", "Copy", "Copied"};
         }
     }
 
@@ -96,11 +96,20 @@ final class CrashLogs {
         Entry(String tag, long time, String head) { this.tag = tag; this.time = time; this.head = head; }
     }
 
-    private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
+    private static volatile android.os.Handler mainHandler;
+
+    private static android.os.Handler mainHandler() {
+        android.os.Handler h = mainHandler;
+        if (h == null) {
+            h = new android.os.Handler(android.os.Looper.getMainLooper());
+            mainHandler = h;
+        }
+        return h;
+    }
 
     /** Runs on the main thread; a closed page or a failing dialog must not crash Security. */
     private static void onMain(Runnable r) {
-        MAIN.post(() -> {
+        mainHandler().post(() -> {
             try {
                 if (r != null) r.run();
             } catch (Throwable ignored) {
@@ -166,10 +175,20 @@ final class CrashLogs {
 
     /** "Process: com.foo" or "Package: com.foo" from the report header, else the tag. */
     private static String who(Entry e) {
-        for (String line : e.head.split("\n")) {
-            if (line.startsWith("Process: ") || line.startsWith("Package: ")) return line.substring(9).split(" ")[0];
+        return who(e.head, e.tag);
+    }
+
+    static String who(String head, String tag) {
+        if (head != null) {
+            for (String raw : head.split("\n")) {
+                String line = raw.trim();
+                if (line.startsWith("Process: ") || line.startsWith("Package: ")) {
+                    String rest = line.substring(9).trim();
+                    if (!rest.isEmpty()) return rest.split("\\s+")[0];
+                }
+            }
         }
-        return e.tag;
+        return tag;
     }
 
     private static void list(Context ctx, String title, List<Entry> entries) {
@@ -195,10 +214,12 @@ final class CrashLogs {
     }
 
     private static void show(Context ctx, Entry entry) {
+        Context app = ctx.getApplicationContext();
+        java.lang.ref.WeakReference<Context> ctxRef = new java.lang.ref.WeakReference<>(ctx);
         new Thread(() -> {
             String body = null;
             try {
-                DropBoxManager box = ctx.getSystemService(DropBoxManager.class);
+                DropBoxManager box = app.getSystemService(DropBoxManager.class);
                 if (box != null) {
                     try (DropBoxManager.Entry e = box.getNextEntry(entry.tag, entry.time - 1)) {
                         if (e != null && e.getTimeMillis() == entry.time) body = e.getText(256 * 1024);
@@ -207,7 +228,10 @@ final class CrashLogs {
             } catch (Throwable ignored) {
             }
             String found = body;
-            onMain(() -> showBody(ctx, entry, found));
+            onMain(() -> {
+                Context target = ctxRef.get();
+                if (alive(target)) showBody(target, entry, found);
+            });
         }, "XSecurity crash log").start();
     }
 
@@ -239,7 +263,7 @@ final class CrashLogs {
                             extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
                             clip.getDescription().setExtras(extras);
                             cm.setPrimaryClip(clip);
-                            Toast.makeText(ctx, "✓", Toast.LENGTH_SHORT).show();
+                            Toast.makeText(ctx, w[8], Toast.LENGTH_SHORT).show();
                         }
                     } catch (Throwable ignored) {
                     }

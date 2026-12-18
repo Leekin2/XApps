@@ -26,13 +26,15 @@ final class ToolboxHooks {
             new Tool("sim_lock_setting_title", "sp_icon_sim_protect", ACT + "miui.intent.action.SIM_LOCK_CHOOSE;end", null),
             new Tool("sp_power_off_password_title", "sp_icon_power_off_password", ACT + "miui.intent.action.SHUT_DOWN_PASSWORD_ACTIVITY;end", null),
             new Tool("videobox_settings_title", "ic_video_box_n", ACT + "com.miui.gamebooster.action.VIDEOBOX_SETTINGS_ALL;end", null),
+            new Tool("prem_optimization_title", "ic_privacy_protect_n", ACT + "miui.intent.action.PERM_OPTIMIZE_ACTIVITY;end", null),
             new Tool("privacy_risk_detection_title", "ic_privacy_protect_n",
                     "#Intent;component=com.miui.securitycenter/com.miui.permcenter.detection.PrivacyRiskDetectionActivity;end", null),
             new Tool("privacy_thumbnail_blur_title", "icon_clean_lockscreen",
                     "#Intent;component=com.miui.securitycenter/com.miui.permcenter.privacyblur.PrivacyThumbnailBlurSettings;end", null),
             new Tool("beauty_fc_assistant", "ic_special_perm_camera",
                     "#Intent;component=com.miui.securitycenter/com.miui.gamebooster.beauty.BeautySettingsActivity;end", null),
-            new Tool("app_predict_setting_title", "app_predict_dialog_icon", ACT + "miui.intent.action.APP_PREDICT_GUIDE_DIALOG_ALWAYS;end", null),
+            new Tool("app_predict_setting_title", "app_predict_dialog_icon",
+                    ACT + "miui.intent.action.APP_PREDICT_GUIDE_DIALOG_ALWAYS;package=com.miui.securitycenter;end", null),
     };
     private static final Tool[] CLEAN_MORE = {
             new Tool("card_main_facebookclean_title", "ic_facebook_clean_n", ACT + "miui.intent.action.GARBAGE_DEEPCLEAN_FACEBOOK;end", "com.facebook.katana"),
@@ -108,8 +110,16 @@ final class ToolboxHooks {
         methods.addAll(targets.usingStrings(name + "_v3_list", "java.util.List", strings));
         for (Method method : methods) {
             if (!Modifier.isStatic(method.getModifiers())) continue;
-            hooks.install(method, chain -> complete(chain.proceed(), currentApplication(), name,
-                    create, action, statKey, more, at, drop));
+            hooks.install(method, chain -> {
+                Object orig = chain.proceed();
+                try {
+                    return complete(orig, currentApplication(), name,
+                            create, action, statKey, more, at, drop);
+                } catch (Throwable failure) {
+                    hooks.error("toolbox " + name + " failed; stock list kept", failure);
+                    return orig;
+                }
+            });
             hooks.deoptimizeReported(method);
             count++;
         }
@@ -138,25 +148,52 @@ final class ToolboxHooks {
             if (act instanceof String s) existingActions.add(s);
         }
         java.util.ArrayList<Object> added = new java.util.ArrayList<>();
+        boolean hasTelephony = Features.allowTelephony(app);
         int skipped = 0;
         for (Tool tool : more) {
             if (tool == MOTION ? !Features.enabled(Features.CAR_SICKNESS) : !Features.enabled(Features.TOOLBOX)) continue;
+            if (requiresTelephony(tool.title()) && !hasTelephony) continue;
             if (existingActions.contains(tool.intent())) continue;
             if (tool.needsPackage() != null && !installed(app, tool.needsPackage())) continue;
-            Intent destination = Intent.parseUri(tool.intent(), 0);
-            if (destination.resolveActivity(app.getPackageManager()) == null) { skipped++; continue; }
+            Intent destination;
+            try {
+                destination = parseToolIntent(tool.intent());
+            } catch (java.net.URISyntaxException malformed) {
+                skipped++;
+                continue;
+            }
+            if (destination == null || destination.resolveActivity(app.getPackageManager()) == null) {
+                if (!isOptionalCleanTool(tool.title())) skipped++;
+                continue;
+            }
             int title = app.getResources().getIdentifier(tool.title(), "string", app.getPackageName());
             int icon = app.getResources().getIdentifier(tool.icon(), "drawable", app.getPackageName());
             if (icon == 0) icon = android.R.drawable.ic_menu_manage;
             Object entry = create.newInstance(title == 0 ? fallbackTitle(tool.title()) : app.getString(title), null, icon, tool.intent());
-            statKey.invoke(entry, "xsecurity_" + tool.icon());
+            statKey.invoke(entry, statKeyFor(tool.title(), tool.icon()));
             added.add(entry);
             existingActions.add(tool.intent());
         }
         int index = at < 0 ? Math.max(0, list.size() - 1) : Math.min(at, list.size());
         list.addAll(index, added);
-        if (reported.add(name)) hooks.info(name + ": added=" + added.size() + "; unavailable activities=" + skipped);
+        if (reported.add(name)) {
+            hooks.info(skipped > 0
+                    ? name + ": added=" + added.size() + "; unavailable activities=" + skipped
+                    : name + ": added=" + added.size());
+        }
         return list.equals(result) ? result : list;
+    }
+
+    /** Toolbox shortcuts that require cellular/SIM hardware (omitted on Wi-Fi-only tablets). */
+    static boolean requiresTelephony(String titleKey) {
+        return "sim_lock_setting_title".equals(titleKey)
+                || "activity_title_networkassistants".equals(titleKey);
+    }
+
+    /** Optional app-specific CleanMaster deep-clean entries absent from tablet CleanMaster builds. */
+    static boolean isOptionalCleanTool(String titleKey) {
+        return "card_main_facebookclean_title".equals(titleKey)
+                || "card_main_whatsappclean_title".equals(titleKey);
     }
 
     private record CardChange(Object card, Object oldList, Object newList) { }
@@ -182,33 +219,37 @@ final class ToolboxHooks {
                 boolean full = Features.enabled(Features.TOOLBOX);
                 if (!full && !Features.enabled(Features.CAR_SICKNESS)) return result;
                 java.util.ArrayList<CardChange> changes = new java.util.ArrayList<>();
-                for (Object card : cards) {
-                    if (!model.isInstance(card)) continue;
-                    int kind = cachedCategory(context, (String) getTitle.invoke(card));
-                    if (kind < 0 || (!full && kind != 0)) continue;
-                    Object before = entries.get(card);
-                    Tool[] extra = switch (kind) {
-                        case 0 -> tools;
-                        case 1 -> CLEAN_MORE;
-                        case 2 -> APPS_MORE;
-                        case 3 -> BATTERY_MORE;
-                        default -> throw new IllegalStateException("Unknown Toolbox category");
-                    };
-                    Object after = complete(before == null ? java.util.List.of() : before, context,
-                            "toolbox_cached_group_" + kind, create, action, statKey, extra,
-                            kind == 1 ? -1 : 1, kind == 0 && full ? "HB_MAIN_ACTIVITY" : null);
-                    if (after != before) changes.add(new CardChange(card, before, after));
-                }
                 try {
-                    for (CardChange change : changes) entries.set(change.card(), change.newList());
-                } catch (ReflectiveOperationException | RuntimeException failure) {
-                    for (CardChange change : changes) {
-                        try { entries.set(change.card(), change.oldList()); }
-                        catch (ReflectiveOperationException | RuntimeException rollback) { failure.addSuppressed(rollback); }
+                    for (Object card : cards) {
+                        if (!model.isInstance(card)) continue;
+                        int kind = cachedCategory(context, (String) getTitle.invoke(card));
+                        if (kind < 0 || (!full && kind != 0)) continue;
+                        Object before = entries.get(card);
+                        Tool[] extra = switch (kind) {
+                            case 0 -> tools;
+                            case 1 -> CLEAN_MORE;
+                            case 2 -> APPS_MORE;
+                            case 3 -> BATTERY_MORE;
+                            default -> throw new IllegalStateException("Unknown Toolbox category");
+                        };
+                        Object after = complete(before == null ? java.util.List.of() : before, context,
+                                "toolbox_cached_group_" + kind, create, action, statKey, extra,
+                                kind == 1 ? -1 : 1, kind == 0 && full ? "HB_MAIN_ACTIVITY" : null);
+                        if (after != before) changes.add(new CardChange(card, before, after));
                     }
-                    throw failure;
+                    try {
+                        for (CardChange change : changes) entries.set(change.card(), change.newList());
+                    } catch (ReflectiveOperationException | RuntimeException failure) {
+                        for (CardChange change : changes) {
+                            try { entries.set(change.card(), change.oldList()); }
+                            catch (ReflectiveOperationException | RuntimeException rollback) { failure.addSuppressed(rollback); }
+                        }
+                        throw failure;
+                    }
+                    if (reported.add("cached_cards")) hooks.info("toolbox cached cards: updated categories=" + changes.size());
+                } catch (Throwable failure) {
+                    hooks.error("toolbox cached cards failed; stock cards kept", failure);
                 }
-                if (reported.add("cached_cards")) hooks.info("toolbox cached cards: updated categories=" + changes.size());
                 return result;
             });
             hooks.deoptimizeReported(method);
@@ -225,6 +266,11 @@ final class ToolboxHooks {
             if (resource != 0 && title.equals(context.getString(resource))) return index;
         }
         // Server labels can differ from the local resource. Leave family/recent/custom groups intact.
+        return cachedCategoryLabel(title);
+    }
+
+    static int cachedCategoryLabel(String title) {
+        if (title == null) return -1;
         return switch (title.trim().toLowerCase(Locale.ROOT)) {
             case "tools", "araçlar", "工具", "инструменты", "herramientas" -> 0;
             case "cleaner", "temizleyici", "temizleme", "清理", "очистка", "limpiador" -> 1;
@@ -234,7 +280,7 @@ final class ToolboxHooks {
         };
     }
 
-    private static String fallbackTitle(String key) {
+    static String fallbackTitle(String key) {
         boolean tr = "tr".equals(Locale.getDefault().getLanguage());
         return switch (key) {
             case "activity_title_networkassistants" -> tr ? "Veri kullanımı" : "Data usage";
@@ -243,6 +289,7 @@ final class ToolboxHooks {
             case "sim_lock_setting_title" -> tr ? "SIM koruması" : "SIM protection";
             case "sp_power_off_password_title" -> tr ? "Kapatma parolası" : "Power-off password";
             case "videobox_settings_title" -> tr ? "Video araç kutusu" : "Video toolbox";
+            case "prem_optimization_title" -> tr ? "İzin optimizasyonu" : "Permission optimization";
             case "privacy_risk_detection_title" -> tr ? "Gizlilik taraması" : "Privacy scan";
             case "privacy_thumbnail_blur_title" -> tr ? "Son uygulamaları bulanıklaştır" : "Blur app previews";
             case "beauty_fc_assistant" -> tr ? "Görüntülü arama efektleri" : "Video call effects";
@@ -260,6 +307,28 @@ final class ToolboxHooks {
             case "car_sickness_title" -> tr ? "Araç tutması rahatlatma" : "Motion sickness relief";
             default -> throw new IllegalArgumentException("Unknown Toolbox title");
         };
+    }
+
+    static String statKeyFor(String titleKey, String iconName) {
+        if ("prem_optimization_title".equals(titleKey)) return "phone_manage_perm_optimize";
+        return "xsecurity_" + iconName;
+    }
+
+    static String appPredictIntentUri() {
+        return ACT + "miui.intent.action.APP_PREDICT_GUIDE_DIALOG_ALWAYS;package=com.miui.securitycenter;end";
+    }
+
+    static String permOptimizeIntentUri() {
+        return ACT + "miui.intent.action.PERM_OPTIMIZE_ACTIVITY;end";
+    }
+
+    /** Bare {@code #Intent;...;end} URIs require flag 0; {@code intent:} URIs require {@link Intent#URI_INTENT_SCHEME}. */
+    static int parseUriFlags(String uri) {
+        return uri != null && uri.startsWith("intent:") ? Intent.URI_INTENT_SCHEME : 0;
+    }
+
+    static Intent parseToolIntent(String uri) throws java.net.URISyntaxException {
+        return Intent.parseUri(uri, parseUriFlags(uri));
     }
 
     private static boolean installed(Context context, String pkg) {

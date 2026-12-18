@@ -231,6 +231,22 @@ import org.luckypray.dexkit.result.UsingFieldData;
 
 public final class PhotosEngine implements Runnable, DialogInterface.OnClickListener, View.OnLayoutChangeListener, View.OnClickListener, OnBackInvokedCallback, Function, InvocationHandler, View.OnTouchListener, PopupMenu.OnMenuItemClickListener, ValueAnimator.AnimatorUpdateListener, MediaPlayer.OnPreparedListener, MediaPlayer.OnCompletionListener, MediaPlayer.OnInfoListener, ViewTreeObserver.OnPreDrawListener, XposedInterface.Hooker, Supplier, View.OnLongClickListener, Thread.UncaughtExceptionHandler, AdapterView.OnItemClickListener, Consumer, View.OnApplyWindowInsetsListener, View.OnScrollChangeListener, Comparator, ViewTreeObserver.OnScrollChangedListener, ViewTreeObserver.OnGlobalLayoutListener, SharedPreferences.OnSharedPreferenceChangeListener {
     private final int k;
+    private static volatile Handler sMainHandler;
+    private static final Object SYMS_LOCK = new Object();
+
+    private static Handler mainHandler() {
+        Handler h = sMainHandler;
+        if (h == null) {
+            synchronized (PhotosEngine.class) {
+                h = sMainHandler;
+                if (h == null) {
+                    h = new Handler(Looper.getMainLooper());
+                    sMainHandler = h;
+                }
+            }
+        }
+        return h;
+    }
 
     public PhotosEngine(int r3) {
         this.k = r3;
@@ -244,13 +260,33 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
             return;
         }
         PhotosState.initialized = true;
-        xposedInterface.hook(f1516(Class.forName("android.widget.TextView"), "onAttachedToWindow", new Class[0])).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).setId("xgoogle.photos.profile.attach.v2").intercept(new PhotosEngine(50));
         PhotosState.api = xposedInterface;
-        xposedInterface.hook(f498(packageReadyParam, Class.forName("android.app.Application"), "onCreate", new Class[0])).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).setId("xgoogle.photos.backup.lifecycle.v1").intercept(new PhotosEngine(328));
         PhotosState.workSignals = new AtomicInteger();
-        f888();
-        xposedInterface.hook(f1516(Class.forName("android.os.SystemProperties"), "get", new Class[]{Class.forName("java.lang.String")})).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).setId("xgoogle.photos.identity.sysprop.v1").intercept(new PhotosEngine(44));
-        xposedInterface.hook(f1516(Class.forName("android.os.SystemProperties"), "get", new Class[]{Class.forName("java.lang.String"), Class.forName("java.lang.String")})).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).setId("xgoogle.photos.identity.sysprop.v2").intercept(new PhotosEngine(44));
+        try {
+            xposedInterface.hook(f1516(Class.forName("android.widget.TextView"), "onAttachedToWindow", new Class[0])).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).setId("xgoogle.photos.profile.attach.v2").intercept(new PhotosEngine(50));
+        } catch (Throwable t) {
+            Log.w("XGooglePhotos", "Profile attach hook failed", t);
+        }
+        try {
+            xposedInterface.hook(f498(packageReadyParam, Class.forName("android.app.Application"), "onCreate", new Class[0])).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).setId("xgoogle.photos.backup.lifecycle.v1").intercept(new PhotosEngine(328));
+        } catch (Throwable t) {
+            Log.w("XGooglePhotos", "Lifecycle hook failed", t);
+        }
+        try {
+            f888();
+        } catch (Throwable t) {
+            Log.w("XGooglePhotos", "Native profile snapshot failed", t);
+        }
+        try {
+            xposedInterface.hook(f1516(Class.forName("android.os.SystemProperties"), "get", new Class[]{Class.forName("java.lang.String")})).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).setId("xgoogle.photos.identity.sysprop.v1").intercept(new PhotosEngine(44));
+        } catch (Throwable t) {
+            Log.w("XGooglePhotos", "SystemProperties.get(1) hook failed", t);
+        }
+        try {
+            xposedInterface.hook(f1516(Class.forName("android.os.SystemProperties"), "get", new Class[]{Class.forName("java.lang.String"), Class.forName("java.lang.String")})).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).setId("xgoogle.photos.identity.sysprop.v2").intercept(new PhotosEngine(44));
+        } catch (Throwable t) {
+            Log.w("XGooglePhotos", "SystemProperties.get(2) hook failed", t);
+        }
     }
 
     public static String f0() throws Throwable {
@@ -258,6 +294,9 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
     }
 
     public static int f1(Object obj, CharSequence charSequence) throws Throwable {
+        if (charSequence == null) {
+            return 0;
+        }
         String string = charSequence.toString();
         Resources resources = ((View) obj).getContext().getResources();
         int r0 = f1385(resources, "og_privacy_advisor", "string", "com.google.android.apps.photos");
@@ -1613,9 +1652,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         JSONObject jSONObject = PhotosState.rcSheetItem;
         AtomicBoolean atomicBoolean = PhotosState.autoBusy;
         boolean z = !Objects.isNull(atomicBoolean) ? atomicBoolean.get() : false;
-        boolean zIsNull = Objects.isNull(jSONObject);
-        int r0 = jSONObject.optInt("stage");
-        if (z || zIsNull || r0 != 0) {
+        if (z || Objects.isNull(jSONObject) || jSONObject.optInt("stage") != 0) {
             return;
         }
         jSONObject.put("excluded", true);
@@ -2279,8 +2316,9 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         if (r29 == r210 && r3 > 0 && (r1 = PhotosState.gBindTry) < 10) {
             PhotosState.gBindTry = r1 + 1;
             viewGroup.postOnAnimation(PhotosState.gBindR);
+        } else {
+            PhotosState.gBindTry = 0;
         }
-        PhotosState.gBindTry = 0;
         View childAt = viewGroup.getChildAt(0);
         int r30 = r2[r29];
         if (childAt.getLayoutParams().height != r30) {
@@ -3037,9 +3075,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         Geocoder geocoder = new Geocoder(PhotosRuntime.currentApplication());
         Class<?> cls = Double.TYPE;
         List list = (List) geocoder.getClass().getMethod("getFromLocation", cls, cls, Integer.TYPE).invoke(geocoder, Double.valueOf(strArr[2]), Double.valueOf(strArr[3]), (Object) 1);
-        boolean zIsNull = Objects.isNull(list);
-        boolean zIsEmpty = list.isEmpty();
-        if (!zIsNull && !zIsEmpty) {
+        if (!Objects.isNull(list) && !list.isEmpty()) {
             Address address = (Address) list.get(0);
             String strF385 = f385(address.getLocality(), f385(address.getSubAdminArea(), address.getFeatureName()));
             strArr[15] = f1518(strF385, address.getAdminArea(), ", ");
@@ -3411,7 +3447,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
     public static void f1219() throws Throwable {
         if (PhotosState.swBack) {
             PhotosState.swBack = false;
-            new Handler(Looper.getMainLooper()).removeCallbacks(PhotosState.swEndR);
+            mainHandler().removeCallbacks(PhotosState.swEndR);
             f1402();
             View view = (View) f1416(PhotosState.swV);
             if (Objects.isNull(view)) {
@@ -6223,7 +6259,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         }
         String strTrim = objArr[0].toString().trim();
         PhotosState.sfQPend = !strTrim.isEmpty() ? strTrim : (String) f1317();
-        Handler handler = new Handler(Looper.getMainLooper());
+        Handler handler = mainHandler();
         Runnable runnable = PhotosState.sfQR;
         handler.removeCallbacks(runnable);
         handler.postDelayed(runnable, 350L);
@@ -6903,53 +6939,59 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
     }
 
     public static Map f1472() throws Throwable {
-        String strF561;
         Map map = PhotosState.syms;
         if (!Objects.isNull(map)) {
             return map;
         }
-        Application applicationCurrentApplication = PhotosRuntime.currentApplication();
-        PackageInfo packageInfo = applicationCurrentApplication.getPackageManager().getPackageInfo("com.google.android.apps.photos", 0);
-        String strConcat = String.valueOf(packageInfo.getLongVersionCode()).concat("/").concat(String.valueOf(packageInfo.lastUpdateTime)).concat("/rules-734ffdac3ce2");
-        SharedPreferences sharedPreferences = applicationCurrentApplication.getSharedPreferences("xgoogle_photos_symbols", 0);
-        long jElapsedRealtime = SystemClock.elapsedRealtime();
-        HashMap map2 = new HashMap();
-        if (sharedPreferences.getString("sig", "-").equals(strConcat)) {
-            for (String str : f1287(sharedPreferences.getString("table", ";"), ";")) {
-                int r1 = str.indexOf(61);
-                if (r1 > 0) {
-                    map2.put(str.substring(0, r1), str.substring(r1 + 1));
-                }
+        synchronized (SYMS_LOCK) {
+            map = PhotosState.syms;
+            if (!Objects.isNull(map)) {
+                return map;
             }
-            strF561 = "cache";
-        } else {
-            Object objJoin = CompletableFuture.completedFuture(f1317()).thenApply((Function) new PhotosEngine(175)).exceptionally((Function) new PhotosEngine(227)).join();
-            if (Objects.isNull(objJoin)) {
-                strF561 = f561(sharedPreferences, strConcat);
+            String strF561;
+            Application applicationCurrentApplication = PhotosRuntime.currentApplication();
+            PackageInfo packageInfo = applicationCurrentApplication.getPackageManager().getPackageInfo("com.google.android.apps.photos", 0);
+            String strConcat = String.valueOf(packageInfo.getLongVersionCode()).concat("/").concat(String.valueOf(packageInfo.lastUpdateTime)).concat("/rules-734ffdac3ce2");
+            SharedPreferences sharedPreferences = applicationCurrentApplication.getSharedPreferences("xgoogle_photos_symbols", 0);
+            long jElapsedRealtime = SystemClock.elapsedRealtime();
+            HashMap map2 = new HashMap();
+            if (sharedPreferences.getString("sig", "-").equals(strConcat)) {
+                for (String str : f1287(sharedPreferences.getString("table", ";"), ";")) {
+                    int r1 = str.indexOf(61);
+                    if (r1 > 0) {
+                        map2.put(str.substring(0, r1), str.substring(r1 + 1));
+                    }
+                }
+                strF561 = "cache";
             } else {
-                map2.putAll((Map) objJoin);
-                Object[] array = map2.entrySet().toArray();
-                StringBuilder sb = new StringBuilder();
-                for (Object obj : array) {
-                    Map.Entry entry = (Map.Entry) obj;
-                    sb.append(String.valueOf(entry.getKey())).append("=").append(String.valueOf(entry.getValue())).append(";");
+                Object objJoin = CompletableFuture.completedFuture(f1317()).thenApply((Function) new PhotosEngine(175)).exceptionally((Function) new PhotosEngine(227)).join();
+                if (Objects.isNull(objJoin)) {
+                    strF561 = f561(sharedPreferences, strConcat);
+                } else {
+                    map2.putAll((Map) objJoin);
+                    Object[] array = map2.entrySet().toArray();
+                    StringBuilder sb = new StringBuilder();
+                    for (Object obj : array) {
+                        Map.Entry entry = (Map.Entry) obj;
+                        sb.append(String.valueOf(entry.getKey())).append("=").append(String.valueOf(entry.getValue())).append(";");
+                    }
+                    sharedPreferences.edit().putString("table", sb.toString()).putString("sig", strConcat).apply();
+                    Log.i("XGooglePhotos", "Discovery times (us): ".concat(String.valueOf(PhotosState.dkTimes)));
+                    strF561 = "DexKit scan";
                 }
-                sharedPreferences.edit().putString("table", sb.toString()).putString("sig", strConcat).apply();
-                Log.i("XGooglePhotos", "Discovery times (us): ".concat(String.valueOf(PhotosState.dkTimes)));
-                strF561 = "DexKit scan";
             }
-        }
-        PhotosState.dkTimes = (StringBuilder) f1317();
-        PhotosState.dkCls = (HashMap) f1317();
-        StringBuilder sb2 = new StringBuilder();
-        for (String str2 : f1287("#PhotoDownloadTask.m0 #aahm.f0 #abiy.m0 #alb.dest #alb.dk #alb.load #alb.localid #alb.params #alb.query #alb.rkf #alb.run #alb.task #alzs.m0 #amud.f0 #baxa.f0 #baxf.m0 #baxs.f0 #baxs.f1 #baxs.f2 #baxu.f0 #baxu.m0 #baxu.m1 #bnda.f0 #bney.m0 #bnwx.m0 #build #cbte.m0 #cbug.m0 #cbzj.m0 #ccad.m0 #ccbt.f0 #cccb.m0 #cccb.m1 #cccp.f0 #cccp.f1 #cccp.f2 #cccp.f3 #cccp.f4 #cccp.f5 #cccp.m0 #cccp.m1 #cccp.m2 #cccp.m3 #cccp.m4 #ccdb.m0 #ccdb.m1 #ccdb.m2 #cdbs.m0 #cdmo.get #cdmo.of #cdmo.optget #cnes.f0 #cnew.f0 #cnfl.f0 #cnxj.f0 #cow #cxa #cxz #cygl.f0 #gen #map.async #map.create #noz.m0 #pht.f0 #pht.m0 #snap #tnk.m0 #tpx.m0 #tpx.m1 #tqv.f0 #tqv.m0 #tqx.f0 #tqx.f1 #trash.all #trash.remote #trc.f0 #tvo.m0 #uxk.m0 #vb.orig #vb.pair #vb.req #yvn.build #yvn.optional #ywm.m0 #yxd.f0 #yxq.m0 aahm abin abix abiy abza abzm acaz acnx actor.v ajzn alb_coll alb_dest alb_dk alb_loader alb_localid alb_mc alb_params alb_query alb_rkf alb_tasks alsa alzs amud bawz baxa baxf baxs baxu behj bgmgr bgtask bnda bnes bney bnwx calu caly calz cawc cbte cbug cbuy cbzj ccad ccai ccbt ccbu ccbx ccbz cccb cccj cccp cccq cccx ccdb ccxa cdbs cdmo cgpw cnct cnes cnew cnfl cnxj coti cqfs cxmy cygl dlreq map.view noz pgo pht tmi tnk tpx tqv tqx trashwrap trc tvo uprec uxc uxe uxf uxg uxh uxi uxk wae wgj yvn yvp ywm yxd yxq", " ")) {
-            if (!map2.containsKey(str2)) {
-                sb2.append(" ").append(str2);
+            PhotosState.dkTimes = (StringBuilder) f1317();
+            PhotosState.dkCls = (HashMap) f1317();
+            StringBuilder sb2 = new StringBuilder();
+            for (String str2 : f1287("#PhotoDownloadTask.m0 #aahm.f0 #abiy.m0 #alb.dest #alb.dk #alb.load #alb.localid #alb.params #alb.query #alb.rkf #alb.run #alb.task #alzs.m0 #amud.f0 #baxa.f0 #baxf.m0 #baxs.f0 #baxs.f1 #baxs.f2 #baxu.f0 #baxu.m0 #baxu.m1 #bnda.f0 #bney.m0 #bnwx.m0 #build #cbte.m0 #cbug.m0 #cbzj.m0 #ccad.m0 #ccbt.f0 #cccb.m0 #cccb.m1 #cccp.f0 #cccp.f1 #cccp.f2 #cccp.f3 #cccp.f4 #cccp.f5 #cccp.m0 #cccp.m1 #cccp.m2 #cccp.m3 #cccp.m4 #ccdb.m0 #ccdb.m1 #ccdb.m2 #cdbs.m0 #cdmo.get #cdmo.of #cdmo.optget #cnes.f0 #cnew.f0 #cnfl.f0 #cnxj.f0 #cow #cxa #cxz #cygl.f0 #gen #map.async #map.create #noz.m0 #pht.f0 #pht.m0 #snap #tnk.m0 #tpx.m0 #tpx.m1 #tqv.f0 #tqv.m0 #tqx.f0 #tqx.f1 #trash.all #trash.remote #trc.f0 #tvo.m0 #uxk.m0 #vb.orig #vb.pair #vb.req #yvn.build #yvn.optional #ywm.m0 #yxd.f0 #yxq.m0 aahm abin abix abiy abza abzm acaz acnx actor.v ajzn alb_coll alb_dest alb_dk alb_loader alb_localid alb_mc alb_params alb_query alb_rkf alb_tasks alsa alzs amud bawz baxa baxf baxs baxu behj bgmgr bgtask bnda bnes bney bnwx calu caly calz cawc cbte cbug cbuy cbzj ccad ccai ccbt ccbu ccbx ccbz cccb cccj cccp cccq cccx ccdb ccxa cdbs cdmo cgpw cnct cnes cnew cnfl cnxj coti cqfs cxmy cygl dlreq map.view noz pgo pht tmi tnk tpx tqv tqx trashwrap trc tvo uprec uxc uxe uxf uxg uxh uxi uxk wae wgj yvn yvp ywm yxd yxq", " ")) {
+                if (!map2.containsKey(str2)) {
+                    sb2.append(" ").append(str2);
+                }
             }
+            Log.i("XGooglePhotos", "Symbols: ".concat(strF561).concat(", ").concat(String.valueOf(map2.size())).concat(" entries, ").concat(String.valueOf(SystemClock.elapsedRealtime() - jElapsedRealtime)).concat(" ms; missing [").concat(sb2.toString().trim()).concat("]"));
+            PhotosState.syms = map2;
+            return map2;
         }
-        Log.i("XGooglePhotos", "Symbols: ".concat(strF561).concat(", ").concat(String.valueOf(map2.size())).concat(" entries, ").concat(String.valueOf(SystemClock.elapsedRealtime() - jElapsedRealtime)).concat(" ms; missing [").concat(sb2.toString().trim()).concat("]"));
-        PhotosState.syms = map2;
-        return map2;
     }
 
     public static String f1473() throws Throwable {
@@ -7569,7 +7611,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
             objArr = objArr2;
             if (!(z ^ (!((Boolean) objArr2[3]).booleanValue()))) {
                 context = viewGroup.getContext();
-                if (z) {
+                if (!z) {
                     LinearLayout linearLayout4 = new LinearLayout(context);
                     linearLayout4.setOrientation(0);
                     linearLayout4.setGravity(16);
@@ -7936,7 +7978,10 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         f1326();
         OnBackInvokedCallback onBackInvokedCallback = PhotosState.vBack;
         if (!Objects.isNull(onBackInvokedCallback)) {
-            PhotosState.vDisp.unregisterOnBackInvokedCallback(onBackInvokedCallback);
+            if (!Objects.isNull(PhotosState.vDisp)) {
+                PhotosState.vDisp.unregisterOnBackInvokedCallback(onBackInvokedCallback);
+            }
+            PhotosState.vDisp = (OnBackInvokedDispatcher) f1317();
             PhotosState.vBack = (OnBackInvokedCallback) f1317();
         }
         View view = (View) f1416(PhotosState.vRoot);
@@ -8009,8 +8054,12 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
             boolean zIsSynthetic = method2.isSynthetic();
             boolean zIsBridge = method2.isBridge();
             if (zEquals && (!(zIsSynthetic | zIsBridge))) {
-                if (method2.getName().equals(str)) {
+                String mName = method2.getName();
+                if (mName.equals(str)) {
                     return method2;
+                }
+                if (clsArr.length == 0 && ("hashCode".equals(mName) || "toString".equals(mName) || "clone".equals(mName) || "finalize".equals(mName))) {
+                    continue;
                 }
                 r14++;
                 method = method2;
@@ -9064,9 +9113,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         Intent intent;
         Intent intentCreateChooser;
         ArrayList<? extends Parcelable> arrayList = PhotosState.shUris;
-        boolean zIsNull = Objects.isNull(arrayList);
-        boolean zIsEmpty = arrayList.isEmpty();
-        if (zIsNull || zIsEmpty) {
+        if (Objects.isNull(arrayList) || arrayList.isEmpty()) {
             return;
         }
         if (arrayList.size() != 1) {
@@ -9421,9 +9468,12 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
                     }
                 }
             }
+            if (Objects.isNull(objF984)) {
+                return objProceed;
+            }
             Object objF834 = f834(objProceed, "toBuilder");
             f834(objF834, f1003());
-            f459(f1075(objF834, PhotosState.vbInst), PhotosState.vbModel, objF984);
+            f459(f1075(objF834, PhotosState.vbInst), PhotosState.vbClient, objF984);
             return f834(objF834, f547());
         }
         return objProceed;
@@ -9921,7 +9971,8 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
 
     public static Object f224(XposedInterface.Chain chain) throws Throwable {
         if (PhotosState.identityApplied) {
-            Object obj = PhotosState.sysProps.get((String) chain.getArg(0));
+            Map props = PhotosState.sysProps;
+            Object obj = props != null ? props.get((String) chain.getArg(0)) : null;
             if (!Objects.equals(obj, ((Object) null))) {
                 return obj;
             }
@@ -10728,9 +10779,9 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         String strF835 = f835();
         String strF97 = f97(clsF12110, 1);
         String strF98 = f97(clsF12110, 2);
-        Class<?> type = clsF12110.getDeclaredField(strF98).getType();
-        String strF99 = f97(type, 3);
-        String strF910 = f97(type, 4);
+        Class<?> type = !Objects.isNull(strF98) ? clsF12110.getDeclaredField(strF98).getType() : null;
+        String strF99 = !Objects.isNull(type) ? f97(type, 3) : (String) f1317();
+        String strF910 = !Objects.isNull(type) ? f97(type, 4) : (String) f1317();
         PhotosState.vbHdr = strF973;
         boolean zIsNull = Objects.isNull(strF973);
         String strConcat = " hdr=".concat(String.valueOf(strF973));
@@ -11587,7 +11638,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
             if (Objects.isNull(linearLayout)) {
                 return;
             }
-            new Handler(Looper.getMainLooper()).removeCallbacks(PhotosState.sfResInR);
+            mainHandler().removeCallbacks(PhotosState.sfResInR);
             f230();
             View childAt = linearLayout.getChildAt(3);
             f1424(childAt, childAt.getClass(), "setAlpha", Float.TYPE, f1485(0));
@@ -11633,15 +11684,14 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         int r1 = jSONObject.getInt("account");
         int r2 = jSONObject.getInt("stage");
         if (z || r0 != r1 || r2 != 0) {
-            Objects.requireNonNull(f1317(), PhotosState.autoStatus);
-            return 0;
+            throw new IllegalStateException(!Objects.isNull(PhotosState.autoStatus) ? PhotosState.autoStatus : "reclaim stopped");
         }
         if (!PhotosState.autoError) {
             PhotosState.autoStatus = f341();
         }
         int r3 = jSONObject.optInt("fails") + 1;
         jSONObject.put("fails", r3);
-        jSONObject.put("excluded", (((r3 > 3L ? 1 : (r3 == 3L ? 0 : -1)) >>> 31) ^ 1) | (PhotosState.rcFinal ? 1 : 0));
+        jSONObject.put("excluded", (r3 >= 3) || PhotosState.rcFinal);
         PhotosState.rcSkipped++;
         PhotosState.autoError = false;
         String string = jSONObject.getString("name");
@@ -11844,7 +11894,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
 
     public static void f337() throws Throwable {
         if (SystemClock.elapsedRealtime() - PhotosState.sfLast <= 120000) {
-            new Handler(Looper.getMainLooper()).postDelayed(PhotosState.sfIdleR, 60000L);
+            mainHandler().postDelayed(PhotosState.sfIdleR, 60000L);
         } else {
             CompletableFuture.completedFuture((Object) 0).thenApply((Function) new PhotosEngine(150)).exceptionally((Function) new PhotosEngine(28)).join();
         }
@@ -12322,31 +12372,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
     }
 
     public static int f369(String str, int[] r16) throws Throwable {
-        int r9;
-        char cCharAt;
-        int r1 = r16[0];
-        int r11 = str.charAt(r1);
-        int r10 = r1 + 1;
-        if (r11 >= 55296) {
-            int r12 = r11 & 8191;
-            int r13 = r10;
-            int r2 = 8192;
-            while (true) {
-                r9 = r2;
-                cCharAt = str.charAt(r13);
-                r13++;
-                if (cCharAt < 55296) {
-                    break;
-                }
-                r12 |= (cCharAt & 8191) * r9;
-                r2 = r9 * 8192;
-            }
-            int r3 = r12 | (cCharAt * r9);
-            r10 = r13;
-            r11 = r3;
-        }
-        r16[0] = r10;
-        return r11;
+        return PhotosPolicy.readRawMessageVarint(str, r16);
     }
 
     public static String f37(String str) throws Throwable {
@@ -12795,7 +12821,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
     /* JADX WARN: Code duplicated, block: B:34:0x0338  */
     public static Object f391() throws Throwable {
         ClassDataList interfaces;
-        String name;
+        String name = null;
         boolean z = false;
         FieldDataList fieldDataListFindField;
         MethodDataList methodDataListFindMethod;
@@ -12813,32 +12839,17 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
             String declaredClassName = methodData.getDeclaredClassName();
             ClassData declaredClass = methodData.getDeclaredClass();
             ClassData superClass = declaredClass.getSuperClass();
-            if (Objects.isNull(superClass)) {
+            if (Objects.isNull(superClass) || Objects.equals(superClass.getName(), "java.lang.Object")) {
                 interfaces = declaredClass.getInterfaces();
                 if (interfaces.size() == 1) {
                     name = interfaces.get(0).getName();
                     z = true;
-                    fieldDataListFindField = dexKitBridgeCreate.findField(FindField.create().matcher(FieldMatcher.create().declaredClass(declaredClassName).type(declaredClassName).modifiers(25)));
-                    if (fieldDataListFindField.size() == 1) {
-                        methodDataListFindMethod = dexKitBridgeCreate.findMethod(FindMethod.create().matcher(MethodMatcher.create().returnType(name).paramCount(1).addUsingField(fieldDataListFindField.get(0).getDescriptor())));
-                        if (methodDataListFindMethod.size() == 1) {
-                            methodInstance = methodDataListFindMethod.get(0).getMethodInstance(applicationCurrentApplication.getClassLoader());
-                            if (Modifier.isStatic(methodInstance.getModifiers())) {
-                            }
-                        }
-                    }
                 }
             } else {
                 name = superClass.getName();
-                if (Objects.equals(name, "java.lang.Object")) {
-                    interfaces = declaredClass.getInterfaces();
-                    if (interfaces.size() == 1) {
-                        name = interfaces.get(0).getName();
-                        z = true;
-                    }
-                } else {
-                    z = false;
-                }
+                z = false;
+            }
+            if (!Objects.isNull(name)) {
                 fieldDataListFindField = dexKitBridgeCreate.findField(FindField.create().matcher(FieldMatcher.create().declaredClass(declaredClassName).type(declaredClassName).modifiers(25)));
                 if (fieldDataListFindField.size() == 1) {
                     methodDataListFindMethod = dexKitBridgeCreate.findMethod(FindMethod.create().matcher(MethodMatcher.create().returnType(name).paramCount(1).addUsingField(fieldDataListFindField.get(0).getDescriptor())));
@@ -12879,6 +12890,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
                                     } else {
                                         PhotosState.dexkitStatus = "Video Boost state signatures verified. Existing supported hooks retained.";
                                     }
+                                    return ((Object) null);
                                 }
                             }
                         }
@@ -12987,7 +12999,6 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
                         Object obj2 = field.get(obj);
                         if (!Objects.isNull(obj2)) {
                             field.set(objNewInstance, obj2);
-                            r24++;
                             r15++;
                         }
                     }
@@ -13459,6 +13470,13 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
 
     public static Object f43(XposedInterface.Chain chain) throws Throwable {
         Object objProceed = chain.proceed();
+        SharedPreferences smPrefs = f1330(PhotosRuntime.currentApplication());
+        if (!smPrefs.getBoolean("enabled", true) || smPrefs.getBoolean("safe_mode_disabled", false)) {
+            PhotosState.identityStatus = "Reported device: this phone";
+            PhotosState.identityApplied = false;
+            Log.i("XGooglePhotos", "XGoogle Photos disabled (Safe Mode / user off); skipping hooks");
+            return objProceed;
+        }
         int r0 = f1036();
         f1165();
         if (r0 == 0) {
@@ -13708,7 +13726,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
                             f677(view, "setTranslationY", r6);
                             f677(view2, "setTranslationY", r6 + PhotosState.gPillOff4);
                         }
-                        if (PhotosState.gPillOn) {
+                        if (!PhotosState.gPillOn) {
                             PhotosState.gPillOn = true;
                             view.setVisibility(0);
                             ViewPropertyAnimator viewPropertyAnimatorAnimate3 = view.animate();
@@ -13811,7 +13829,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
     }
 
     public static Object f446(Object obj) throws Throwable {
-        InputStream inputStream;
+        InputStream inputStream = null;
         String[] strArr = (String[]) obj;
         String str = strArr[11];
         if (TextUtils.isEmpty(str)) {
@@ -13822,17 +13840,27 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
                     inputStream = httpURLConnectionF549.getInputStream();
                 }
             }
-            return obj;
+            if (Objects.isNull(inputStream)) {
+                return obj;
+            }
+        } else {
+            inputStream = PhotosRuntime.currentApplication().getContentResolver().openInputStream(Uri.parse(str));
+            if (Objects.isNull(inputStream)) {
+                return obj;
+            }
         }
-        inputStream = PhotosRuntime.currentApplication().getContentResolver().openInputStream(Uri.parse(str));
         PhotosState.iStream = inputStream;
-        ExifInterface exifInterface = new ExifInterface(new BufferedInputStream(inputStream, 65536));
-        strArr[16] = (String) CompletableFuture.completedFuture(exifInterface).thenApply((Function) new PhotosEngine(66)).exceptionally((Function) new PhotosEngine(28)).join();
-        strArr[17] = (String) CompletableFuture.completedFuture(exifInterface).thenApply((Function) new PhotosEngine(102)).exceptionally((Function) new PhotosEngine(28)).join();
-        strArr[18] = (String) CompletableFuture.completedFuture(exifInterface).thenApply((Function) new PhotosEngine(15)).exceptionally((Function) new PhotosEngine(28)).join();
-        strArr[19] = (String) CompletableFuture.completedFuture(exifInterface).thenApply((Function) new PhotosEngine(289)).exceptionally((Function) new PhotosEngine(28)).join();
-        strArr[20] = (String) CompletableFuture.completedFuture(exifInterface).thenApply((Function) new PhotosEngine(219)).exceptionally((Function) new PhotosEngine(28)).join();
-        return obj;
+        try {
+            ExifInterface exifInterface = new ExifInterface(new BufferedInputStream(inputStream, 65536));
+            strArr[16] = (String) CompletableFuture.completedFuture(exifInterface).thenApply((Function) new PhotosEngine(66)).exceptionally((Function) new PhotosEngine(28)).join();
+            strArr[17] = (String) CompletableFuture.completedFuture(exifInterface).thenApply((Function) new PhotosEngine(102)).exceptionally((Function) new PhotosEngine(28)).join();
+            strArr[18] = (String) CompletableFuture.completedFuture(exifInterface).thenApply((Function) new PhotosEngine(15)).exceptionally((Function) new PhotosEngine(28)).join();
+            strArr[19] = (String) CompletableFuture.completedFuture(exifInterface).thenApply((Function) new PhotosEngine(289)).exceptionally((Function) new PhotosEngine(28)).join();
+            strArr[20] = (String) CompletableFuture.completedFuture(exifInterface).thenApply((Function) new PhotosEngine(219)).exceptionally((Function) new PhotosEngine(28)).join();
+            return obj;
+        } finally {
+            f1413(obj);
+        }
     }
 
     /* JADX WARN: Multi-variable type inference failed */
@@ -14280,7 +14308,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         Runnable runnable = PhotosState.swEndR;
         viewPropertyAnimatorAnimate.withEndAction(runnable);
         viewPropertyAnimatorAnimate.start();
-        Handler handler = new Handler(Looper.getMainLooper());
+        Handler handler = mainHandler();
         handler.removeCallbacks(runnable);
         handler.postDelayed(runnable, 150L);
     }
@@ -14371,7 +14399,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         }
         if (Objects.isNull(PhotosState.vTrim)) {
             Object objNewProxyInstance = Proxy.newProxyInstance(context.getClassLoader(), new Class[]{Class.forName("android.content.ComponentCallbacks2")}, new PhotosEngine(23));
-            context.registerComponentCallbacks((ComponentCallbacks) objNewProxyInstance);
+            PhotosRuntime.currentApplication().registerComponentCallbacks((ComponentCallbacks) objNewProxyInstance);
             PhotosState.vTrim = objNewProxyInstance;
         }
     }
@@ -15675,7 +15703,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
     public static void f540() throws Throwable {
         if (PhotosState.swFwd) {
             PhotosState.swFwd = false;
-            new Handler(Looper.getMainLooper()).removeCallbacks(PhotosState.swGoR);
+            mainHandler().removeCallbacks(PhotosState.swGoR);
             View view = (View) f1416(PhotosState.swA);
             LinearLayout linearLayout = (LinearLayout) f1416(PhotosState.swP);
             boolean zIsNull = Objects.isNull(view);
@@ -15757,7 +15785,10 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         if (Objects.isNull(onBackInvokedCallback)) {
             return;
         }
-        PhotosState.gSelDisp.unregisterOnBackInvokedCallback(onBackInvokedCallback);
+        if (!Objects.isNull(PhotosState.gSelDisp)) {
+            PhotosState.gSelDisp.unregisterOnBackInvokedCallback(onBackInvokedCallback);
+        }
+        PhotosState.gSelDisp = (OnBackInvokedDispatcher) f1317();
         PhotosState.gSelBack = (OnBackInvokedCallback) f1317();
     }
 
@@ -16149,13 +16180,10 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
                         measuredHeight = textViewF559.getMeasuredHeight();
                     }
                     int r18 = ((r6 + ((int) Long.divideUnsigned(Integer.toUnsignedLong(Math.max(0, Math.min(r2[r31], r8))) * Integer.toUnsignedLong(r7 - r6), Integer.toUnsignedLong(Math.max(1, r8))))) + r12) - Math.floorDiv(measuredHeight, 2);
-                    if (r18 < r36) {
-                        r31++;
-                    } else {
+                    if (r18 >= r36) {
                         FrameLayout.LayoutParams layoutParams = new FrameLayout.LayoutParams(-2, -2, 8388661);
                         layoutParams.setMargins(0, r18 - r13, r15, 0);
                         viewGroup2.addView(textViewF559, layoutParams);
-                        r31++;
                         r36 = r18 + measuredHeight;
                     }
                 }
@@ -16621,20 +16649,25 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         Cursor cursorRawQuery = sQLiteDatabase.rawQuery("SELECT * FROM (SELECT c.collection_media_key,COALESCE(NULLIF(c.title_text,''),c.title,''),c.total_items,COALESCE((SELECT r.remote_url FROM remote_media r WHERE r.remote_media_key=CAST(c.cover_item_media_key AS TEXT) LIMIT 1),''),c.audience=2,COALESCE((SELECT e.owner_actor_id=e.viewer_actor_id FROM envelopes e WHERE e.media_key=c.associated_envelope_media_key),1),COALESCE(c.\"end\",0) AS mr,COALESCE(c.last_activity_time_ms,0) FROM collections c WHERE c.type=1 AND c.is_hidden=0 AND c.is_soft_deleted=0 UNION ALL SELECT e.media_key,e.title,e.total_item_count,COALESCE((SELECT r.remote_url FROM remote_media r WHERE r.remote_media_key=e.cover_item_media_key LIMIT 1),(SELECT s.remote_url FROM shared_media s WHERE s.collection_id=e.media_key ORDER BY s.capture_timestamp DESC LIMIT 1),''),1,e.owner_actor_id=e.viewer_actor_id,COALESCE(e.end_time_ms,0),COALESCE(e.last_activity_time_ms,0) FROM envelopes e WHERE e.is_joined=1 AND e.is_hidden=0 AND e.display_mode=0 AND e.type=1 AND COALESCE(e.title,'')<>'' AND e.media_key NOT IN (SELECT associated_envelope_media_key FROM collections WHERE associated_envelope_media_key IS NOT NULL)) ORDER BY mr DESC", new String[0]);
         PhotosState.sfCur = cursorRawQuery;
         ArrayList arrayList = new ArrayList();
-        while (cursorRawQuery.moveToNext()) {
-            String[] strArr = new String[9];
-            strArr[0] = cursorRawQuery.getString(0);
-            strArr[1] = cursorRawQuery.getString(1);
-            strArr[2] = cursorRawQuery.getString(2);
-            strArr[3] = cursorRawQuery.getString(3);
-            strArr[4] = cursorRawQuery.getString(4);
-            strArr[5] = cursorRawQuery.getString(5);
-            strArr[6] = cursorRawQuery.getString(6);
-            strArr[7] = cursorRawQuery.getString(7);
-            if (strArr[1].isEmpty()) {
-                strArr[1] = f847(PhotosRuntime.currentApplication(), "photos_collectionstab_data_untitled_album", "Untitled album");
+        try {
+            while (cursorRawQuery.moveToNext()) {
+                String[] strArr = new String[9];
+                strArr[0] = cursorRawQuery.getString(0);
+                strArr[1] = cursorRawQuery.getString(1);
+                strArr[2] = cursorRawQuery.getString(2);
+                strArr[3] = cursorRawQuery.getString(3);
+                strArr[4] = cursorRawQuery.getString(4);
+                strArr[5] = cursorRawQuery.getString(5);
+                strArr[6] = cursorRawQuery.getString(6);
+                strArr[7] = cursorRawQuery.getString(7);
+                if (strArr[1].isEmpty()) {
+                    strArr[1] = f847(PhotosRuntime.currentApplication(), "photos_collectionstab_data_untitled_album", "Untitled album");
+                }
+                arrayList.add(strArr);
             }
-            arrayList.add(strArr);
+        } finally {
+            cursorRawQuery.close();
+            PhotosState.sfCur = (Cursor) f1317();
         }
         return arrayList;
     }
@@ -17109,9 +17142,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
                 f1562(str, bitmap);
                 List list = PhotosState.vRows;
                 int r0 = PhotosState.vIdx;
-                boolean zIsNull = Objects.isNull(list);
-                int size = list.size();
-                if ((!zIsNull) && r0 >= 0 && r0 < size && f500((String[]) list.get(r0)).equals(str)) {
+                if (!Objects.isNull(list) && r0 >= 0 && r0 < list.size() && f500((String[]) list.get(r0)).equals(str)) {
                     "sharp shown idx ".concat(String.valueOf(((Integer) objArr[0]).intValue()));
                     f1269(bitmap);
                 }
@@ -18131,7 +18162,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         Runnable runnable = PhotosState.swGoR;
         viewPropertyAnimatorAnimate.withEndAction(runnable);
         viewPropertyAnimatorAnimate.start();
-        Handler handler = new Handler(Looper.getMainLooper());
+        Handler handler = mainHandler();
         handler.removeCallbacks(runnable);
         handler.postDelayed(runnable, 150L);
     }
@@ -18395,7 +18426,10 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
     public static void f728() throws Throwable {
         OnBackInvokedCallback onBackInvokedCallback = PhotosState.iBack;
         if (!Objects.isNull(onBackInvokedCallback)) {
-            PhotosState.iDisp.unregisterOnBackInvokedCallback(onBackInvokedCallback);
+            if (!Objects.isNull(PhotosState.iDisp)) {
+                PhotosState.iDisp.unregisterOnBackInvokedCallback(onBackInvokedCallback);
+            }
+            PhotosState.iDisp = (OnBackInvokedDispatcher) f1317();
             PhotosState.iBack = (OnBackInvokedCallback) f1317();
         }
         View view = (View) f1416(PhotosState.iSv);
@@ -19089,19 +19123,22 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
             Cursor cursorRawQuery = sQLiteDatabaseOpenDatabase.rawQuery("SELECT _id,media_key,dedup_key,filename,capture_timestamp,quota_charged_bytes,duration,width,height,size_bytes,blanford_format,upload_status,partial_backup,can_play_video,state,is_hidden,is_shared,type,local_content_uri,mime_type FROM remote_media WHERE _id > ".concat(String.valueOf(j2)).concat(" ORDER BY _id LIMIT 200"), (String[]) ((Object) null));
             PhotosState.reclaimCursor = cursorRawQuery;
             long j3 = j2;
-            while (cursorRawQuery.moveToNext()) {
-                String string = cursorRawQuery.getString(0);
-                String string2 = cursorRawQuery.getString(1);
-                String string3 = cursorRawQuery.getString(2);
-                String[] strArr = {string, string2, string3, cursorRawQuery.getString(3), cursorRawQuery.getString(4), cursorRawQuery.getString(5), cursorRawQuery.getString(6), cursorRawQuery.getString(7), cursorRawQuery.getString(8), cursorRawQuery.getString(9), cursorRawQuery.getString(10), cursorRawQuery.getString(11), cursorRawQuery.getString(12), cursorRawQuery.getString(13), cursorRawQuery.getString(14), cursorRawQuery.getString(15), cursorRawQuery.getString(16), cursorRawQuery.getString(17), cursorRawQuery.getString(18), cursorRawQuery.getString(19)};
-                j3 = Long.parseLong(string);
-                PhotosState.reclaimScanned++;
-                if (f1206(strArr) != 0 && hashSet.add(string3)) {
-                    arrayList.add(strArr);
+            try {
+                while (cursorRawQuery.moveToNext()) {
+                    String string = cursorRawQuery.getString(0);
+                    String string2 = cursorRawQuery.getString(1);
+                    String string3 = cursorRawQuery.getString(2);
+                    String[] strArr = {string, string2, string3, cursorRawQuery.getString(3), cursorRawQuery.getString(4), cursorRawQuery.getString(5), cursorRawQuery.getString(6), cursorRawQuery.getString(7), cursorRawQuery.getString(8), cursorRawQuery.getString(9), cursorRawQuery.getString(10), cursorRawQuery.getString(11), cursorRawQuery.getString(12), cursorRawQuery.getString(13), cursorRawQuery.getString(14), cursorRawQuery.getString(15), cursorRawQuery.getString(16), cursorRawQuery.getString(17), cursorRawQuery.getString(18), cursorRawQuery.getString(19)};
+                    j3 = Long.parseLong(string);
+                    PhotosState.reclaimScanned++;
+                    if (f1206(strArr) != 0 && hashSet.add(string3)) {
+                        arrayList.add(strArr);
+                    }
                 }
+            } finally {
+                cursorRawQuery.close();
+                PhotosState.reclaimCursor = (Cursor) ((Object) null);
             }
-            cursorRawQuery.close();
-            PhotosState.reclaimCursor = (Cursor) ((Object) null);
             if (j3 == j2) {
                 PhotosState.reclaimStatus = f1341();
             } else if (Integer.compare(arrayList.size(), 2000) != -1) {
@@ -19114,6 +19151,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
                 PhotosState.reclaimStatus = sb.toString().concat(String.valueOf(PhotosState.reclaimScanned)).concat(f39());
                 f1381();
                 j = j3;
+                continue;
             }
             f108();
             PhotosState.reclaimScannedAt = System.currentTimeMillis();
@@ -19578,7 +19616,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         f1424(viewPropertyAnimatorAnimate, viewPropertyAnimatorAnimate.getClass(), "alpha", Float.TYPE, f1485(0));
         viewPropertyAnimatorAnimate.withEndAction(PhotosState.sfResInR);
         viewPropertyAnimatorAnimate.start();
-        new Handler(Looper.getMainLooper()).postDelayed(PhotosState.sfResInR, 150L);
+        mainHandler().postDelayed(PhotosState.sfResInR, 150L);
     }
 
     public static void f81(View view) throws Throwable {
@@ -20760,14 +20798,16 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
                 File file = fileArrListFiles[r19];
                 String name = file.getName();
                 r19++;
-                if (!name.startsWith("ppe-sf-")) {
-                    if (name.startsWith("xgp-lib4-")) {
-                        if (Objects.isNull(sharedPreferences.getString(name.substring(9, name.indexOf(46, 9)).concat(".account_name"), (String) f1317()))) {
-                        }
-                    } else if (name.startsWith("xgp-lib")) {
+                if (name.startsWith("ppe-sf-")) {
+                    file.delete();
+                } else if (name.startsWith("xgp-lib4-")) {
+                    int dot = name.indexOf(46, 9);
+                    if (dot > 9 && Objects.isNull(sharedPreferences.getString(name.substring(9, dot).concat(".account_name"), (String) f1317()))) {
+                        file.delete();
                     }
+                } else if (name.startsWith("xgp-lib")) {
+                    file.delete();
                 }
-                file.delete();
             }
         }
         return obj;
@@ -20920,9 +20960,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         JSONObject jSONObject = PhotosState.rcSheetItem;
         AtomicBoolean atomicBoolean = PhotosState.autoBusy;
         boolean z = !Objects.isNull(atomicBoolean) ? atomicBoolean.get() : false;
-        boolean zIsNull = Objects.isNull(jSONObject);
-        int r0 = jSONObject.optInt("stage");
-        if (z || zIsNull || r0 != 0) {
+        if (z || Objects.isNull(jSONObject) || jSONObject.optInt("stage") != 0) {
             return;
         }
         jSONObject.remove("excluded");
@@ -21283,9 +21321,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
 
     public static void f91() throws Throwable {
         ArrayList arrayList = PhotosState.delUris;
-        boolean zIsNull = Objects.isNull(arrayList);
-        boolean zIsEmpty = arrayList.isEmpty();
-        if (zIsNull || zIsEmpty) {
+        if (Objects.isNull(arrayList) || arrayList.isEmpty()) {
             Toast.makeText(PhotosRuntime.currentApplication(), f1414(), 0).show();
             return;
         }
@@ -21417,7 +21453,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
             f1126(view, 0);
         }
         PhotosState.sfCtlR.run();
-        Handler handler = new Handler(Looper.getMainLooper());
+        Handler handler = mainHandler();
         handler.removeCallbacks(PhotosState.sfIdleR);
         handler.postDelayed(PhotosState.sfIdleR, 60000L);
         f1063().execute(new PhotosEngine(260));
@@ -22669,48 +22705,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
     }
 
     public static String f980(String str, Object[] objArr, int r23) throws Throwable {
-        int[] r1 = {0};
-        f369(str, r1);
-        if (f369(str, r1) == 0) {
-            return (String) f1317();
-        }
-        int r2 = f369(str, r1);
-        int r3 = f369(str, r1);
-        f369(str, r1);
-        f369(str, r1);
-        f369(str, r1);
-        f369(str, r1);
-        f369(str, r1);
-        f369(str, r1);
-        int length = objArr.length;
-        int length2 = str.length();
-        int r10 = (r2 * 2) + r3;
-        while (r1[0] < length2) {
-            int r4 = f369(str, r1);
-            int r5 = f369(str, r1);
-            int r6 = r5 & 255;
-            if (r6 < 51) {
-                if ((r5 & 4096) != 0 && r6 <= 17) {
-                    f369(str, r1);
-                }
-                while (r10 < length) {
-                    Object obj = objArr[r10];
-                    boolean zEquals = obj.getClass().getName().equals("java.lang.String");
-                    int r7 = r10 + 1;
-                    if (!zEquals) {
-                        r10 = r7;
-                    } else {
-                        if (r4 == r23) {
-                            return (String) obj;
-                        }
-                        r10++;
-                    }
-                }
-                return (String) f1317();
-            }
-            f369(str, r1);
-        }
-        return (String) f1317();
+        return PhotosPolicy.findRawMessageFieldName(str, objArr, r23);
     }
 
     public static int f981(String str) throws Throwable {
@@ -22958,6 +22953,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
                         r24++;
                         r25 += Math.floorDiv((r4 - r3) * 1000, r14 + r17) + r3;
                         r27 = r1;
+                        continue;
                     }
                 }
                 r7[r24] = r25;

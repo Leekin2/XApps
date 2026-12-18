@@ -1,6 +1,8 @@
 package io.github.leekin2.xsecurity.ui
 
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ViewSidebar
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Home
@@ -40,6 +42,7 @@ import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material.icons.rounded.Screenshot
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SimCard
 import androidx.compose.material.icons.rounded.Usb
@@ -55,8 +58,6 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.UpdateDisabled
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.VideoCall
-import androidx.compose.material.icons.rounded.ViewSidebar
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Wifi
@@ -131,12 +132,44 @@ val CHOICES: Map<String, Choice> = mapOf(
     F.AOD_TIMEOUT to Choice(F.AOD_TIMEOUT_SECONDS, PICK_AOD_TIMEOUT, listOf(10, 30, 60, 120, 300, 600, 1800), 60, ::minutes),
     F.AOD_BATTERY_CUTOFF to Choice(F.AOD_BATTERY_CUTOFF_PERCENT, PICK_AOD_CUTOFF, listOf(5, 10, 15, 20, 25, 30, 40, 50), 15, ::percent),
     F.AOD_GLOW to Choice(F.AOD_GLOW_COLOR, PICK_AOD_GLOW, (0..9).toList(), 0, ::glowName),
-    F.AOD_CHARGING to Choice(F.AOD_CHARGING_POS, PICK_AOD_POSITION, listOf(40, 80, 120, 160, 200), 120, ::dp),
+    F.AOD_CHARGING to Choice(F.AOD_CHARGING_POS, PICK_AOD_POSITION, listOf(40, 80, 120, 160, 200, 240, 280, 320), 120, ::dp),
     F.AOD_FLAGSHIP to Choice(F.AOD_PERF_LEVEL, PICK_AOD_PERF, listOf(1, 2, 3), 3, ::perfName),
     F.AOD_SCREEN_STATE to Choice(F.AOD_SCREEN_STATE_VALUE, PICK_AOD_STATE, listOf(4, 3, 2), 4, ::stateName),
     F.AOD_NOW_PLAYING to Choice(F.AOD_NOW_PLAYING_STYLE, PICK_AOD_SONG, listOf(0, 1, 2), 0, ::songName),
     F.AOD_BURNIN to Choice(F.AOD_BURNIN_SECONDS, PICK_AOD_BURNIN, listOf(5, 10, 20, 30, 60, 120), 10, ::minutes),
 )
+
+/** Extra integer preferences not backed by a discrete dialog Choice (e.g. smooth sliders). */
+val EXTRA_INT_DEFAULTS: Map<String, Int> = mapOf(
+    F.AOD_KITS_Y to 0,
+)
+
+const val AOD_KITS_Y_MIN = 60
+const val AOD_KITS_Y_MAX = 900
+const val AOD_KITS_Y_SLIDER_MAX = 85 // 0 = Auto, 1..85 = 6%..90% (60..900 permille)
+const val AOD_CHARGING_POS_MIN = 40
+const val AOD_CHARGING_POS_MAX = 320
+
+fun clampAodKitsY(y: Int): Int = if (y <= 0) 0 else y.coerceIn(AOD_KITS_Y_MIN, AOD_KITS_Y_MAX)
+
+fun aodKitsYToSlider(y: Int): Float {
+    val clamped = clampAodKitsY(y)
+    if (clamped == 0) return 0f
+    return (((clamped - AOD_KITS_Y_MIN) / 10) + 1).coerceIn(1, AOD_KITS_Y_SLIDER_MAX).toFloat()
+}
+
+fun sliderToAodKitsY(slider: Float): Int {
+    if (!slider.isFinite()) return 0
+    val step = kotlin.math.round(slider).toInt().coerceIn(0, AOD_KITS_Y_SLIDER_MAX)
+    return if (step <= 0) 0 else (AOD_KITS_Y_MIN + (step - 1) * 10).coerceIn(AOD_KITS_Y_MIN, AOD_KITS_Y_MAX)
+}
+
+fun formatAodKitsY(y: Int, language: AppLanguage): String {
+    val clamped = clampAodKitsY(y)
+    return if (clamped == 0) aodAutoLabel(language) else percent(clamped / 10, language)
+}
+
+fun clampAodChargingPos(pos: Int): Int = pos.coerceIn(AOD_CHARGING_POS_MIN, AOD_CHARGING_POS_MAX)
 
 /** A folding card of the home page, with its badge color. */
 class Section(val id: String, val icon: ImageVector, val color: Color, val items: List<Item>)
@@ -179,6 +212,7 @@ val SECTIONS = listOf(
         Item(F.IMS_ICONS, Icons.Rounded.SimCard),
         Item(F.SIM_MENUS, Icons.Rounded.SimCard),
         Item(F.BACKUP_CALLING, Icons.Rounded.CellTower),
+        Item(F.NET_ACCEL_ALL_APPS, Icons.Rounded.Speed),
         Item(F.NET_APP_CONTROLS, Icons.Rounded.Wifi),
         Item(F.NET_QUOTA_KEEP, Icons.Rounded.SignalCellularAlt),
         Item(F.NET_HOTSPOT_KEEP, Icons.Rounded.Wifi),
@@ -200,9 +234,9 @@ val SECTIONS = listOf(
         Item(F.VIDEO_SLEEP_LOCK, Icons.Rounded.Timer),
         Item(F.VIDEO_NO_HEADSUP, Icons.Rounded.NotificationsOff),
         Item(F.VIDEO_MUSIC_RADAR, Icons.Rounded.Movie),
-        Item(F.VIDEO_SCREEN_OFF_SOUND, Icons.Rounded.VolumeUp),
+        Item(F.VIDEO_SCREEN_OFF_SOUND, Icons.AutoMirrored.Rounded.VolumeUp),
         Item(F.KASHI_CALL_ALL, Icons.Rounded.VideoCall),
-        Item(F.VOLUME_SAFETY_OFF, Icons.Rounded.VolumeUp),
+        Item(F.VOLUME_SAFETY_OFF, Icons.AutoMirrored.Rounded.VolumeUp),
         Item(F.NOTIFY_SHORT_VIBRATION, Icons.Rounded.Vibration))),
     Section("system", Icons.Rounded.Info, Color(0xFF6E7787), listOf(
         Item(F.FLAG_SECURE, Icons.Rounded.Screenshot),
@@ -212,16 +246,17 @@ val SECTIONS = listOf(
         Item(F.KASHI_SYSTEM_ALL, Icons.Rounded.Info),
         Item(F.KASHI_ADS_OFF, Icons.Rounded.Block),
         Item(F.APP_INFO, Icons.Rounded.Info),
+        Item(F.APP_INFO_BUTTONS, Icons.Rounded.TouchApp),
         Item(F.APP_ICON_LAUNCH, Icons.Rounded.TouchApp),
         Item(F.APP_BATCH, Icons.Rounded.Tune),
         Item(F.FORCE_CN_PERM, Icons.Rounded.Security),
         Item(F.CRASH_LOGS, Icons.Rounded.ReportOff),
         Item(F.SIDEBAR_CLIPBOARD, Icons.Rounded.ContentPaste),
-        Item(F.SIDEBAR_GRID, Icons.Rounded.ViewSidebar),
+        Item(F.SIDEBAR_GRID, Icons.AutoMirrored.Rounded.ViewSidebar),
         Item(F.BUBBLES_ALL_APPS, Icons.Rounded.Sms),
         Item(F.SEC_HOME_CUBE, Icons.Rounded.Tune),
         Item(F.ANTI_PEEP, Icons.Rounded.Security),
-        Item(F.FREEFORM_MOTION_CUES, Icons.Rounded.ViewSidebar),
+        Item(F.FREEFORM_MOTION_CUES, Icons.AutoMirrored.Rounded.ViewSidebar),
         Item(F.PERM_NO_WAIT, Icons.Rounded.HourglassDisabled),
         Item(F.APPLOCK_SCRAMBLE, Icons.Rounded.Keyboard),
         Item(F.LOCKSCREEN_PIN_SCRAMBLE, Icons.Rounded.Keyboard),
@@ -234,8 +269,10 @@ val SECTIONS = listOf(
         Item(F.LOCK_SCORE, Icons.Rounded.Security),
         Item(F.USB_INSTALL_CHECK_OFF, Icons.Rounded.Usb),
         Item(F.DARK_MODE_ALL_APPS, Icons.Rounded.DarkMode),
+        Item(F.NIGHT_EYE_PROTECTION, Icons.Rounded.DarkMode),
         Item(F.CLIPBOARD_WHITELIST, Icons.Rounded.ContentPaste),
         Item(F.ENHANCED_KEYBOARD, Icons.Rounded.Keyboard),
+        Item(F.BACKUP_SEARCH, Icons.Rounded.Search),
         Item(F.APPLIST_UPLOAD_OFF, Icons.Rounded.CloudOff))),
     Section("privacy", Icons.Rounded.CloudOff, Color(0xFF4F6BD8), listOf(
         Item(F.PRIVACY_OPERATOR, Icons.Rounded.CellTower),
@@ -249,6 +286,7 @@ val SECTIONS = listOf(
         Item(F.MMS_OLD_DEVICE, Icons.Rounded.PhoneAndroid),
         Item(F.MMS_COPY_CODE, Icons.Rounded.ContentCopy))),
     Section("launcher", Icons.Rounded.Home, Color(0xFF658BDA), listOf(
+        Item(F.HOME_SEARCH_GOOGLE, Icons.Rounded.Search),
         Item(F.HOME_PRESTART, Icons.Rounded.Speed),
         Item(F.HOME_REPORT, Icons.Rounded.ReportOff))),
     Section("store", Icons.Rounded.Storefront, Color(0xFF1FA2A6), listOf(
@@ -281,6 +319,42 @@ val SECTIONS = listOf(
         F.CORE_PATCH.map { Item(it, Icons.Rounded.DeveloperBoard) }),
 )
 
+/** Features that relax security checks or carry recovery risks; shown with a warning icon cue. */
+val CAUTION_KEYS: Set<String> = setOf(
+    F.UPDATER_OTA_VALIDATE,
+    F.USB_INSTALL_CHECK_OFF,
+    F.MMS_FRAUD,
+    F.MMS_OVERSEAS,
+    F.CP_VERIFY,
+    F.CP_DIGEST,
+    F.CP_PREVIOUS,
+    F.CP_SHARED,
+    F.CP_AGENT,
+    F.CP_PERSISTENT,
+    F.CP_SYSTEM_UI_UID,
+    F.CP_APK_PROTECTION_REMOVE,
+    F.CP_DISABLE_SIG_VERIFY,
+)
+
+/** One option in a Miuix/Material single-choice picker dialog. */
+data class ChoiceDialogState(
+    val switchKey: String,
+    val title: String,
+    val values: List<Int>,
+    val labels: List<String>,
+    val selectedValue: Int,
+)
+
+/** One installable app entry in the background clipboard whitelist picker. */
+data class AppEntry(val packageName: String, val label: String)
+
+/** State for the multi-select background clipboard whitelist dialog. */
+data class ClipboardDialogState(
+    val title: String,
+    val apps: List<AppEntry>,
+    val selected: Set<String>,
+)
+
 /**
  * How the screen looks. [hyper] picks the HyperOS (Miuix) style, otherwise Material You.
  * [theme]: 0 follows the system, 1 light, 2 dark. [monet] and [blur] belong to the HyperOS style.
@@ -305,13 +379,39 @@ data class UiState(
     val aodOnly: Boolean = false,
     /** Native-only HyperOS launchers do not run the Java launcher hook entry. */
     val nativeLauncher: Boolean = false,
+    /** Required LSPosed scope targets that are installed on the device but not yet ticked. */
+    val missingScopes: List<String> = emptyList(),
+    /** Active single-choice picker dialog, rendered natively in Miuix or Material. */
+    val choiceDialog: ChoiceDialogState? = null,
+    /** Active clipboard allowlist picker dialog, rendered natively in Miuix or Material. */
+    val clipboardDialog: ClipboardDialogState? = null,
+    /** Feature keys unsupported on this device mapped to their DeviceCapabilities REASON_* code. */
+    val unsupportedReasons: Map<String, String> = emptyMap(),
+    /** True when the device already ships Xiaomi hardware AON (e.g. Pad 8 Pro). */
+    val hasHardwareAon: Boolean = false,
+    /** False on Wi-Fi-only tablets without telephony / dialer. */
+    val hasTelephony: Boolean = true,
 )
 
+fun isFeatureSupportedOnDevice(state: UiState, key: String): Boolean =
+    key !in state.unsupportedReasons
+
+fun supportedItems(section: Section, state: UiState): List<Item> =
+    section.items.filter { isFeatureSupportedOnDevice(state, it.key) }
+
+fun visibleSupportedSections(state: UiState): List<Section> =
+    sectionsFor(state).filter { supportedItems(it, state).isNotEmpty() }
+
+fun unsupportedItems(sections: List<Section>, state: UiState): List<Item> =
+    sections.flatMap { it.items }.filter { !isFeatureSupportedOnDevice(state, it.key) }
+
 fun featureAvailable(state: UiState, key: String): Boolean =
-    !state.nativeLauncher || (key != F.HOME_PRESTART && key != F.HOME_REPORT)
+    isFeatureSupportedOnDevice(state, key) &&
+        (!state.nativeLauncher || (key != F.HOME_PRESTART && key != F.HOME_REPORT))
 
 fun featureCanChange(state: UiState, key: String): Boolean =
-    state.connected != false && (featureAvailable(state, key) || state.values[key] == true)
+    isFeatureSupportedOnDevice(state, key) &&
+        state.connected != false && (featureAvailable(state, key) || state.values[key] == true)
 
 /** Everything the screens can ask for. */
 class Actions(
@@ -331,4 +431,22 @@ class Actions(
     val onPickChoice: (String) -> Unit = {},
     /** Opens the lock screen kits editor. */
     val onOpenKits: () -> Unit = {},
+    /** Re-requests missing LSPosed scopes (or opens LSPosed if the prompt is unavailable). */
+    val onRequestScopes: () -> Unit = {},
+    /** Applies a value selected from the native single-choice picker dialog. */
+    val onSelectChoice: (String, Int) -> Unit = { _, _ -> },
+    /** Dismisses the active single-choice picker dialog. */
+    val onDismissChoice: () -> Unit = {},
+    /** Saves the selected packages from the clipboard allowlist picker dialog. */
+    val onSaveClipboardApps: (Set<String>) -> Unit = {},
+    /** Dismisses the active clipboard allowlist picker dialog. */
+    val onDismissClipboard: () -> Unit = {},
+    /** Closes this sub-screen back to XApps Home. */
+    val onBack: () -> Unit = {},
+    /** Live-previews an integer slider value (updates UI & sends throttled live AOD broadcast). */
+    val onIntPreview: (String, Int) -> Unit = { _, _ -> },
+    /** Persists an integer slider value to remote + local preferences and sends final live broadcast. */
+    val onIntCommit: (String, Int) -> Unit = { _, _ -> },
+    /** Opens PowerKeeper's hidden CloudInfoActivity directly on devices without a dialer. */
+    val onOpenPowerKeeperMenu: () -> Unit = {},
 )

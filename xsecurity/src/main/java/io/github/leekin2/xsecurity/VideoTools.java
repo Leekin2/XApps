@@ -43,13 +43,13 @@ import org.luckypray.dexkit.query.matchers.MethodMatcher;
 final class VideoTools {
     private static final int SLEEP = 1, LOCK = 2, HEADS_UP = 3;
     private static final int[] MINUTES = {0, 15, 30, 60, 90, -1};
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static volatile Handler mainHandler;
     private static final Map<Object, Integer> OURS = Collections.synchronizedMap(new WeakHashMap<>());
-    private static int sleepStep;
-    private static long sleepAt;
+    private static volatile int sleepStep;
+    private static volatile long sleepAt;
     private static final Runnable PAUSE = VideoTools::pause;
-    private static View lockView;
-    private static Runnable activeRelease;
+    private static volatile View lockView;
+    private static volatile Runnable activeRelease;
     private final Hooks hooks;
     private final ClassLoader loader;
     private final boolean addSleepLock;
@@ -74,7 +74,11 @@ final class VideoTools {
         make.setAccessible(true);
         Object[] enumConstants = type.getEnumConstants();
         if (enumConstants == null || enumConstants.length == 0) throw new NoSuchFieldException("Video toolbox enum type empty");
-        Object anyType = enumConstants[0];
+        // Prefer an enum constant that hits the no-op default branch in VideoBoxViewAdapter's
+        // switch (e.g. SETTINGS/PRIVACY/VISUAL) so cycling Sleep Timer / No Heads-Up keeps the
+        // Video Toolbox open instead of auto-closing like SCREEN_RECORD.
+        Object keepOpenType = pickNonClosingEnum(enumConstants);
+        Object lockType = enumConstants[0];
 
         // Find the factory method: static (Context, boolean, boolean) -> GroupClass whose GroupClass has add(ItemBase).
         List<Method> factories = targets.matching("vt_factory", () -> MethodMatcher.create()
@@ -110,25 +114,34 @@ final class VideoTools {
         final Method add = addItem;
         hooks.install(factory, chain -> {
             Object result = chain.proceed();
-            if (result != null) {
-                Context ctx = (Context) chain.getArg(0);
-                int title = ctx.getResources().getIdentifier("vb_settings", "string", "com.miui.securitycenter");
-                if (addSleepLock) {
-                    Object sleep = make.newInstance(title, 0, anyType);
-                    Object lock = make.newInstance(title, 0, anyType);
-                    OURS.put(sleep, SLEEP);
-                    OURS.put(lock, LOCK);
-                    add.invoke(result, sleep);
-                    add.invoke(result, lock);
-                }
-                if (addHeadsUp) {
-                    Object hu = make.newInstance(title, 0, anyType);
-                    OURS.put(hu, HEADS_UP);
-                    add.invoke(result, hu);
+            if (result != null && chain.getArg(0) instanceof Context ctx) {
+                try {
+                    int title = ctx.getResources().getIdentifier("vb_settings", "string", "com.miui.securitycenter");
+                    if (addSleepLock) {
+                        Object sleep = make.newInstance(title, 0, keepOpenType);
+                        Object lock = make.newInstance(title, 0, lockType);
+                        OURS.put(sleep, SLEEP);
+                        OURS.put(lock, LOCK);
+                        add.invoke(result, sleep);
+                        add.invoke(result, lock);
+                    }
+                    if (addHeadsUp) {
+                        Object hu = make.newInstance(title, 0, keepOpenType);
+                        OURS.put(hu, HEADS_UP);
+                        add.invoke(result, hu);
+                    }
+                } catch (Throwable failure) {
+                    hooks.error("video toolbox quick functions add failed", failure);
                 }
             }
             return result;
         });
+        hooks.deoptimize(factory);
+        for (Method caller : factory.getDeclaringClass().getDeclaredMethods()) {
+            if (!Modifier.isAbstract(caller.getModifiers()) && !caller.equals(factory)) {
+                hooks.deoptimize(caller);
+            }
+        }
 
         // Bind cell: void (int, View) on item class.
         Method bindMethod = null;
@@ -146,35 +159,57 @@ final class VideoTools {
             bind((View) chain.getArg(1), which);
             return null;
         });
+        hooks.deoptimize(bindMethod);
 
-        hooks.install(item.getDeclaredMethod("onClick", View.class), chain -> {
+        Method onClickMethod = item.getDeclaredMethod("onClick", View.class);
+        hooks.install(onClickMethod, chain -> {
             Integer which = OURS.get(chain.getThisObject());
             if (which == null) return chain.proceed();
-            View view = (View) chain.getArg(0);
+            if (!(chain.getArg(0) instanceof View view) || view.getContext() == null) return null;
+            Context ctx = view.getContext();
             if (which == SLEEP) {
-                sleep(view.getContext());
+                sleep(ctx);
             } else if (which == LOCK) {
-                lock(view.getContext());
+                lock(ctx);
             } else if (which == HEADS_UP) {
-                int mode = KashiSecurityHooks.cycleVideoHeadsUpMode(view.getContext());
-                Toast.makeText(view.getContext(), KashiSecurityHooks.videoHeadsUpModeLabel(mode), Toast.LENGTH_SHORT).show();
+                int mode = KashiSecurityHooks.cycleVideoHeadsUpMode(ctx);
+                Toast.makeText(ctx, KashiSecurityHooks.videoHeadsUpModeLabel(mode), Toast.LENGTH_SHORT).show();
             }
             bind(view, which);
             return null;
         });
+        hooks.deoptimize(onClickMethod);
 
-        // Availability / enabled boolean() methods on item class: ours are always enabled (true) and not special-disabled.
-        for (String name : new String[] {"d", "k"}) {
-            try {
-                Method m = item.getDeclaredMethod(name);
-                if (m.getReturnType() == boolean.class) {
-                    hooks.install(m, chain -> {
-                        if (OURS.get(chain.getThisObject()) == null) return chain.proceed();
-                        return name.equals("d");
-                    });
-                }
-            } catch (NoSuchMethodException ignored) { }
+        // Availability / enabled boolean() methods on item class: ours are always enabled (true) and not special-disabled (false).
+        // Resolve strictly structurally (superclass override -> true; subclass-only boolean() -> false)
+        // with zero hardcoded R8 single-letter method names.
+        Class<?> itemSuper = item.getSuperclass();
+        for (Method m : item.getDeclaredMethods()) {
+            if (m.getReturnType() != boolean.class || m.getParameterCount() != 0
+                    || Modifier.isStatic(m.getModifiers()) || Modifier.isAbstract(m.getModifiers())) continue;
+            boolean overridesSuper = false;
+            if (itemSuper != null && itemSuper != Object.class) {
+                try {
+                    itemSuper.getDeclaredMethod(m.getName());
+                    overridesSuper = true;
+                } catch (NoSuchMethodException ignored) { }
+            }
+            final boolean answer = overridesSuper;
+            hooks.install(m, chain -> {
+                if (OURS.get(chain.getThisObject()) == null) return chain.proceed();
+                return answer;
+            });
+            hooks.deoptimize(m);
         }
+    }
+
+    private static Object pickNonClosingEnum(Object[] constants) {
+        for (String preferred : new String[]{"SETTINGS", "PRIVACY", "VISUAL", "LIGHT", "FACE"}) {
+            for (Object c : constants) {
+                if (c instanceof Enum<?> e && preferred.equals(e.name())) return c;
+            }
+        }
+        return constants[0];
     }
 
     private static Method findAddMethod(Class<?> groupClass, Class<?> itemClass) {
@@ -188,20 +223,30 @@ final class VideoTools {
         return null;
     }
 
-    /** Sleep timer label, off, "pauses in %d min", "pauses when this video ends", no length, touch lock, locked, unlocked, no heads-up. */
-    private static String[] words() {
-        switch (java.util.Locale.getDefault().getLanguage()) {
-            case "tr": return new String[] {"Uyku zamanlayıcısı", "Uyku zamanlayıcısı kapalı", "Video %d dk sonra durur", "Video bu bölüm bitince durur", "Video süresi bilinmiyor, zamanlayıcı kapalı", "Dokunma kilidi", "Dokunma kilitlendi. Açmak için kilide basılı tutun", "Dokunma kilidi açıldı", "Uyarı engeli"};
-            case "ru": return new String[] {"Таймер сна", "Таймер сна выключен", "Видео остановится через %d мин", "Видео остановится в конце", "Длина видео неизвестна, таймер выключен", "Блокировка касаний", "Касания заблокированы. Удерживайте замок, чтобы снять", "Блокировка снята", "Без баннеров"};
-            case "es": return new String[] {"Temporizador", "Temporizador apagado", "El vídeo se pausa en %d min", "El vídeo se pausa al terminar", "Duración desconocida, temporizador apagado", "Bloqueo táctil", "Toques bloqueados. Mantén el candado para desbloquear", "Toques desbloqueados", "Sin banners"};
-            case "zh": return new String[] {"睡眠定时", "睡眠定时已关闭", "视频将在 %d 分钟后暂停", "本视频结束后暂停", "无法获取视频时长，定时已关闭", "触摸锁", "已锁定触摸，长按锁图标解锁", "已解锁触摸", "屏蔽通知"};
-            default: return new String[] {"Sleep timer", "Sleep timer off", "Video pauses in %d min", "Video pauses when this one ends", "No video length to wait for, sleep timer off", "Touch lock", "Touch locked. Hold the lock icon to unlock", "Touch unlocked", "No heads-up"};
+    /** 0:Sleep, 1:off, 2:pauses in %d min, 3:pauses at end, 4:no length, 5:Touch lock, 6:locked, 7:unlocked, 8:No heads-up, 9:End short, 10:Always short. */
+    static String[] wordsForLang(String lang) {
+        switch (lang == null ? "" : lang) {
+            case "tr": return new String[] {"Uyku zamanlayıcısı", "Uyku zamanlayıcısı kapalı", "Video %d dk sonra durur", "Video bu bölüm bitince durur", "Video süresi bilinmiyor, zamanlayıcı kapalı", "Dokunma kilidi", "Dokunma kilitlendi. Açmak için kilide basılı tutun", "Dokunma kilidi açıldı", "Uyarı engeli", "Bitişte", "Her zaman"};
+            case "ru": return new String[] {"Таймер сна", "Таймер сна выключен", "Видео остановится через %d мин", "Видео остановится в конце", "Длина видео неизвестна, таймер выключен", "Блокировка касаний", "Касания заблокированы. Удерживайте замок, чтобы снять", "Блокировка снята", "Без баннеров", "В конце", "Всегда"};
+            case "es": return new String[] {"Temporizador", "Temporizador apagado", "El vídeo se pausa en %d min", "El vídeo se pausa al terminar", "Duración desconocida, temporizador apagado", "Bloqueo táctil", "Toques bloqueados. Mantén el candado para desbloquear", "Toques desbloqueados", "Sin banners", "Al final", "Siempre"};
+            case "zh": return new String[] {"睡眠定时", "睡眠定时已关闭", "视频将在 %d 分钟后暂停", "本视频结束后暂停", "无法获取视频时长，定时已关闭", "触摸锁", "已锁定触摸，长按锁图标解锁", "已解锁触摸", "屏蔽通知", "播完暂停", "始终屏蔽"};
+            default: return new String[] {"Sleep timer", "Sleep timer off", "Video pauses in %d min", "Video pauses when this one ends", "No video length to wait for, sleep timer off", "Touch lock", "Touch locked. Hold the lock icon to unlock", "Touch unlocked", "No heads-up", "End", "Always"};
         }
+    }
+
+    private static String[] words() {
+        return wordsForLang(java.util.Locale.getDefault().getLanguage());
     }
 
     private static void bind(View cell, int which) {
         if (cell == null) return;
         try {
+            // Cancel any recycled SRS_PREMIUM_SOUND async state callback stored on this cell.
+            Object pending = cell.getTag(33554432);
+            if (pending instanceof Runnable r) {
+                cell.removeCallbacks(r);
+                cell.setTag(33554432, null);
+            }
             Object holder = cell.getTag();
             if (holder == null) return;
             String[] w = words();
@@ -210,34 +255,68 @@ final class VideoTools {
             if (which == SLEEP) {
                 on = sleepStep != 0;
                 label = sleepStep == 0 ? w[0] : MINUTES[sleepStep] > 0
-                        ? String.format(java.util.Locale.getDefault(), "%d'", Math.max(1, (sleepAt - SystemClock.elapsedRealtime()) / 60_000 + 1)) : "▶|";
+                        ? String.format(java.util.Locale.getDefault(), "%d'", Math.max(1, (sleepAt - SystemClock.uptimeMillis()) / 60_000 + 1)) : w[9];
             } else if (which == LOCK) {
                 on = lockView != null;
                 label = w[5];
             } else {
                 int mode = KashiSecurityHooks.videoHeadsUpMode(cell.getContext());
                 on = mode != KashiSecurityHooks.MODE_OFF;
-                label = mode == KashiSecurityHooks.MODE_ALWAYS ? w[8] + " ★" : w[8];
+                label = mode == KashiSecurityHooks.MODE_ALWAYS ? w[10] : w[8];
             }
-            for (Field f : holder.getClass().getFields()) {
-                Object v = f.get(holder);
-                if (v instanceof TextView) { ((TextView) v).setText(label); ((TextView) v).setSelected(on); }
-                if (v instanceof ImageView) {
-                    ((ImageView) v).setImageDrawable(new Glyph(which));
-                    ((ImageView) v).setSelected(on);
-                    ((ImageView) v).setEnabled(true);
-                    ((ImageView) v).setAlpha(on ? 1f : 0.75f);
+            for (Class<?> cur = holder.getClass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                for (Field f : cur.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers())) continue;
+                    f.setAccessible(true);
+                    Object v = f.get(holder);
+                    if (v instanceof TextView tv) {
+                        // Skip & hide the recycled DYNAMIC_FPS floating badge TextView (R.id.title_float).
+                        if (isFloatingBadge(tv)) {
+                            tv.setVisibility(View.GONE);
+                        } else {
+                            tv.setVisibility(View.VISIBLE);
+                            tv.setText(label);
+                            tv.setSelected(on);
+                            tv.setEnabled(true);
+                        }
+                    }
+                    if (v instanceof ImageView iv) {
+                        // Apply dim alpha inside Glyph (never iv.setAlpha) so recycled stock cells keep full 1.0 alpha.
+                        iv.setImageDrawable(new Glyph(which, on ? 255 : 191));
+                        iv.setSelected(on);
+                        iv.setEnabled(true);
+                    }
                 }
             }
             cell.setEnabled(true);
         } catch (Throwable ignored) { }
     }
 
+    private static boolean isFloatingBadge(TextView tv) {
+        int id = tv.getId();
+        if (id == View.NO_ID) return false;
+        try {
+            return "title_float".equals(tv.getResources().getResourceEntryName(id));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     // --- Sleep timer --------------------------------------------------------------------------
+
+    private static Handler mainHandler() {
+        Handler h = mainHandler;
+        if (h == null) {
+            h = new Handler(Looper.getMainLooper());
+            mainHandler = h;
+        }
+        return h;
+    }
 
     private static void sleep(Context context) {
         String[] w = words();
-        MAIN.removeCallbacks(PAUSE);
+        Handler main = mainHandler();
+        main.removeCallbacks(PAUSE);
         sleepStep = (sleepStep + 1) % MINUTES.length;
         int minutes = MINUTES[sleepStep];
         if (minutes == 0) {
@@ -247,7 +326,7 @@ final class VideoTools {
         long delay;
         if (minutes > 0) {
             delay = minutes * 60_000L;
-            Toast.makeText(context, String.format(w[2], minutes), Toast.LENGTH_SHORT).show();
+            Toast.makeText(context, String.format(java.util.Locale.getDefault(), w[2], minutes), Toast.LENGTH_SHORT).show();
         } else {
             delay = remaining(context);
             if (delay <= 0) {
@@ -257,8 +336,9 @@ final class VideoTools {
             }
             Toast.makeText(context, w[3], Toast.LENGTH_SHORT).show();
         }
-        sleepAt = SystemClock.elapsedRealtime() + delay;
-        MAIN.postDelayed(PAUSE, delay);
+        // Align sleepAt with Handler's uptimeMillis clock so countdown display and pause never drift.
+        sleepAt = SystemClock.uptimeMillis() + delay;
+        main.postAtTime(PAUSE, sleepAt);
     }
 
     /** Time left in the video playing now, from its media session. */
@@ -273,11 +353,25 @@ final class VideoTools {
                 MediaMetadata m = c.getMetadata();
                 if (s == null || m == null || s.getState() != PlaybackState.STATE_PLAYING) continue;
                 long duration = m.getLong(MediaMetadata.METADATA_KEY_DURATION);
-                long position = s.getPosition() + (long) ((SystemClock.elapsedRealtime() - s.getLastPositionUpdateTime()) * s.getPlaybackSpeed());
-                if (duration > 0 && duration > position) return Math.max(1000L, duration - position - 1500);
+                long left = computeRemainingVideoMs(
+                        duration, s.getPosition(), s.getLastPositionUpdateTime(),
+                        s.getPlaybackSpeed(), SystemClock.elapsedRealtime());
+                if (left > 0) return left;
             }
         } catch (Throwable ignored) { }
         return -1;
+    }
+
+    /** Computes remaining playback ms, guarding against unset update timestamps or non-positive speeds. */
+    static long computeRemainingVideoMs(long durationMs, long basePosMs, long lastUpdateMs,
+                                        float playbackSpeed, long nowElapsedMs) {
+        if (durationMs <= 0) return -1;
+        long pos = Math.max(0L, basePosMs);
+        if (lastUpdateMs > 0 && nowElapsedMs > lastUpdateMs && playbackSpeed > 0f && Float.isFinite(playbackSpeed)) {
+            pos += (long) ((nowElapsedMs - lastUpdateMs) * playbackSpeed);
+        }
+        if (pos >= durationMs) return -1;
+        return Math.max(1000L, durationMs - pos - 1500L);
     }
 
     private static void pause() {
@@ -318,18 +412,19 @@ final class VideoTools {
         bg.setCornerRadius(size / 2f);
         icon.setBackground(bg);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(size, size, Gravity.CENTER_VERTICAL | Gravity.END);
-        lp.rightMargin = (int) (24 * dp);
+        lp.setMarginEnd((int) (24 * dp));
         shield.addView(icon, lp);
         Runnable release = () -> unlock(finalApp);
+        Handler main = mainHandler();
         icon.setOnTouchListener((v, e) -> {
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
                 v.setAlpha(0.5f);
-                MAIN.removeCallbacks(release);
-                MAIN.postDelayed(release, 1000);
+                main.removeCallbacks(release);
+                main.postDelayed(release, 1000);
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 v.setAlpha(1f);
-                MAIN.removeCallbacks(release);
+                main.removeCallbacks(release);
             }
             return true;
         });
@@ -350,8 +445,9 @@ final class VideoTools {
     }
 
     private static void unlock(Context context) {
-        if (activeRelease != null) {
-            MAIN.removeCallbacks(activeRelease);
+        Runnable release = activeRelease;
+        if (release != null) {
+            mainHandler().removeCallbacks(release);
             activeRelease = null;
         }
         View view = lockView;
@@ -373,8 +469,12 @@ final class VideoTools {
         private final RectF workRect = new RectF();
 
         Glyph(int kind) {
+            this(kind, 255);
+        }
+
+        Glyph(int kind, int alpha) {
             this.kind = kind;
-            paint.setColor(0xFFFFFFFF);
+            paint.setColor((Math.max(0, Math.min(255, alpha)) << 24) | 0x00FFFFFF);
             paint.setStrokeCap(Paint.Cap.ROUND);
             cut.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR));
         }

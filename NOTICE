@@ -48,12 +48,12 @@ MaterialTheme.kt, ExpressiveDialog.kt, ExpressiveSwitch.kt and SegmentedList.kt 
 AndroidX Compose/Activity/Core and Kotlin runtime are Apache-2.0 dependencies.
 libxposed API, interface and service are Apache-2.0 dependencies.
 Google-color-inspired C icons are custom artwork derived from the user supplied icon reference.
-The companion ZIP combines the requested DSP, enrollment and supplied Google systemizer functionality; its build scripts and payloads are in companion/.
+The companion ZIP combines the requested DSP, enrollment and supplied Google systemizer functionality; its build scripts and payloads are in module/.
 No private Voice Match model, account data or phone logs are included.
 
 Additional code references: https://github.com/luckyzyx/LuckyTool
 UI reference: https://github.com/LSPosed/LSPosed
-Bundled Google enrollment components remain subject to their original licenses.
+Bundled Google components (hotword enrollment, GoogleCalendarSyncAdapter.apk, and AndroidAutoStub.apk) remain subject to their original licenses.
 
 ===== XSecurity
 XSecurity
@@ -138,14 +138,22 @@ RC1844/MIUI_IME_Unlock and HyperCeiler (https://github.com/ReChronoRain/HyperCei
     EnhancedKeyboardHooks.java follows the hook points these projects use to open Xiaomi's
     keyboard bottom bar to other keyboards; written anew, no code is copied.
 
-miuix (https://github.com/miuix-kotlin-multiplatform/miuix)
-    Used for the HyperOS-style settings UI, under its own license.
+Miuix (https://github.com/compose-miuix-ui/miuix)
+    Used for the HyperOS-style settings UI, licensed under the Apache License 2.0.
 
 ===== XNotify
 XNotify (including the former XReply) is distributed under GPL-3.0 by Leekinn.
 XNotify's Super Island features (IslandHooks, ChargeIsland, MusicSpectrum) follow the approach of
 1812z/HyperIsland (MIT, https://github.com/1812z/HyperIsland), written anew for HyperOS 4; the island
 JSON fields follow D4vidDf/HyperIsland-ToolKit (Apache-2.0, https://github.com/D4vidDf/HyperIsland-ToolKit).
+
+===== FreePPS
+XApps includes xapps-freepps (freepps/ and module/bin/xapps-freepps), derived from FreePPS v1.7.0
+by Seyud (https://github.com/Seyud/FreePPS), Copyright (c) 2026 Seyud, licensed under the GNU
+General Public License v3.0 or later (GPL-3.0-or-later), combined with XApps under GPL-3.0
+section 13. Modified for XApps with configurable state/PID/lock paths, Condvar zero-wakeup
+broadcast handling, eventfd graceful shutdown, and opt-in lifecycle management. Corresponding
+source is provided in freepps/.
 
 ===== XApps
 Miuix (https://github.com/compose-miuix-ui/miuix) and DexKit (https://github.com/LuckyPray/DexKit) are Apache-2.0 dependencies.

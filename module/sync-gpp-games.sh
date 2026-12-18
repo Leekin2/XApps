@@ -3,10 +3,25 @@
 # into Qualcomm's GPP whitelist (/product/etc/displayconfig/gpp_app_list and /system_ext/etc/gpp_app_list)
 # via the module's native system/ overlay tree (mounted cleanly by KernelSU/Magisk/metamodule with
 # full SUS_MOUNT / umount hiding — zero runtime bind-mounts in /proc/self/mountinfo).
-# Optional arguments: additional package names to persist and include immediately.
+# Optional flags: --no-kill (never restart gppservice live), --boot (boot-time sync).
+# Remaining arguments: additional package names to persist and include immediately.
 
 MODDIR=${XAPPS_MODDIR:-${0%/*}}
 [ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/xapps
+
+ALLOW_KILL=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --no-kill) ALLOW_KILL=0; shift ;;
+        --boot) shift ;;
+        --) shift; break ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+case "$MODDIR" in
+    */modules_update/*) ALLOW_KILL=0 ;;
+esac
 
 PROD_LIST=/product/etc/displayconfig/gpp_app_list
 SYSEXT_LIST=/system_ext/etc/gpp_app_list
@@ -17,37 +32,126 @@ STOCK_FP=/data/adb/xapps_gpp_stock_fp
 EXTRA_PKGS=/data/adb/xapps_gpp_extra_pkgs
 LOCK_DIR=/data/adb/xapps_gpp_sync.lock
 
-# Skip all work on non-GPP devices (e.g. MediaTek or Snapdragon without Qualcomm GPP).
-if [ ! -f "$PROD_LIST" ] && [ ! -f "$SYSEXT_LIST" ] && [ ! -x /system_ext/bin/gppservice ] &&
-   [ "$(getprop ro.vendor.display.gppservice.support)" != "true" ] &&
-   [ "$(getprop ro.vendor.gpp.frc.support)" != "true" ]; then
+# Quarantine Xiaomi XRING SoCs (O1/O3 set ro.vendor.gpp.frc.support=true for FISR without Qualcomm GPP)
+# and MediaTek platforms before touching any Qualcomm GPP props or overlay files.
+IS_XRING=0
+for prop in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.product.board; do
+    pval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    case "$pval" in
+        *xring*|*o1_asic*|*o3_asic*) IS_XRING=1; break ;;
+    esac
+done
+if [ "$IS_XRING" != "1" ]; then
+    soc_mfg=$(getprop ro.soc.manufacturer 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    soc_model=$(getprop ro.soc.model 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    case "$soc_mfg:$soc_model" in
+        xiaomi:o1|xiaomi:o1*|xiaomi:o3|xiaomi:o3*) IS_XRING=1 ;;
+    esac
+fi
+if [ "$IS_XRING" != "1" ]; then
+    for prop in ro.product.device ro.product.vendor.device ro.product.odm.device ro.product.system.device; do
+        dval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+        case "$dval" in
+            dijun|jinghu|violin|yingtian|lhasa) IS_XRING=1; break ;;
+        esac
+    done
+fi
+IS_MTK=0
+for prop in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.mediatek.platform; do
+    pval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    case "$pval" in
+        mt[0-9]*|mtk|mtk_*|mtk-*|*mediatek*|*dimensity*) IS_MTK=1; break ;;
+    esac
+done
+if [ "$IS_XRING" = "1" ] || [ "$IS_MTK" = "1" ]; then
     exit 0
 fi
+
+# Require real Qualcomm gppservice binary or ro.vendor.display.gppservice.support=true;
+# never rely on standalone ro.vendor.gpp.frc.support=true.
+if [ ! -x /system_ext/bin/gppservice ] && [ ! -x /vendor/bin/gppservice ] &&
+   [ "$(getprop ro.vendor.display.gppservice.support 2>/dev/null | tr -d '\r')" != "true" ]; then
+    exit 0
+fi
+
+find_busybox() {
+    for bb in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
+        [ -x "$bb" ] && { printf '%s\n' "$bb"; return 0; }
+    done
+    command -v busybox 2>/dev/null || true
+}
+BB=$(find_busybox)
+
+apply_chcon() {
+    ctx="$1"
+    path="$2"
+    chcon "$ctx" "$path" 2>/dev/null && return 0
+    [ -n "$BB" ] && "$BB" chcon "$ctx" "$path" 2>/dev/null && return 0
+    return 1
+}
+
+same_file() {
+    if command -v cmp >/dev/null 2>&1; then
+        cmp -s "$1" "$2" 2>/dev/null
+        return $?
+    elif [ -n "$BB" ]; then
+        "$BB" cmp -s "$1" "$2" 2>/dev/null
+        return $?
+    fi
+    return 1
+}
+
+is_excluded_gpp_pkg() {
+    case "$1" in
+        # Dual-process Vulkan child renderer (:UnityKillsMe) stalls under forced Qualcomm GPP VPP.
+        com.mobile.legends) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
 TMP_LIST="/data/adb/xapps_gpp_app_list.$$.tmp"
 TMP_PKGS="/data/adb/xapps_gpp_app_list.$$.pkgs"
 TMP_PM3="/data/adb/xapps_gpp_pm3.$$.tmp"
 EXTRA_TMP="/data/adb/xapps_gpp_extra_pkgs.$$.tmp"
 STOCK_TMP="/data/adb/xapps_gpp_stock_list.$$.tmp"
+TMP_GB_DIR="/data/adb/xapps_gpp_gb.$$.tmp"
 
-find_resetprop() {
+set_prop() {
     for rp in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop /data/adb/magisk/resetprop /sbin/resetprop /debug_ramdisk/resetprop; do
-        [ -x "$rp" ] && { printf '%s\n' "$rp"; return 0; }
+        if [ -x "$rp" ]; then
+            "$rp" "$1" "$2" > /dev/null 2>&1
+            return $?
+        fi
     done
-    command -v resetprop 2>/dev/null
+    if command -v resetprop > /dev/null 2>&1; then
+        resetprop "$1" "$2" > /dev/null 2>&1
+        return $?
+    fi
+    for mg in /data/adb/magisk/magisk /sbin/magisk /system/bin/magisk; do
+        if [ -x "$mg" ]; then
+            "$mg" resetprop "$1" "$2" > /dev/null 2>&1
+            return $?
+        fi
+    done
+    return 1
 }
 
 LOCK_OWNED=0
 cleanup() {
     rm -f "$TMP_LIST" "$TMP_PKGS" "$TMP_PM3" "$EXTRA_TMP" "$STOCK_TMP"
+    rm -rf "$TMP_GB_DIR" 2>/dev/null || true
     if [ "$LOCK_OWNED" = "1" ] && [ -d "$LOCK_DIR" ]; then
         owner_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
         if [ "$owner_pid" = "$$" ]; then
             rm -rf "$LOCK_DIR" 2>/dev/null || true
         fi
+        LOCK_OWNED=0
     fi
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
 
 acquire_lock() {
     i=0
@@ -63,20 +167,27 @@ acquire_lock() {
         fi
         # If LOCK_DIR does not even exist (e.g. ENOSPC or read-only /data), fail immediately.
         [ -d "$LOCK_DIR" ] || return 1
-        old_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+        old_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null | tr -d '[:space:]')
         stale=0
-        if [ -n "$old_pid" ]; then
-            if ! kill -0 "$old_pid" 2>/dev/null ||
-               ! tr '\0' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null | grep -Fq 'sync-gpp-games.sh'; then
+        case "$old_pid" in
+            "")
+                [ "$i" -ge 3 ] && stale=1
+                ;;
+            *[!0-9]*)
                 stale=1
-            fi
-        elif [ "$i" -ge 3 ]; then
-            stale=1
-        fi
+                ;;
+            *)
+                if ! kill -0 "$old_pid" 2>/dev/null ||
+                   ! tr '\0' ' ' 2>/dev/null < "/proc/$old_pid/cmdline" | grep -Fq 'sync-gpp-games.sh'; then
+                    stale=1
+                fi
+                ;;
+        esac
         if [ "$stale" = "1" ]; then
             stale_dir="$LOCK_DIR.stale.$$"
             if mv "$LOCK_DIR" "$stale_dir" 2>/dev/null; then
                 rm -rf "$stale_dir" 2>/dev/null || true
+                i=$((i + 1))
                 continue
             fi
         fi
@@ -102,27 +213,24 @@ done
 rm -f "$LEGACY_LIVE_LIST" 2>/dev/null || true
 
 # Enable Qualcomm GPP Surface extension props immediately on GPP devices.
-RESETPROP=$(find_resetprop)
-if [ -n "$RESETPROP" ]; then
-    [ "$(getprop vendor.gpp.create_frc_extension)" = "1" ] || "$RESETPROP" vendor.gpp.create_frc_extension 1
-    [ "$(getprop vendor.gpp.dynamic.settings.enable)" = "1" ] || "$RESETPROP" vendor.gpp.dynamic.settings.enable 1
-fi
+[ "$(getprop vendor.gpp.create_frc_extension 2>/dev/null | tr -d '\r')" = "1" ] || set_prop vendor.gpp.create_frc_extension 1
+[ "$(getprop vendor.gpp.dynamic.settings.enable 2>/dev/null | tr -d '\r')" = "1" ] || set_prop vendor.gpp.dynamic.settings.enable 1
 
 # Save stock list before overlay replaces it; refresh after ROM OTA when unpatched.
-cur_fp=$(getprop ro.build.fingerprint 2>/dev/null)
-prev_fp=$(cat "$STOCK_FP" 2>/dev/null)
+cur_fp=$(getprop ro.build.fingerprint 2>/dev/null | tr -d '\r')
+prev_fp=$(cat "$STOCK_FP" 2>/dev/null | tr -d '\r')
 if [ ! -f "$STOCK_BACKUP" ] || { [ -n "$cur_fp" ] && [ "$cur_fp" != "$prev_fp" ]; }; then
     {
-        if [ -f "$PROD_LIST" ] && ! is_xapps_list "$PROD_LIST"; then
+        if [ -s "$PROD_LIST" ] && ! is_xapps_list "$PROD_LIST"; then
             cat "$PROD_LIST" 2>/dev/null
             printf '\n'
         fi
-        if [ -f "$SYSEXT_LIST" ] && ! is_xapps_list "$SYSEXT_LIST"; then
+        if [ -s "$SYSEXT_LIST" ] && ! is_xapps_list "$SYSEXT_LIST"; then
             cat "$SYSEXT_LIST" 2>/dev/null
             printf '\n'
         fi
     } > "$STOCK_TMP"
-    if [ -s "$STOCK_TMP" ]; then
+    if grep -q '[^[:space:]]' "$STOCK_TMP" 2>/dev/null; then
         mv -f "$STOCK_TMP" "$STOCK_BACKUP"
         [ -n "$cur_fp" ] && printf '%s\n' "$cur_fp" > "$STOCK_FP" 2>/dev/null
     else
@@ -133,90 +241,137 @@ fi
 # Fetch installed third-party packages once for validation and Game Turbo DB matching.
 pm list packages -3 2>/dev/null | sed -n 's/^package://p' | tr -d '\r' | sort -u > "$TMP_PM3"
 
-# Persist any newly passed package names only if valid AND installed as a third-party app.
-if [ $# -gt 0 ] && [ -s "$TMP_PM3" ]; then
+# Persist any newly passed package names only if valid, installed as a third-party app, and not excluded.
+# Also prune excluded dual-process render games from legacy EXTRA_PKGS files.
+if [ $# -gt 0 ] || [ -f "$EXTRA_PKGS" ]; then
     {
-        [ -f "$EXTRA_PKGS" ] && cat "$EXTRA_PKGS"
-        for arg in "$@"; do
-            case "$arg" in
-                *[!A-Za-z0-9_.]*|"") continue ;;
-                *.*)
-                    if printf '%s\n' "$arg" | grep -Eq '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$' &&
-                       grep -Fqx "$arg" "$TMP_PM3"; then
-                        printf '%s\n' "$arg"
-                    fi
-                    ;;
-            esac
-        done
+        if [ -f "$EXTRA_PKGS" ]; then
+            tr -d '\r' < "$EXTRA_PKGS" | while IFS= read -r epkg; do
+                [ -n "$epkg" ] || continue
+                is_excluded_gpp_pkg "$epkg" && continue
+                if [ ! -s "$TMP_PM3" ] || grep -Fqx "$epkg" "$TMP_PM3"; then
+                    printf '%s\n' "$epkg"
+                fi
+            done
+        fi
+        if [ $# -gt 0 ] && [ -s "$TMP_PM3" ]; then
+            for arg in "$@"; do
+                case "$arg" in
+                    *[!A-Za-z0-9_.]*|"") continue ;;
+                    *.*)
+                        is_excluded_gpp_pkg "$arg" && continue
+                        if printf '%s\n' "$arg" | grep -Eq '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$' &&
+                           grep -Fqx "$arg" "$TMP_PM3"; then
+                            printf '%s\n' "$arg"
+                        fi
+                        ;;
+                esac
+            done
+        fi
     } | grep -E '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$' | sort -u > "$EXTRA_TMP"
     if [ -s "$EXTRA_TMP" ]; then
         mv -f "$EXTRA_TMP" "$EXTRA_PKGS"
     else
-        rm -f "$EXTRA_TMP"
+        rm -f "$EXTRA_TMP" "$EXTRA_PKGS"
     fi
 fi
 
 {
-    # 1. Stock Qualcomm/Xiaomi entries
+    # 1. Stock Qualcomm/Xiaomi entries (never filtered)
     if [ -f "$STOCK_BACKUP" ]; then
-        grep -v '^[[:space:]]*#' "$STOCK_BACKUP" | sed 's/[[:space:]]*$//'
+        tr -d '\r' < "$STOCK_BACKUP" | grep -v '^[[:space:]]*#' | sed 's/[[:space:]]*$//'
     elif [ -f "$PROD_LIST" ]; then
-        grep -v '^[[:space:]]*#' "$PROD_LIST" | sed 's/[[:space:]]*$//'
+        tr -d '\r' < "$PROD_LIST" | grep -v '^[[:space:]]*#' | sed 's/[[:space:]]*$//'
+    elif [ -f "$SYSEXT_LIST" ]; then
+        tr -d '\r' < "$SYSEXT_LIST" | grep -v '^[[:space:]]*#' | sed 's/[[:space:]]*$//'
     fi
 
-    # 2. All Android CATEGORY_GAME / FLAG_IS_GAME packages from GameManagerService
-    dumpsys -t 5 game 2>/dev/null | sed -n 's/.*package \([A-Za-z][A-Za-z0-9_.]*\).*/\1/p'
+    # 2-4. Non-stock games (filtered to exclude incompatible dual-process render games)
+    {
+        # 2. All Android CATEGORY_GAME / FLAG_IS_GAME packages from GameManagerService
+        dumpsys -t 5 game 2>/dev/null | tr -d '\r' | sed -n 's/.*package \([A-Za-z][A-Za-z0-9_.]*\).*/\1/p'
 
-    # 3. Third-party apps registered in HyperOS Game Turbo (single-pass DB + WAL match).
-    # In SQLite record pages, 1-2 printable header bytes can precede package_name and the adjacent
-    # app_name column (typically starting with an uppercase letter) can immediately follow it
-    # (e.g. "com.mobile.legendsMobile"). Require non-package boundaries around the match so
-    # all Game Turbo games are matched while prefix false positives (com.foo vs com.foo.bar) are rejected.
-    GB_DB=/data/data/com.miui.securitycenter/databases/gamebooster.db
-    if [ -f "$GB_DB" ] && [ -s "$TMP_PM3" ]; then
-        AWK_BIN=""
-        for bb in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
-            [ -x "$bb" ] && { AWK_BIN="$bb awk"; break; }
-        done
-        [ -n "$AWK_BIN" ] || AWK_BIN=$(command -v awk 2>/dev/null || true)
-        if [ -n "$AWK_BIN" ]; then
-            {
-                cat "$GB_DB" 2>/dev/null
-                [ -f "$GB_DB-wal" ] && cat "$GB_DB-wal" 2>/dev/null
-            } | tr -cs 'A-Za-z0-9._' '\n' | grep -F '.' | $AWK_BIN '
-                NR==FNR { pkgs[++n]=$0; next }
+        # 3. Third-party apps registered in HyperOS Game Turbo.
+        # Prefer sqlite3 with (is_del IS NULL OR is_del = 0) on a snapshot copy so deleted rows,
+        # freelist pages, and quickreply_table companion apps never leak into gpp_app_list.
+        GB_DB=/data/data/com.miui.securitycenter/databases/gamebooster.db
+        if [ -f "$GB_DB" ] && [ -s "$TMP_PM3" ]; then
+            SQLITE_BIN=""
+            for sb in /system/bin/sqlite3 /vendor/bin/sqlite3 /data/adb/ksu/bin/sqlite3 /data/adb/ap/bin/sqlite3; do
+                if [ -x "$sb" ]; then
+                    SQLITE_BIN="$sb"
+                    break
+                fi
+            done
+            [ -n "$SQLITE_BIN" ] || SQLITE_BIN=$(command -v sqlite3 2>/dev/null || true)
+            SQLITE_OK=0
+            if [ -n "$SQLITE_BIN" ] && mkdir -p "$TMP_GB_DIR" 2>/dev/null &&
+               cp -f "$GB_DB" "$TMP_GB_DIR/gamebooster.db" 2>/dev/null; then
+                [ -f "$GB_DB-wal" ] && cp -f "$GB_DB-wal" "$TMP_GB_DIR/gamebooster.db-wal" 2>/dev/null || true
+                [ -f "$GB_DB-shm" ] && cp -f "$GB_DB-shm" "$TMP_GB_DIR/gamebooster.db-shm" 2>/dev/null || true
+                if gb_sql_out=$("$SQLITE_BIN" "$TMP_GB_DIR/gamebooster.db" \
+                    "SELECT package_name FROM gamebooster_table WHERE package_name IS NOT NULL AND package_name != '' AND package_name != 'none' AND (is_del IS NULL OR is_del = 0) AND (pop_game IS NULL OR pop_game = '');" \
+                    2>/dev/null); then
+                    SQLITE_OK=1
+                    printf '%s\n' "$gb_sql_out" | tr -d '\r' | grep -Fxf "$TMP_PM3" 2>/dev/null | sort -u
+                fi
+                rm -rf "$TMP_GB_DIR" 2>/dev/null || true
+            fi
+            if [ "$SQLITE_OK" != "1" ]; then
+                # Raw binary fallback when sqlite3 is absent: scan main DB file only (skip WAL churn)
+                # and filter out known non-game / companion / quick-reply package patterns.
+                AWK_BIN=""
+                if [ -n "$BB" ] && "$BB" awk 'BEGIN { exit 0 }' > /dev/null 2>&1; then
+                    AWK_BIN="$BB awk"
+                fi
+                [ -n "$AWK_BIN" ] || AWK_BIN=$(command -v awk 2>/dev/null || true)
                 {
-                    t=$0
-                    for (i=1; i<=n; i++) {
-                        p=pkgs[i]
-                        idx=index(t, p)
-                        if (idx >= 1 && idx <= 3) {
-                            prev = (idx > 1) ? substr(t, idx - 1, 1) : ""
-                            after = substr(t, idx + length(p), 1)
-                            if ((prev == "" || prev !~ /[a-z.]/) && (after == "" || after !~ /[a-z0-9_.]/)) {
-                                print p
+                    if [ -n "$AWK_BIN" ]; then
+                        cat "$GB_DB" 2>/dev/null | tr -cs 'A-Za-z0-9._' '\n' | tr -d '\r' | grep -F '.' | $AWK_BIN '
+                            NR==FNR { pkgs[++n]=$0; next }
+                            {
+                                t=$0
+                                for (i=1; i<=n; i++) {
+                                    if (i in seen) continue
+                                    p=pkgs[i]
+                                    idx=index(t, p)
+                                    if (idx >= 1 && idx <= 3) {
+                                        prev = (idx > 1) ? substr(t, idx - 1, 1) : ""
+                                        after = substr(t, idx + length(p), 1)
+                                        if ((prev == "" || prev !~ /[a-z.]/) && (after == "" || after !~ /[a-z0-9_.]/)) {
+                                            seen[i]=1
+                                            print p
+                                        }
+                                    }
+                                }
                             }
-                        }
-                    }
-                }
-            ' "$TMP_PM3" - | sort -u
-        else
-            {
-                cat "$GB_DB" 2>/dev/null
-                [ -f "$GB_DB-wal" ] && cat "$GB_DB-wal" 2>/dev/null
-            } | tr -cs 'A-Za-z0-9._' '\n' | grep -F '.' | grep -Fof "$TMP_PM3" | sort -u
+                        ' "$TMP_PM3" - | sort -u
+                    else
+                        cat "$GB_DB" 2>/dev/null | tr -cs 'A-Za-z0-9._' '\n' | tr -d '\r' | grep -F '.' | grep -Fof "$TMP_PM3" | sort -u
+                    fi
+                } | while IFS= read -r raw_pkg; do
+                    case "$raw_pkg" in
+                        ""|com.android.*|com.google.android.*|com.miui.*|com.xiaomi.*|com.microsoft.*|cn.nubia.*|com.whatsapp*|com.tencent.mm|org.telegram.*|com.facebook.*|com.instagram.*|com.twitter.*|com.discord|*.smartglass|*.leagueconnect|*.auto.*) continue ;;
+                        *) printf '%s\n' "$raw_pkg" ;;
+                    esac
+                done
+            fi
         fi
-    fi
 
-    # 4. Extra packages added dynamically on install or launch (pruned to installed apps when available)
-    if [ -f "$EXTRA_PKGS" ]; then
-        if [ -s "$TMP_PM3" ]; then
-            grep -Fxf "$TMP_PM3" "$EXTRA_PKGS" 2>/dev/null || true
-        else
-            cat "$EXTRA_PKGS"
+        # 4. Extra packages added dynamically on install or launch (pruned to installed apps when available)
+        if [ -f "$EXTRA_PKGS" ]; then
+            if [ -s "$TMP_PM3" ]; then
+                tr -d '\r' < "$EXTRA_PKGS" | grep -Fxf "$TMP_PM3" 2>/dev/null || true
+            else
+                tr -d '\r' < "$EXTRA_PKGS"
+            fi
         fi
-    fi
-} | grep -E '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$' | sort -u > "$TMP_PKGS"
+    } | while IFS= read -r cand_pkg; do
+        [ -n "$cand_pkg" ] || continue
+        is_excluded_gpp_pkg "$cand_pkg" && continue
+        printf '%s\n' "$cand_pkg"
+    done
+} | tr -d '\r' | grep -E '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$' | sort -u > "$TMP_PKGS"
 
 if ! {
     printf '#!\n'
@@ -230,30 +385,84 @@ fi
 rm -f "$TMP_PKGS"
 
 # Update the module's system/ overlay copies atomically via tmp+mv so ENOSPC never truncates
-# existing files. KernelSU/Magisk mounts them natively on boot with full SUS_MOUNT / umount
-# hiding; never create runtime bind-mounts that leak into /proc/self/mountinfo.
+# existing files. Walk every parent directory under $MODDIR/system to enforce root:root 0755 and
+# system_file SELinux labels (preventing KernelSU OverlayFS bootloops under restrictive umasks).
+# Never umount XApps's own $MODDIR/system/... overlay mount!
 CHANGED=0
+ensure_overlay_parents() {
+    rel_dir="$1"
+    [ -d "$MODDIR/system" ] || mkdir -p "$MODDIR/system" 2>/dev/null || return 1
+    chown 0:0 "$MODDIR/system" 2>/dev/null || true
+    chmod 0755 "$MODDIR/system" 2>/dev/null || return 1
+    apply_chcon "u:object_r:system_file:s0" "$MODDIR/system" || return 1
+
+    walk=""
+    created_dirs=""
+    had_ifs=${IFS+1}
+    old_ifs=$IFS
+    case $- in *f*) had_noglob=1 ;; *) had_noglob=0; set -f ;; esac
+    IFS=/
+    parent_ok=1
+    for part in $rel_dir; do
+        [ -n "$part" ] || continue
+        walk="${walk:+$walk/}$part"
+        cur_dir="$MODDIR/system/$walk"
+        if [ ! -d "$cur_dir" ]; then
+            if ! mkdir "$cur_dir" 2>/dev/null; then
+                parent_ok=0
+                break
+            fi
+            created_dirs="$cur_dir${created_dirs:+
+$created_dirs}"
+        fi
+        chown 0:0 "$cur_dir" 2>/dev/null || true
+        if ! chmod 0755 "$cur_dir" 2>/dev/null; then
+            parent_ok=0
+            break
+        fi
+        d_ctx=$(/system/bin/ls -dZ "/$walk" 2>/dev/null || ls -dZ "/$walk" 2>/dev/null)
+        d_ctx=${d_ctx%% *}
+        case "$d_ctx" in
+            u:object_r:*:s0*) ;;
+            *) d_ctx="u:object_r:system_file:s0" ;;
+        esac
+        if ! apply_chcon "$d_ctx" "$cur_dir"; then
+            parent_ok=0
+            break
+        fi
+    done
+    if [ -n "$had_ifs" ]; then IFS=$old_ifs; else unset IFS; fi
+    [ "$had_noglob" = 0 ] && set +f
+    if [ "$parent_ok" != "1" ]; then
+        if [ -n "$created_dirs" ]; then
+            printf '%s\n' "$created_dirs" | while IFS= read -r bad_dir; do
+                [ -n "$bad_dir" ] && rmdir "$bad_dir" 2>/dev/null || true
+            done
+        fi
+        return 1
+    fi
+    return 0
+}
+
 sync_overlay_copy() {
     target="$1"
     [ -f "$target" ] || return 0
     rel=${target#/}
     ov="$MODDIR/system/$rel"
-    ov_dir=${ov%/*}
-    mkdir -p "$ov_dir" 2>/dev/null || return 0
-    chown 0:0 "$ov_dir" 2>/dev/null || true
-    chmod 0755 "$ov_dir" 2>/dev/null || true
+    rel_dir=${rel%/*}
+    ensure_overlay_parents "$rel_dir" || return 0
     ctx=$(/system/bin/ls -dZ "$target" 2>/dev/null || ls -dZ "$target" 2>/dev/null)
     ctx=${ctx%% *}
     case "$ctx" in
         u:object_r:*:s0*) ;;
         *) ctx="u:object_r:system_file:s0" ;;
     esac
-    if [ ! -f "$ov" ] || ! cmp -s "$TMP_LIST" "$ov" 2>/dev/null; then
+    if [ ! -f "$ov" ] || ! same_file "$TMP_LIST" "$ov"; then
         ov_tmp="$ov.$$.tmp"
         if cp -f "$TMP_LIST" "$ov_tmp" 2>/dev/null &&
            { chown 0:0 "$ov_tmp" 2>/dev/null || true; } &&
-           chmod 644 "$ov_tmp" 2>/dev/null &&
-           { chcon "$ctx" "$ov_tmp" 2>/dev/null || true; } &&
+           chmod 0644 "$ov_tmp" 2>/dev/null &&
+           apply_chcon "$ctx" "$ov_tmp" &&
            mv -f "$ov_tmp" "$ov" 2>/dev/null; then
             CHANGED=1
         else
@@ -261,16 +470,24 @@ sync_overlay_copy() {
             return 0
         fi
     fi
-    if grep -F " $target " /proc/self/mountinfo 2>/dev/null | grep -Fq "/xapps/"; then
-        umount -l "$target" 2>/dev/null || true
-    fi
 }
 sync_overlay_copy "$PROD_LIST"
 sync_overlay_copy "$SYSEXT_LIST"
 rm -f "$TMP_LIST"
 
-# Restart gppservice only when the list actually changed so it reloads loadWhitelistApps().
-if [ "$CHANGED" = "1" ]; then
+is_game_active() {
+    gb_on=$(settings get secure gb_boosting 2>/dev/null | tr -d '\r[:space:]')
+    [ "$gb_on" = "1" ] && return 0
+    frc_en=$(getprop vendor.gpp.frc.enable 2>/dev/null | tr -d '\r[:space:]')
+    case "$frc_en" in
+        0x22|0X22) return 0 ;;
+    esac
+    return 1
+}
+
+# Restart gppservice only when the list actually changed, --no-kill was not requested,
+# and no game / active VPP session is currently running in foreground.
+if [ "$CHANGED" = "1" ] && [ "$ALLOW_KILL" = "1" ] && ! is_game_active; then
     pids=$(pidof gppservice 2>/dev/null)
     if [ -n "$pids" ]; then
         for p in $pids; do

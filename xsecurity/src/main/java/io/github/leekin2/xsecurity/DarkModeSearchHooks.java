@@ -163,9 +163,14 @@ final class DarkModeSearchHooks {
             boolean match = original && AppSearch.matches((CharSequence) title.invoke(row), packageName, state.query);
             if (match) matches++;
             if (Boolean.TRUE.equals(visible.invoke(row)) != match) setVisible.invoke(row, match);
-            if (match && matches <= 12 && !state.query.isEmpty() && loadIcon != null) {
+            if (match && matches <= 12 && !state.query.isEmpty() && loadIcon != null
+                    && packageName != null && !packageName.isEmpty()) {
                 Object fragment = state.fragment.get();
-                if (fragment != null) loadIcon.invoke(fragment, packageName, userId.getInt(fragment));
+                if (fragment != null) {
+                    try {
+                        loadIcon.invoke(fragment, packageName, userId.getInt(fragment));
+                    } catch (Throwable ignored) { }
+                }
             }
         }
         setSummary.invoke(search, state.query.isEmpty() ? words(context)[1] : state.query + " · " + matches + "/" + total);
@@ -177,6 +182,7 @@ final class DarkModeSearchHooks {
             if (fragment == null) return;
             Context context = (Context) getContext.invoke(fragment);
             if (context == null || state.dialog != null) return;
+            if (context instanceof android.app.Activity act && (act.isFinishing() || act.isDestroyed())) return;
             String[] text = words(context);
             EditText input = new EditText(context);
             input.setSingleLine(true);
@@ -197,7 +203,11 @@ final class DarkModeSearchHooks {
             state.dialog = dialog;
             dialog.setOnDismissListener(ignored -> state.dialog = null);
             input.setOnEditorActionListener((view, action, event) -> {
-                if (action != EditorInfo.IME_ACTION_SEARCH) return false;
+                boolean submit = action == EditorInfo.IME_ACTION_SEARCH
+                        || action == EditorInfo.IME_ACTION_DONE
+                        || (action == EditorInfo.IME_NULL && event != null
+                        && event.getAction() == android.view.KeyEvent.ACTION_DOWN);
+                if (!submit) return false;
                 update(state, input.getText().toString().trim());
                 dialog.dismiss();
                 return true;

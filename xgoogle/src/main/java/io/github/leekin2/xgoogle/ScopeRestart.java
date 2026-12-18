@@ -29,9 +29,10 @@ final class ScopeRestart {
     );
 
     static String command(List<String> packages, int user) throws IOException {
+        if (packages == null || packages.isEmpty()) throw new IOException("No app scope to restart");
         StringBuilder command = new StringBuilder();
         for (String name : new LinkedHashSet<>(packages)) {
-            if (FeatureScopes.SYSTEM.equals(name) || "android".equals(name) || BuildConfig.APPLICATION_ID.equals(name)) continue;
+            if (name == null || FeatureScopes.SYSTEM.equals(name) || "android".equals(name) || BuildConfig.APPLICATION_ID.equals(name)) continue;
             if (!name.matches("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+")) throw new IOException("Invalid package " + name);
             if (SOFT_RESTART_PACKAGES.contains(name)) {
                 command.append("for p in $(pidof");

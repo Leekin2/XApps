@@ -119,9 +119,10 @@ final class GoogleMapLayer {
     private Method mc2ll;
     private Field latitude;
     private Field longitude;
-    private volatile Class<?> baiduEngineClass;
+    private volatile Field baiduEngineField;
+    private volatile Field baiduBaseMapField;
+    private volatile Field baiduTileLayerField;
     private volatile Class<?> baiduBaseMapClass;
-    private volatile Class<?> baiduTileLayerClass;
     private volatile Method baiduShowLayers;
     private volatile Method baiduLayerIdByTag;
     private volatile Method baiduUpdateLayers;
@@ -148,14 +149,30 @@ final class GoogleMapLayer {
         this.loader = loader;
     }
 
+    static boolean hasBaiduSdk(ClassLoader loader) {
+        if (loader == null) return false;
+        try {
+            loader.loadClass("com.baidu.platform.comapi.basestruct.GeoPoint");
+            return true;
+        } catch (ClassNotFoundException absent) {
+            return false;
+        }
+    }
+
     void install() throws Throwable {
         // XApps and XMap carry this same layer; in one process only the first to load may draw.
         if (System.getProperty("leekin2.googlemap.layer") != null) {
             hooks.info("Find Device: Google map already provided by another module");
             return;
         }
-        System.setProperty("leekin2.googlemap.layer", "on");
-        geoPoint = loader.loadClass("com.baidu.platform.comapi.basestruct.GeoPoint").getConstructor(double.class, double.class);
+        Class<?> geoPointClass;
+        try {
+            geoPointClass = loader.loadClass("com.baidu.platform.comapi.basestruct.GeoPoint");
+        } catch (ClassNotFoundException noBaidu) {
+            hooks.info("Find Device: Baidu map SDK absent (Global build); Google map layer skipped");
+            return;
+        }
+        geoPoint = geoPointClass.getConstructor(double.class, double.class);
         Class<?> latLng = loader.loadClass("com.baidu.mapapi.model.LatLng");
         latitude = latLng.getField("latitude");
         longitude = latLng.getField("longitude");
@@ -167,8 +184,7 @@ final class GoogleMapLayer {
         Method remove = loader.loadClass(MAP + "TileOverlay").getMethod("removeTileOverlay");
         Method limits = baiduMap.getMethod("setMaxAndMinZoomLevel", float.class, float.class);
         Method tileCache = options.getMethod("setMaxTileTmp", int.class);
-        Method range = options.getDeclaredMethod("a", int.class, int.class);
-        range.setAccessible(true);
+        Method range = findZoomRangeMethod(options);
         clearLayer = clear;
         setMapType = baiduMap.getMethod("setMapType", int.class);
         // The engine's tile callback: answering here skips the SDK's lock and its log line per request.
@@ -188,8 +204,17 @@ final class GoogleMapLayer {
         for (Constructor<?> view : loader.loadClass(MAP + "TextureMapView").getDeclaredConstructors()) {
             hooks.install(view, chain -> {
                 Object result = chain.proceed();
-                hideLogo((ViewGroup) chain.getThisObject());
-                synchronized (mapViews) { mapViews.add((ViewGroup) chain.getThisObject()); }
+                ViewGroup mapView = (ViewGroup) chain.getThisObject();
+                hideLogo(mapView);
+                boolean added;
+                synchronized (mapViews) { added = mapViews.add(mapView); }
+                if (added) {
+                    mapView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                        @Override public void onViewAttachedToWindow(View v) { wakePlanner(); }
+                        @Override public void onViewDetachedFromWindow(View v) { }
+                    });
+                }
+                wakePlanner();
                 return result;
             });
         }
@@ -265,22 +290,14 @@ final class GoogleMapLayer {
             else showBaidu(map, false);
             return result;
         });
+        // Mark the layer active only after every class, callback, and hook has succeeded.
+        System.setProperty("leekin2.googlemap.layer", "on");
     }
 
     private void showBaidu(Object map, boolean visible) {
         try {
-            Class<?> engineCls = baiduEngineClass;
-            Class<?> baseCls = baiduBaseMapClass;
-            if (engineCls == null) {
-                engineCls = loader.loadClass("com.baidu.mapsdkplatform.comapi.map.b");
-                baiduEngineClass = engineCls;
-            }
-            if (baseCls == null) {
-                baseCls = loader.loadClass("com.baidu.platform.comjni.map.basemap.AppBaseMap");
-                baiduBaseMapClass = baseCls;
-            }
-            Object engine = fieldOfType(map, engineCls);
-            Object base = fieldOfType(engine, baseCls);
+            Object engine = resolveBaiduEngine(map);
+            Object base = resolveBaseMap(engine);
             Method show = baiduShowLayers;
             Method id = baiduLayerIdByTag;
             if (show == null || id == null) {
@@ -295,14 +312,140 @@ final class GoogleMapLayer {
         }
     }
 
-    private static Object fieldOfType(Object owner, Class<?> type) throws IllegalAccessException, NoSuchFieldException {
-        for (Field field : owner.getClass().getDeclaredFields()) {
-            if (field.getType() == type) {
-                field.setAccessible(true);
-                return field.get(owner);
+    private Class<?> baseMapClass() throws ClassNotFoundException {
+        Class<?> baseCls = baiduBaseMapClass;
+        if (baseCls == null) {
+            baseCls = loader.loadClass("com.baidu.platform.comjni.map.basemap.AppBaseMap");
+            baiduBaseMapClass = baseCls;
+        }
+        return baseCls;
+    }
+
+    private Object resolveBaiduEngine(Object map) throws ReflectiveOperationException {
+        Field engineField = baiduEngineField;
+        if (engineField == null || !engineField.getDeclaringClass().isInstance(map)) {
+            engineField = findEngineField(map.getClass(), baseMapClass());
+            baiduEngineField = engineField;
+        }
+        Object engine = engineField.get(map);
+        if (engine == null) throw new NoSuchFieldException("Baidu engine null");
+        return engine;
+    }
+
+    private Object resolveBaseMap(Object engine) throws ReflectiveOperationException {
+        Field baseField = baiduBaseMapField;
+        if (baseField == null || !baseField.getDeclaringClass().isInstance(engine)) {
+            baseField = findDeclaredFieldOfType(engine.getClass(), baseMapClass());
+            if (baseField == null) throw new NoSuchFieldException("AppBaseMap");
+            baiduBaseMapField = baseField;
+        }
+        Object base = baseField.get(engine);
+        if (base == null) throw new NoSuchFieldException("AppBaseMap null");
+        return base;
+    }
+
+    private Object resolveTileLayer(Object engine) throws ReflectiveOperationException {
+        Field tileField = baiduTileLayerField;
+        if (tileField == null || !tileField.getDeclaringClass().isInstance(engine)) {
+            tileField = findTileLayerField(engine);
+            baiduTileLayerField = tileField;
+        }
+        Object layer = tileField.get(engine);
+        if (layer == null) {
+            tileField = findTileLayerField(engine);
+            baiduTileLayerField = tileField;
+            layer = tileField.get(engine);
+        }
+        if (layer == null) throw new NoSuchFieldException("Baidu sdktile layer null");
+        return layer;
+    }
+
+    /** Finds TileOverlayOptions's unique (int, int) -> TileOverlayOptions zoom-range setter without R8 method names. */
+    static Method findZoomRangeMethod(Class<?> optionsClass) throws NoSuchMethodException {
+        Method found = null;
+        for (Method method : optionsClass.getDeclaredMethods()) {
+            if (java.lang.reflect.Modifier.isStatic(method.getModifiers())) continue;
+            Class<?>[] params = method.getParameterTypes();
+            if (params.length == 2 && params[0] == int.class && params[1] == int.class
+                    && method.getReturnType() == optionsClass) {
+                if (found != null) throw new NoSuchMethodException("Ambiguous TileOverlayOptions zoom range method");
+                found = method;
             }
         }
-        throw new NoSuchFieldException(type.getSimpleName());
+        if (found == null) throw new NoSuchMethodException("TileOverlayOptions zoom range method unavailable");
+        found.setAccessible(true);
+        return found;
+    }
+
+    /** Finds BaiduMap's internal engine field by type graph (the unique field whose type owns an AppBaseMap field). */
+    static Field findEngineField(Class<?> mapClass, Class<?> baseMapClass) throws NoSuchFieldException {
+        Field found = null;
+        for (Class<?> cur = mapClass; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            for (Field field : cur.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
+                Class<?> type = field.getType();
+                if (type.isPrimitive() || type == String.class) continue;
+                if (findDeclaredFieldOfType(type, baseMapClass) != null) {
+                    if (found != null) throw new NoSuchFieldException("Ambiguous Baidu engine field");
+                    found = field;
+                }
+            }
+        }
+        if (found == null) throw new NoSuchFieldException("Baidu engine field unavailable");
+        found.setAccessible(true);
+        return found;
+    }
+
+    static Field findDeclaredFieldOfType(Class<?> owner, Class<?> type) {
+        for (Class<?> cur = owner; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            for (Field field : cur.getDeclaredFields()) {
+                if (!java.lang.reflect.Modifier.isStatic(field.getModifiers()) && field.getType() == type) {
+                    field.setAccessible(true);
+                    return field;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Finds the engine's SDK tile overlay layer field by its runtime "sdktile" tag + long layerId (no R8 names). */
+    static Field findTileLayerField(Object engine) throws IllegalAccessException, NoSuchFieldException {
+        Field found = null;
+        for (Class<?> cur = engine.getClass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            for (Field field : cur.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) || field.getType().isPrimitive()) continue;
+                field.setAccessible(true);
+                Object candidate = field.get(engine);
+                if (candidate != null && hasLayerTag(candidate, "sdktile") && hasLongLayerId(candidate)) {
+                    if (found != null) throw new NoSuchFieldException("Ambiguous Baidu tile layer field");
+                    found = field;
+                }
+            }
+        }
+        if (found == null) throw new NoSuchFieldException("Baidu sdktile layer field unavailable");
+        return found;
+    }
+
+    private static boolean hasLayerTag(Object layer, String expectedTag) throws IllegalAccessException {
+        for (Class<?> cur = layer.getClass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            for (Field field : cur.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) || field.getType() != String.class) continue;
+                field.setAccessible(true);
+                if (expectedTag.equals(field.get(layer))) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasLongLayerId(Object layer) {
+        for (Class<?> cur = layer.getClass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            for (Field field : cur.getDeclaredFields()) {
+                if (!java.lang.reflect.Modifier.isStatic(field.getModifiers()) && field.getType() == long.class) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private void hideLogo(ViewGroup view) {
@@ -320,6 +463,7 @@ final class GoogleMapLayer {
         fallback = true;
         synchronized (fetchQueue) { fetchQueue.clear(); fetchQueue.notifyAll(); }
         synchronized (queue) { queue.clear(); sharpen.clear(); preload.clear(); queue.notifyAll(); }
+        wakePlanner();
         hooks.info("Find Device: Google map unreachable, using Baidu");
         mainHandler.post(() -> {
             synchronized (logos) {
@@ -378,7 +522,23 @@ final class GoogleMapLayer {
                 viewMaxY = Math.max(viewMaxY, y);
             }
             lastMissAt = now;
+            viewLock.notifyAll();
         }
+    }
+
+    private void wakePlanner() {
+        synchronized (viewLock) {
+            viewLock.notifyAll();
+        }
+    }
+
+    private boolean hasActiveMapView() {
+        synchronized (mapViews) {
+            for (ViewGroup mv : mapViews) {
+                if (mv != null && mv.isAttachedToWindow()) return true;
+            }
+        }
+        return false;
     }
 
     private synchronized void startWorkers() {
@@ -404,7 +564,16 @@ final class GoogleMapLayer {
         int plannedZoom = 0, plannedX = 0, plannedY = 0;
         while (!fallback) {
             try {
+                // Sleep with zero CPU wakeups while no map view is attached and idle.
+                synchronized (viewLock) {
+                    while (!fallback && !hasActiveMapView()
+                            && (lastMissAt == 0L || SystemClock.elapsedRealtime() - lastMissAt > 3000L)) {
+                        viewLock.wait();
+                    }
+                    if (fallback) return;
+                }
                 Thread.sleep(700);
+                if (fallback) return;
                 int zoom, minX, maxX, minY, maxY;
                 synchronized (viewLock) {
                     zoom = viewZoom;
@@ -555,6 +724,7 @@ final class GoogleMapLayer {
                 return;
             }
             if (job.prepared && !pending.add(job.key)) continue;
+            boolean handedOff = false;
             try {
                 // Not filtered by zoom: the engine asks for several levels at once, and dropping them starved the screen.
                 if (job.photo != satellite || fallback) continue;
@@ -576,6 +746,10 @@ final class GoogleMapLayer {
                         blurred.add(job.key);
                         tiles.put(job.key, bundle(preview));
                         synchronized (queue) {
+                            // Atomic handoff: clear pending before enqueuing sharpen and waking peers
+                            // so another worker never observes a stale pending entry and drops sharpen.
+                            pending.remove(job.key);
+                            handedOff = true;
                             sharpen.addFirst(new Job(job.key, job.x, job.y, job.zoom, job.photo, true));
                             if (sharpen.size() > MAX_SHARPEN) {
                                 // Long since off screen: forgetting it makes the engine ask again if it comes back.
@@ -601,7 +775,7 @@ final class GoogleMapLayer {
                     if (!delivered && ++failures >= 3 && !fallback) fallBack();
                 }
             } finally {
-                pending.remove(job.key);
+                if (!handedOff) pending.remove(job.key);
             }
         }
     }
@@ -641,21 +815,26 @@ final class GoogleMapLayer {
                 try {
                     Object layer = layers.get(map);
                     if (layer != null) clearLayer.invoke(layer);
-                    Class<?> engineCls = baiduEngineClass;
-                    Class<?> baseCls = baiduBaseMapClass;
-                    Class<?> tileCls = baiduTileLayerClass;
-                    if (engineCls == null) { engineCls = loader.loadClass("com.baidu.mapsdkplatform.comapi.map.b"); baiduEngineClass = engineCls; }
-                    if (baseCls == null) { baseCls = loader.loadClass("com.baidu.platform.comjni.map.basemap.AppBaseMap"); baiduBaseMapClass = baseCls; }
-                    if (tileCls == null) { tileCls = loader.loadClass("com.baidu.mapsdkplatform.comapi.map.x"); baiduTileLayerClass = tileCls; }
-                    Object engine = fieldOfType(map, engineCls);
-                    Object base = fieldOfType(engine, baseCls);
-                    Object tileLayer = fieldOfType(engine, tileCls);
+                    Object engine = resolveBaiduEngine(map);
+                    Object base = resolveBaseMap(engine);
                     Method updateLayers = baiduUpdateLayers;
                     if (updateLayers == null) {
                         updateLayers = base.getClass().getMethod("UpdateLayers", long.class);
                         baiduUpdateLayers = updateLayers;
                     }
-                    updateLayers.invoke(base, layerId(tileLayer));
+                    long tileId;
+                    try {
+                        tileId = layerId(resolveTileLayer(engine));
+                    } catch (ReflectiveOperationException fallbackLookup) {
+                        Method id = baiduLayerIdByTag;
+                        if (id == null) {
+                            id = base.getClass().getMethod("getLayerIDByTag", String.class);
+                            baiduLayerIdByTag = id;
+                        }
+                        tileId = (Long) id.invoke(base, "sdktile");
+                        if (tileId <= 0) throw fallbackLookup;
+                    }
+                    updateLayers.invoke(base, tileId);
                 } catch (Throwable failure) {
                     hooks.info("Find Device: Google map refresh failed: " + failure.getClass().getSimpleName());
                 }

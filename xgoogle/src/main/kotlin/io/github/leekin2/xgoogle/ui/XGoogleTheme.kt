@@ -20,8 +20,7 @@ import top.yukonga.miuix.kmp.theme.ThemeController
 @Composable
 fun XGoogleTheme(look: Look, content: @Composable () -> Unit) {
     val context = LocalContext.current
-    // The theme choice belongs to the HyperOS style; the Material screen always follows the system.
-    val dark = when (if (look.hyper) look.theme else 0) {
+    val dark = when (look.theme) {
         1 -> false
         2 -> true
         else -> isSystemInDarkTheme()

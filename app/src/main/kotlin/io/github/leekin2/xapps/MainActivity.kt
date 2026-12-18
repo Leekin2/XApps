@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -16,22 +17,41 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Backup
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.HighlightOff
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Restore
@@ -47,28 +67,34 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsControllerCompat
+import io.github.leekin2.xapps.common.DeviceCapabilities
 import io.github.leekin2.xapps.common.ServiceHub
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
 import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
+import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
+import top.yukonga.miuix.kmp.squircle.squircleBackground
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeController
@@ -93,20 +119,70 @@ private val PARTS = listOf(
 )
 
 class MainActivity : ComponentActivity() {
-    private companion object {
+    internal companion object {
         const val TAG = "XApps"
+        const val GITHUB_URL = "https://github.com/Leekin2/XApps"
+        const val TELEGRAM_URL = "https://t.me/Xgooogle"
+        const val FREEPPS_REFRESH_COOLDOWN_MS = 30_000L
         val mainHandler = Handler(Looper.getMainLooper())
         val backupInFlight = AtomicBoolean(false)
         var backupBusy by mutableStateOf(false)
         var activeInstance: MainActivity? = null
+
+        val freePpsWorker by lazy {
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "XApps-freepps-worker").apply { isDaemon = true }
+            }
+        }
+        val freePpsRefreshInFlight = AtomicBoolean(false)
+        var freePpsSnapshot by mutableStateOf(FreePpsController.Snapshot(FreePpsController.Status.LOADING))
+        var freePpsBusy by mutableStateOf(false)
+        var freePpsGeneration = 0L
+        var freePpsLastCheckedAtMs = 0L
+        var freePpsRootDenied = false
+
+        internal fun shouldRefreshFreePps(
+            busy: Boolean,
+            rootDenied: Boolean,
+            status: FreePpsController.Status,
+            lastCheckedAtMs: Long,
+            nowElapsedMs: Long,
+        ): Boolean {
+            if (busy || rootDenied) return false
+            if (lastCheckedAtMs == 0L || status == FreePpsController.Status.LOADING) return true
+            return (nowElapsedMs - lastCheckedAtMs) >= FREEPPS_REFRESH_COOLDOWN_MS
+        }
+
+        /**
+         * Picks the summary string for a hub card. Phones always keep their full stock summaries;
+         * tablets omit mentions of hardware they lack (NFC Wallet, cellular VoLTE, OLED AOD).
+         */
+        internal fun summaryResForPart(
+            partKey: String,
+            defaultSummaryRes: Int,
+            isTablet: Boolean,
+            hasAodHardware: Boolean,
+            hasNfcHce: Boolean,
+            hasTelephony: Boolean,
+        ): Int {
+            if (!isTablet) return defaultSummaryRes
+            return when (partKey) {
+                Parts.AOD -> if (!hasAodHardware) R.string.aod_summary_no_hw else defaultSummaryRes
+                Parts.GOOGLE -> if (!hasNfcHce) R.string.google_summary_tablet_no_nfc else defaultSummaryRes
+                Parts.SECURITY -> if (!hasTelephony) R.string.security_summary_tablet_no_telephony else defaultSummaryRes
+                else -> defaultSummaryRes
+            }
+        }
     }
 
     private var service by mutableStateOf<XposedService?>(null)
+    private var prefsError by mutableStateOf(false)
     private var switches by mutableStateOf(mapOf<String, Boolean>())
     private var oldInstalled by mutableStateOf(listOf<Part>())
     private var iconHidden by mutableStateOf(false)
     private var bindGeneration = 0L
     private val keyGenerations = mutableMapOf<String, Long>()
+    private val localPrefs get() = getSharedPreferences("xapps_hub_switches", MODE_PRIVATE)
 
     private val worker = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "XApps-main-worker").apply { isDaemon = true }
@@ -177,7 +253,7 @@ class MainActivity : ComponentActivity() {
                 runCatching {
                     val raw = resolver.openInputStream(uri)?.use { ConfigBackup.readBoundedUtf8(it) }
                         ?: error("Cannot open input stream")
-                    val result = ConfigBackup.importJson(current, raw)
+                    val result = ConfigBackup.importJson(current, raw, appContext)
                     result to readSwitches(current)
                 }
             } finally {
@@ -190,7 +266,16 @@ class MainActivity : ComponentActivity() {
                     if (target != null && !target.isDestroyed && target.service === current) {
                         target.applyRestoredSwitches(loaded)
                     }
-                    Toast.makeText(appContext, appContext.getString(R.string.backup_restored, result.entries), Toast.LENGTH_LONG).show()
+                    val message = if (result.skippedUnsupportedCount > 0) {
+                        appContext.getString(
+                            R.string.backup_restored_with_skipped,
+                            result.entries,
+                            result.skippedUnsupportedCount,
+                        )
+                    } else {
+                        appContext.getString(R.string.backup_restored, result.entries)
+                    }
+                    Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
                 }.onFailure { error ->
                     Log.w(TAG, "Backup restore failed", error)
                     Toast.makeText(appContext, appContext.getString(R.string.backup_invalid), Toast.LENGTH_LONG).show()
@@ -207,6 +292,7 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
                 if (!isDestroyed && service === value) {
                     bindGeneration++
+                    prefsError = false
                     service = null
                 }
             }
@@ -217,6 +303,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         activeInstance = this
         enableEdgeToEdge()
+        switches = PARTS.associate {
+            val def = Parts.defaultEnabled(it.key)
+            it.key to runCatching { localPrefs.getBoolean(it.key, def) }.getOrDefault(def)
+        }
         // ServiceHub delivers the currently bound service immediately if already connected.
         ServiceHub.register(listener)
         setContent { Theme { Screen() } }
@@ -231,6 +321,7 @@ class MainActivity : ComponentActivity() {
         oldInstalled = PARTS.filter { part ->
             runCatching { packageManager.getPackageInfo(part.oldPackage, 0) }.isSuccess
         }
+        maybeRefreshFreePpsStatus()
     }
 
     /** Hides or shows the home screen icon; the app still opens from LSPosed when hidden. */
@@ -256,18 +347,33 @@ class MainActivity : ComponentActivity() {
             keyGenerations[part.key] = (keyGenerations[part.key] ?: 0L) + 1L
         }
         switches = loaded
+        cacheSwitches(loaded)
+    }
+
+    private fun cacheSwitches(values: Map<String, Boolean>) {
+        try {
+            localPrefs.edit().apply { values.forEach { (k, v) -> putBoolean(k, v) } }.apply()
+        } catch (_: Throwable) {}
     }
 
     private fun bind(value: XposedService) {
+        prefsError = false
         service = value
         val bGen = ++bindGeneration
         val keySnapshot = keyGenerations.toMap()
         runOnWorker {
-            val loaded = readSwitches(value)
+            val loaded = readSwitchesOrNull(value)
+            if (loaded != null) cacheSwitches(loaded)
             runOnUiThread {
                 if (!isDestroyed && service === value && bindGeneration == bGen) {
-                    switches = loaded.mapValues { (k, v) ->
-                        if (keyGenerations[k] == keySnapshot[k]) v else (switches[k] ?: v)
+                    if (loaded == null) {
+                        Log.w(TAG, "Remote preferences unavailable after XposedService bind")
+                        prefsError = true
+                    } else {
+                        prefsError = false
+                        switches = loaded.mapValues { (k, v) ->
+                            if (keyGenerations[k] == keySnapshot[k]) v else (switches[k] ?: v)
+                        }
                     }
                 }
             }
@@ -276,45 +382,63 @@ class MainActivity : ComponentActivity() {
 
     private fun change(key: String, on: Boolean) {
         val current = service ?: return
-        val previous = switches[key] ?: true
+        if (prefsError) {
+            Toast.makeText(this, getString(R.string.not_connected), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val previous = switches[key] ?: Parts.defaultEnabled(key)
         val bGen = bindGeneration
         val kGen = (keyGenerations[key] ?: 0L) + 1L
         keyGenerations[key] = kGen
         switches = switches + (key to on)
+        val appContext = applicationContext
         runOnWorker(
             onRejected = {
                 if (!isDestroyed && service === current && bindGeneration == bGen && keyGenerations[key] == kGen) {
                     switches = switches + (key to previous)
                 }
+                Toast.makeText(appContext, appContext.getString(R.string.not_connected), Toast.LENGTH_SHORT).show()
             }
         ) {
-            val saved = runCatching {
-                val prefs: android.content.SharedPreferences? = current.getRemotePreferences(Parts.GROUP)
-                if (prefs == null) return@runCatching false
-                prefs.edit().putBoolean(key, on).commit()
-            }.getOrDefault(false)
-            if (!saved) {
+            val prefs = runCatching { current.getRemotePreferences(Parts.GROUP) }.getOrNull()
+            val saved = if (prefs != null) {
+                runCatching { prefs.edit().putBoolean(key, on).commit() }.getOrDefault(false)
+            } else {
+                false
+            }
+            if (saved) {
+                try { localPrefs.edit().putBoolean(key, on).apply() } catch (_: Throwable) {}
+            } else {
                 runOnUiThread {
                     if (!isDestroyed && service === current && bindGeneration == bGen && keyGenerations[key] == kGen) {
                         switches = switches + (key to previous)
+                        if (prefs == null) prefsError = true
                     }
+                    Toast.makeText(appContext, appContext.getString(R.string.not_connected), Toast.LENGTH_SHORT).show()
                 }
             }
         }
     }
 
-    private fun readSwitches(value: XposedService): Map<String, Boolean> {
-        val prefs = runCatching { value.getRemotePreferences(Parts.GROUP) }.getOrNull()
+    private fun readSwitchesOrNull(value: XposedService): Map<String, Boolean>? {
+        val prefs = runCatching { value.getRemotePreferences(Parts.GROUP) }.getOrNull() ?: return null
         return PARTS.associate { part ->
-            val enabled = runCatching { prefs?.getBoolean(part.key, true) ?: true }.getOrDefault(true)
+            val def = Parts.defaultEnabled(part.key)
+            val enabled = runCatching { prefs.getBoolean(part.key, def) }.getOrDefault(def)
             part.key to enabled
         }
     }
 
-    private fun openTruncatingOutputStream(resolver: android.content.ContentResolver, uri: Uri): OutputStream? =
-        runCatching { resolver.openOutputStream(uri, "wt") }
-            .recoverCatching { resolver.openOutputStream(uri) }
-            .getOrNull()
+    private fun readSwitches(value: XposedService): Map<String, Boolean> =
+        readSwitchesOrNull(value) ?: PARTS.associate { it.key to Parts.defaultEnabled(it.key) }
+
+    private fun openTruncatingOutputStream(resolver: android.content.ContentResolver, uri: Uri): OutputStream? {
+        for (mode in arrayOf("wt", "rwt", "w")) {
+            val stream = runCatching { resolver.openOutputStream(uri, mode) }.getOrNull()
+            if (stream != null) return stream
+        }
+        return null
+    }
 
     private fun uninstallOldPackage(pkg: String) {
         val intent = Intent(Intent.ACTION_DELETE, Uri.fromParts("package", pkg, null))
@@ -338,6 +462,14 @@ class MainActivity : ComponentActivity() {
             }
     }
 
+    private fun openUrl(url: String) {
+        runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+            .onFailure {
+                Log.w(TAG, "Could not open url: $url", it)
+                Toast.makeText(this, getString(R.string.link_open_failed, url), Toast.LENGTH_LONG).show()
+            }
+    }
+
     private fun runOnWorker(onRejected: (() -> Unit)? = null, task: () -> Unit) {
         try {
             worker.execute(task)
@@ -347,103 +479,457 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun runOnFreePpsWorker(onRejected: (() -> Unit)? = null, task: () -> Unit) {
+        try {
+            freePpsWorker.execute(task)
+        } catch (rejected: Throwable) {
+            Log.w(TAG, "FreePPS task rejected", rejected)
+            onRejected?.invoke()
+        }
+    }
+
+    private fun maybeRefreshFreePpsStatus() {
+        val now = SystemClock.elapsedRealtime()
+        if (!shouldRefreshFreePps(
+                busy = freePpsBusy,
+                rootDenied = freePpsRootDenied,
+                status = freePpsSnapshot.status,
+                lastCheckedAtMs = freePpsLastCheckedAtMs,
+                nowElapsedMs = now,
+            )
+        ) {
+            return
+        }
+        if (!freePpsRefreshInFlight.compareAndSet(false, true)) return
+        val gen = ++freePpsGeneration
+        runOnFreePpsWorker(
+            onRejected = { freePpsRefreshInFlight.set(false) }
+        ) {
+            val loaded = try {
+                FreePpsController.readStatus()
+            } finally {
+                freePpsRefreshInFlight.set(false)
+            }
+            val checkedAt = SystemClock.elapsedRealtime()
+            mainHandler.post {
+                if (gen == freePpsGeneration && !freePpsBusy) {
+                    freePpsSnapshot = loaded
+                    freePpsLastCheckedAtMs = checkedAt
+                    freePpsRootDenied = loaded.status == FreePpsController.Status.NO_ROOT
+                }
+            }
+        }
+    }
+
+    private fun toggleFreePps() {
+        if (freePpsBusy || freePpsSnapshot.status == FreePpsController.Status.LOADING) return
+        if (freePpsSnapshot.status == FreePpsController.Status.UNSUPPORTED) {
+            Toast.makeText(this, getString(R.string.freepps_toast_unsupported), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val targetEnable = !freePpsSnapshot.isActive
+        val gen = ++freePpsGeneration
+        freePpsBusy = true
+        val appContext = applicationContext
+        runOnFreePpsWorker(
+            onRejected = {
+                mainHandler.post {
+                    if (gen == freePpsGeneration) {
+                        freePpsBusy = false
+                    }
+                    Toast.makeText(appContext, appContext.getString(R.string.freepps_toast_failed), Toast.LENGTH_SHORT).show()
+                }
+            }
+        ) {
+            val result = FreePpsController.setEnabled(targetEnable)
+            val checkedAt = SystemClock.elapsedRealtime()
+            mainHandler.post {
+                if (gen == freePpsGeneration) {
+                    freePpsBusy = false
+                    freePpsSnapshot = result
+                    freePpsLastCheckedAtMs = checkedAt
+                    freePpsRootDenied = result.status == FreePpsController.Status.NO_ROOT
+                }
+                val toastRes = when (result.status) {
+                    FreePpsController.Status.ACTIVE -> when {
+                        result.tookOverStandalone -> R.string.freepps_toast_standalone_disabled
+                        result.replugHint -> R.string.freepps_toast_enabled_replug
+                        result.pdUnverified -> {
+                            Log.w(TAG, "FreePPS active but pd node reads 0 (node=${result.node})")
+                            R.string.freepps_toast_failed
+                        }
+                        else -> R.string.freepps_toast_enabled
+                    }
+                    FreePpsController.Status.INACTIVE -> R.string.freepps_toast_disabled
+                    FreePpsController.Status.UNSUPPORTED -> R.string.freepps_toast_unsupported
+                    FreePpsController.Status.NO_ROOT -> R.string.freepps_toast_no_root
+                    FreePpsController.Status.MODULE_MISSING -> R.string.freepps_toast_module_missing
+                    else -> R.string.freepps_toast_failed
+                }
+                Toast.makeText(appContext, appContext.getString(toastRes), Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     @Composable
     private fun Screen() {
-        val bar = MiuixScrollBehavior()
-        val connected = service != null
-        Scaffold(topBar = { TopAppBar(title = stringResource(R.string.app_name), subtitle = stringResource(R.string.xapps_subtitle), scrollBehavior = bar) }) { padding ->
-            LazyColumn(
-                Modifier.fillMaxHeight().overScrollVertical().nestedScroll(bar.nestedScrollConnection),
-                contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 32.dp),
-                overscrollEffect = null
-            ) {
-                item { Status(connected) }
-                if (oldInstalled.isNotEmpty()) item {
-                    SmallTitle(stringResource(R.string.group_old), Modifier.padding(top = 6.dp))
-                    Card(Modifier.padding(horizontal = 12.dp).padding(bottom = 6.dp)) {
-                        oldInstalled.forEach { part ->
-                            ArrowPreference(title = stringResource(part.title), summary = stringResource(R.string.old_summary),
-                                startAction = { Tile(Icons.Rounded.Delete, Color(0xFFE53935)) },
-                                onClick = { uninstallOldPackage(part.oldPackage) })
+        val connected = service != null && !prefsError
+        val context = LocalContext.current
+        val isTablet = remember { DeviceCapabilities.isTablet() }
+        val hasAodHardware = remember { DeviceCapabilities.hasAodHardware() }
+        val hasNfcHce = remember { DeviceCapabilities.hasNfcHce(context) }
+        val hasTelephony = remember { DeviceCapabilities.hasTelephony(context) }
+        val screenWidthDp = LocalConfiguration.current.screenWidthDp
+        val isWide = screenWidthDp >= 600
+        val isTwoColumn = screenWidthDp >= 720
+        val listModifier = if (isWide) {
+            Modifier
+                .widthIn(max = if (isTwoColumn) 840.dp else 720.dp)
+                .fillMaxWidth()
+                .fillMaxHeight()
+        } else {
+            Modifier.fillMaxWidth().fillMaxHeight()
+        }
+        val dark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
+        val githubTileColor = if (dark) Color(0xFF5E6A78) else Color(0xFF2B3137)
+        Scaffold(
+            topBar = {
+                HubTopBar(
+                    snapshot = freePpsSnapshot,
+                    busy = freePpsBusy,
+                    isWide = isWide,
+                    isTwoColumn = isTwoColumn,
+                    onToggleFreePps = ::toggleFreePps,
+                )
+            }
+        ) { padding ->
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                LazyColumn(
+                    listModifier.overScrollVertical(),
+                    contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 32.dp),
+                    overscrollEffect = null
+                ) {
+                    item { Status(connected, PARTS.count { switches[it.key] ?: Parts.defaultEnabled(it.key) }) }
+                    if (oldInstalled.isNotEmpty()) item {
+                        SmallTitle(stringResource(R.string.group_old), Modifier.padding(top = 6.dp))
+                        Card(Modifier.padding(horizontal = 12.dp).padding(bottom = 6.dp)) {
+                            oldInstalled.forEachIndexed { index, part ->
+                                if (index > 0) HorizontalDivider(Modifier.padding(start = 68.dp, end = 16.dp))
+                                ArrowPreference(title = stringResource(part.title), summary = stringResource(R.string.old_summary),
+                                    startAction = { Tile(Icons.Rounded.Delete, Color(0xFFE53935)) },
+                                    onClick = { uninstallOldPackage(part.oldPackage) })
+                            }
                         }
                     }
-                }
-                item { SmallTitle(stringResource(R.string.group_parts), Modifier.padding(top = 6.dp)) }
-                PARTS.forEach { part ->
-                    item(key = part.key) {
+                    item { SmallTitle(stringResource(R.string.group_parts), Modifier.padding(top = 6.dp)) }
+                    if (isTwoColumn) {
+                        val rows = PARTS.chunked(2)
+                        rows.forEachIndexed { rowIndex, rowParts ->
+                            item(key = "parts_row_$rowIndex") {
+                                Row(
+                                    Modifier.fillMaxWidth().height(IntrinsicSize.Max).padding(horizontal = 12.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    rowParts.forEach { part ->
+                                        PartCard(
+                                            part, connected, isTablet, hasAodHardware, hasNfcHce, hasTelephony,
+                                            Modifier.weight(1f).fillMaxHeight(),
+                                        )
+                                    }
+                                    if (rowParts.size == 1) {
+                                        Spacer(Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        PARTS.forEach { part ->
+                            item(key = part.key) {
+                                PartCard(
+                                    part, connected, isTablet, hasAodHardware, hasNfcHce, hasTelephony,
+                                    Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
+                    item(key = "backup") {
+                        SmallTitle(stringResource(R.string.group_backup), Modifier.padding(top = 6.dp))
                         Card(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                            val on = switches[part.key] ?: true
-                            SwitchPreference(checked = on, onCheckedChange = { change(part.key, it) },
-                                title = stringResource(part.title), summary = stringResource(part.summary),
-                                startAction = { Tile(part.icon, part.color) }, enabled = connected)
-                            ArrowPreference(title = stringResource(R.string.open_settings),
-                                startAction = { Tile(Icons.Rounded.Tune, null) }, enabled = on,
-                                onClick = {
-                                    runCatching { startActivity(Intent(this@MainActivity, part.settings)) }
-                                        .onFailure { Log.w(TAG, "Failed opening settings for ${part.key}", it) }
-                                })
+                            ArrowPreference(title = stringResource(R.string.backup_export),
+                                summary = stringResource(R.string.backup_export_summary),
+                                startAction = { Tile(Icons.Rounded.Backup, Color(0xFF00897B)) },
+                                enabled = connected && !backupBusy,
+                                onClick = ::launchExport)
+                            HorizontalDivider(Modifier.padding(start = 68.dp, end = 16.dp))
+                            ArrowPreference(title = stringResource(R.string.backup_import),
+                                summary = stringResource(R.string.backup_import_summary),
+                                startAction = { Tile(Icons.Rounded.Restore, Color(0xFF3949AB)) },
+                                enabled = connected && !backupBusy,
+                                onClick = ::launchImport)
                         }
                     }
-                }
-                item(key = "backup") {
-                    SmallTitle(stringResource(R.string.group_backup), Modifier.padding(top = 6.dp))
-                    Card(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                        ArrowPreference(title = stringResource(R.string.backup_export),
-                            summary = stringResource(R.string.backup_export_summary),
-                            startAction = { Tile(Icons.Rounded.Backup, Color(0xFF00897B)) },
-                            enabled = connected && !backupBusy,
-                            onClick = ::launchExport)
-                        ArrowPreference(title = stringResource(R.string.backup_import),
-                            summary = stringResource(R.string.backup_import_summary),
-                            startAction = { Tile(Icons.Rounded.Restore, Color(0xFF3949AB)) },
-                            enabled = connected && !backupBusy,
-                            onClick = ::launchImport)
+                    item(key = "icon") {
+                        Card(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                            SwitchPreference(checked = iconHidden, onCheckedChange = ::changeIconHidden,
+                                title = stringResource(R.string.xapps_hide_icon), summary = stringResource(R.string.xapps_hide_icon_summary),
+                                startAction = { Tile(Icons.Rounded.VisibilityOff, null) })
+                        }
                     }
-                }
-                item(key = "icon") {
-                    Card(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                        SwitchPreference(checked = iconHidden, onCheckedChange = ::changeIconHidden,
-                            title = stringResource(R.string.xapps_hide_icon), summary = stringResource(R.string.xapps_hide_icon_summary),
-                            startAction = { Tile(Icons.Rounded.VisibilityOff, null) })
+                    item(key = "links") {
+                        SmallTitle(stringResource(R.string.group_links), Modifier.padding(top = 6.dp))
+                        Card(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                            ArrowPreference(
+                                title = stringResource(R.string.link_github),
+                                summary = stringResource(R.string.link_github_summary),
+                                startAction = { Tile(Icons.Rounded.Code, githubTileColor) },
+                                onClick = { openUrl(GITHUB_URL) }
+                            )
+                            HorizontalDivider(Modifier.padding(start = 68.dp, end = 16.dp))
+                            ArrowPreference(
+                                title = stringResource(R.string.link_telegram),
+                                summary = stringResource(R.string.link_telegram_summary),
+                                startAction = { Tile(Icons.Rounded.Forum, Color(0xFF229ED9)) },
+                                onClick = { openUrl(TELEGRAM_URL) }
+                            )
+                        }
                     }
-                }
-                item {
-                    Text(stringResource(R.string.xapps_restart_hint) + "\n" + stringResource(R.string.xapps_version, BuildConfig.VERSION_NAME),
-                        Modifier.padding(horizontal = 28.dp, vertical = 12.dp),
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary, fontSize = 13.sp)
+                    item {
+                        Text(stringResource(R.string.xapps_restart_hint) + "\n" + stringResource(R.string.xapps_version, BuildConfig.VERSION_NAME),
+                            Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary, fontSize = 12.sp)
+                    }
                 }
             }
         }
     }
 
     @Composable
-    private fun Status(connected: Boolean) {
-        val accent = if (connected) Color(0xFF34A853) else Color(0xFFE53935)
+    private fun PartCard(
+        part: Part,
+        connected: Boolean,
+        isTablet: Boolean,
+        hasAodHardware: Boolean,
+        hasNfcHce: Boolean,
+        hasTelephony: Boolean,
+        modifier: Modifier,
+    ) {
+        Card(modifier) {
+            val on = switches[part.key] ?: Parts.defaultEnabled(part.key)
+            val summaryRes = summaryResForPart(part.key, part.summary, isTablet, hasAodHardware, hasNfcHce, hasTelephony)
+            SwitchPreference(
+                checked = on,
+                onCheckedChange = { change(part.key, it) },
+                title = stringResource(part.title),
+                summary = stringResource(summaryRes),
+                startAction = { Tile(part.icon, part.color) },
+                enabled = connected,
+            )
+            HorizontalDivider(Modifier.padding(start = 68.dp, end = 16.dp))
+            ArrowPreference(
+                title = stringResource(R.string.open_settings),
+                startAction = { Tile(Icons.Rounded.Tune, null) },
+                enabled = on,
+                onClick = {
+                    runCatching { startActivity(Intent(this@MainActivity, part.settings)) }
+                        .onFailure { Log.w(TAG, "Failed opening settings for ${part.key}", it) }
+                },
+            )
+        }
+    }
+
+    @Composable
+    private fun Status(connected: Boolean, activeParts: Int) {
+        val colors = MiuixTheme.colorScheme
+        val dark = colors.surface.luminance() < 0.5f
+        val accent = if (connected) {
+            if (dark) Color(0xFF4ADE80) else Color(0xFF1B8A3C)
+        } else {
+            if (dark) Color(0xFFFF6B6B) else Color(0xFFD32F2F)
+        }
         Card(Modifier.padding(horizontal = 12.dp).padding(top = 12.dp, bottom = 8.dp)) {
             Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp)).background(accent.copy(alpha = 0.16f)),
+                Box(Modifier.size(56.dp).squircleBackground(accent.copy(alpha = 0.16f), 18.dp),
                     contentAlignment = Alignment.Center) {
-                    Icon(if (connected) Icons.Rounded.CheckCircle else Icons.Rounded.HighlightOff, null, Modifier.size(28.dp), tint = accent)
+                    Icon(if (connected) Icons.Rounded.CheckCircle else Icons.Rounded.HighlightOff, null, Modifier.size(30.dp), tint = accent)
                 }
                 Spacer(Modifier.width(16.dp))
-                androidx.compose.foundation.layout.Column {
+                Column(Modifier.weight(1f)) {
                     Text(stringResource(if (connected) R.string.connected else R.string.not_connected),
-                        fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
+                        fontWeight = FontWeight.SemiBold, fontSize = 19.sp, color = accent)
                     Text(stringResource(if (connected) R.string.connected_summary else R.string.not_connected_summary),
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary, fontSize = 13.sp)
+                        color = colors.onSurfaceVariantSummary, fontSize = 13.sp, modifier = Modifier.padding(top = 2.dp))
+                    Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        StatusChip("$activeParts / ${PARTS.size}", accent)
+                        StatusChip(stringResource(R.string.xapps_version, BuildConfig.VERSION_NAME), colors.onSurfaceVariantSummary)
+                    }
                 }
             }
         }
     }
 
-    /** Coloured rounded square with a white icon, or a plain icon when [color] is null. */
+    @Composable
+    private fun HubTopBar(
+        snapshot: FreePpsController.Snapshot,
+        busy: Boolean,
+        isWide: Boolean,
+        isTwoColumn: Boolean,
+        onToggleFreePps: () -> Unit,
+    ) {
+        val colors = MiuixTheme.colorScheme
+        val textStyles = MiuixTheme.textStyles
+        val rowModifier = if (isWide) {
+            Modifier
+                .widthIn(max = if (isTwoColumn) 840.dp else 720.dp)
+                .fillMaxWidth()
+        } else {
+            Modifier.fillMaxWidth()
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.surface)
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(
+                modifier = rowModifier.padding(start = 24.dp, end = 16.dp, top = 16.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.app_name),
+                        style = textStyles.title1,
+                        color = colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = stringResource(R.string.xapps_subtitle),
+                        style = textStyles.subtitle,
+                        color = colors.onSurfaceVariantSummary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+                FreePpsTopAction(
+                    snapshot = snapshot,
+                    busy = busy,
+                    onClick = onToggleFreePps,
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun FreePpsTopAction(
+        snapshot: FreePpsController.Snapshot,
+        busy: Boolean,
+        onClick: () -> Unit,
+    ) {
+        val colors = MiuixTheme.colorScheme
+        val dark = colors.surface.luminance() < 0.5f
+        val loading = snapshot.status == FreePpsController.Status.LOADING
+        val active = snapshot.isActive
+        val unsupported = snapshot.status == FreePpsController.Status.UNSUPPORTED
+        val canToggle = !busy && !loading
+        val accent = when {
+            active && snapshot.pdUnverified -> if (dark) Color(0xFFFBBF24) else Color(0xFFB45309)
+            active -> if (dark) Color(0xFF4ADE80) else Color(0xFF1B8A3C)
+            else -> colors.onSurfaceVariantSummary
+        }
+        val bgAlpha = if (active) 0.16f else 0.11f
+        val borderAlpha = if (active) 0.36f else 0.22f
+        val contentAlpha = when {
+            loading || busy || unsupported -> 0.55f
+            else -> 1f
+        }
+        val label = stringResource(R.string.freepps_label)
+        val pillText = if (loading) {
+            label
+        } else {
+            val stateText = stringResource(if (active) R.string.freepps_state_on else R.string.freepps_state_off)
+            stringResource(R.string.freepps_pill_format, label, stateText)
+        }
+
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .widthIn(max = 180.dp)
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .clip(CircleShape)
+                .toggleable(
+                    value = active,
+                    enabled = canToggle,
+                    role = Role.Switch,
+                    onValueChange = { onClick() },
+                ),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 34.dp)
+                    .alpha(contentAlpha)
+                    .clip(CircleShape)
+                    .background(accent.copy(alpha = bgAlpha))
+                    .border(1.dp, accent.copy(alpha = borderAlpha), CircleShape)
+                    .padding(horizontal = 11.dp, vertical = 6.dp),
+            ) {
+                if (loading || busy) {
+                    InfiniteProgressIndicator(
+                        color = accent,
+                        size = 14.dp,
+                        strokeWidth = 1.6.dp,
+                        orbitingDotSize = 2.5.dp,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Bolt,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = accent,
+                    )
+                }
+                Text(
+                    text = pillText,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = accent,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun StatusChip(text: String, color: Color) {
+        Text(
+            text,
+            fontSize = 12.sp,
+            color = color,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(color.copy(alpha = 0.12f))
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+        )
+    }
+
+    /** Coloured squircle tile with a white icon, or a plain icon when [color] is null. */
     @Composable
     private fun Tile(icon: ImageVector, color: Color?) {
         if (color == null) {
-            Icon(icon, null, Modifier.padding(end = 14.dp).size(24.dp), tint = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            Box(Modifier.padding(end = 14.dp).size(38.dp), contentAlignment = Alignment.Center) {
+                Icon(icon, null, Modifier.size(22.dp), tint = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            }
             return
         }
-        Box(Modifier.padding(end = 14.dp).size(38.dp).clip(RoundedCornerShape(12.dp)).background(color),
+        Box(Modifier.padding(end = 14.dp).size(38.dp).squircleBackground(color, 12.dp),
             contentAlignment = Alignment.Center) {
             Icon(icon, null, Modifier.size(22.dp), tint = Color.White)
         }

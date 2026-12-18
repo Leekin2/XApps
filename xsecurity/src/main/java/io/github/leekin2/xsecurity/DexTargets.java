@@ -23,7 +23,8 @@ import org.luckypray.dexkit.wrap.DexMethod;
  * data folder, so only the first start after an update scans.
  */
 final class DexTargets implements AutoCloseable {
-    private static final int CACHE_SCHEMA = 5;
+    private static final int CACHE_SCHEMA = 7;
+    private static final String MODULE_STAMP = resolveModuleStamp();
     private static volatile boolean nativeLoaded;
     private final String apkPath;
     private final ClassLoader loader;
@@ -41,13 +42,41 @@ final class DexTargets implements AutoCloseable {
         this.cachePrefix = "xsecurity_targets_" + proc;
         cache = dataDir == null ? null : new File(dataDir, cachePrefix + ".cache");
         File apk = new File(apkPath);
-        String key = CACHE_SCHEMA + ":" + BuildConfig.VERSION_NAME + ":" + apkPath + ":" + apk.lastModified() + ":" + apk.length();
+        String key = buildCacheKey(CACHE_SCHEMA, BuildConfig.VERSION_NAME, MODULE_STAMP,
+                apkPath, apk.lastModified(), apk.length());
         if (cache != null && cache.isFile() && cache.length() < 524288) {
             try (var input = Files.newInputStream(cache.toPath())) { stored.load(input); }
             catch (IOException | IllegalArgumentException invalid) { stored.clear(); }
         }
         if (!key.equals(stored.getProperty("apk"))) stored.clear();
         stored.setProperty("apk", key);
+    }
+
+    static String buildCacheKey(int schema, String versionName, String moduleStamp,
+                                String apkPath, long lastModified, long length) {
+        return schema + ":" + versionName + ":" + moduleStamp
+                + ":" + apkPath + ":" + lastModified + ":" + length;
+    }
+
+    private static String resolveModuleStamp() {
+        StringBuilder stamp = new StringBuilder();
+        try {
+            Object code = BuildConfig.class.getField("VERSION_CODE").get(null);
+            if (code != null) stamp.append(code);
+        } catch (Throwable ignored) { }
+        try {
+            var domain = DexTargets.class.getProtectionDomain();
+            var source = domain != null ? domain.getCodeSource() : null;
+            var loc = source != null ? source.getLocation() : null;
+            if (loc != null && "file".equals(loc.getProtocol())) {
+                File mod = new File(loc.toURI());
+                if (mod.isFile()) {
+                    if (stamp.length() > 0) stamp.append('-');
+                    stamp.append(mod.lastModified()).append(':').append(mod.length());
+                }
+            }
+        } catch (Throwable ignored) { }
+        return stamp.toString();
     }
 
     private static String currentProcessSlug() {
@@ -162,9 +191,30 @@ final class DexTargets implements AutoCloseable {
         for (Class<?> c : found) {
             if (!c.getName().contains("$")) return c;
         }
-        Class<?> cur = found.get(0);
-        while (cur.getName().contains("$") && cur.getEnclosingClass() != null) {
-            cur = cur.getEnclosingClass();
+        return resolveOuterClass(found.get(0), loader);
+    }
+
+    /**
+     * Resolves the top-level outer class of a nested/anonymous class, falling back to splitting
+     * before {@code '$'} when R8 stripped {@code EnclosingMethod}/{@code InnerClasses} attributes.
+     */
+    static Class<?> resolveOuterClass(Class<?> candidate, ClassLoader loader) {
+        if (candidate == null) return null;
+        Class<?> cur = candidate;
+        while (cur.getName().contains("$")) {
+            Class<?> enclosing = null;
+            try { enclosing = cur.getEnclosingClass(); } catch (Throwable ignored) { }
+            if (enclosing != null && enclosing != cur) {
+                cur = enclosing;
+                continue;
+            }
+            int dollar = cur.getName().indexOf('$');
+            if (dollar > 0) {
+                try {
+                    return Class.forName(cur.getName().substring(0, dollar), false, loader);
+                } catch (Throwable ignored) { }
+            }
+            break;
         }
         return cur;
     }

@@ -1,7 +1,11 @@
 plugins { id 'com.android.library' }
 apply from: rootProject.file('library.gradle')
-android { namespace 'io.github.leekin2.xapps.common' }
+android {
+    namespace 'io.github.leekin2.xapps.common'
+    testOptions { unitTests.returnDefaultValues = true }
+}
 dependencies {
     compileOnly 'io.github.libxposed:api:102.0.0'
     api 'io.github.libxposed:service:102.0.0'
+    testImplementation 'junit:junit:4.13.2'
 }

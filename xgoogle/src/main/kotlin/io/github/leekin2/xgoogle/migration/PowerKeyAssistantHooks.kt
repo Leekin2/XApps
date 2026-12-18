@@ -1,9 +1,14 @@
 package io.github.leekin2.xgoogle.migration
 
+import android.content.ContentResolver
 import android.database.ContentObserver
+import android.net.Uri
+import android.os.Binder
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import java.lang.ref.WeakReference
+import java.lang.reflect.Method
 import io.github.leekin2.xgoogle.migration.compat.ModernHookBridge as XposedBridge
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook as XC_MethodHook
 import io.github.leekin2.xgoogle.migration.compat.ModernReflect as XposedHelpers
@@ -25,13 +30,33 @@ internal object PowerKeyAssistantHooks {
     private const val POWER_LONG_PRESS = "long_press_power_key"
     private const val GOOGLE_SEARCH = "launch_google_search"
     private const val NONE = "none"
+    private const val USER_ALL = -1
 
     @Volatile
     private var observer: ContentObserver? = null
+    @Volatile
+    private var activePowerRuleRef: WeakReference<Any>? = null
+
+    private val registerObserverForUserMethod: Method? by lazy {
+        runCatching {
+            ContentResolver::class.java.getMethod(
+                "registerContentObserver",
+                Uri::class.java,
+                Boolean::class.javaPrimitiveType,
+                ContentObserver::class.java,
+                Int::class.javaPrimitiveType,
+            )
+        }.getOrNull()
+    }
 
     private fun googleIsAssistant(): Boolean {
         val context = findSystemContext() ?: return true
-        return runCatching { resolveDefaultAssistant(context)?.packageName == GOOGLE_APP_PACKAGE }.getOrDefault(true)
+        val token = Binder.clearCallingIdentity()
+        return try {
+            runCatching { resolveDefaultAssistant(context)?.packageName == GOOGLE_APP_PACKAGE }.getOrDefault(true)
+        } finally {
+            Binder.restoreCallingIdentity(token)
+        }
     }
 
     fun hookSystem(classLoader: ClassLoader) {
@@ -49,6 +74,7 @@ internal object PowerKeyAssistantHooks {
                 getFunction.forEach { method ->
                     XposedBridge.hookMethod(method, object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
+                            if (param.throwable != null) return
                             if (param.args.firstOrNull() != POWER_LONG_PRESS || param.result != GOOGLE_SEARCH) return
                             if (!googleIsAssistant()) param.result = NONE
                         }
@@ -58,6 +84,7 @@ internal object PowerKeyAssistantHooks {
                 // default assistant from then on.
                 XposedBridge.hookAllMethods(powerRule, "init", object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.throwable != null) return
                         watchAssistant(param.thisObject ?: return)
                     }
                 })
@@ -69,34 +96,51 @@ internal object PowerKeyAssistantHooks {
         }
     }
 
+    private fun refreshPowerBehavior() {
+        val powerRule = activePowerRuleRef?.get() ?: return
+        runCatching {
+            val helper = XposedHelpers.getObjectField(powerRule, "mMiuiShortcutTriggerHelper") ?: return@runCatching
+            val function = XposedHelpers.callMethod(powerRule, "getFunction", POWER_LONG_PRESS) as? String
+            XposedHelpers.callMethod(helper, "setVeryLongPressPowerBehavior")
+            XposedHelpers.callMethod(helper, "setLongPressPowerBehavior", function)
+        }.onFailure { log("Power menu behavior not refreshed", it) }
+    }
+
+    private fun registerObserver(resolver: ContentResolver, uri: Uri, watcher: ContentObserver) {
+        val forUser = registerObserverForUserMethod
+        if (forUser != null && runCatching { forUser.invoke(resolver, uri, false, watcher, USER_ALL) }.isSuccess) {
+            return
+        }
+        resolver.registerContentObserver(uri, false, watcher)
+    }
+
     private fun watchAssistant(powerRule: Any) {
-        if (observer != null) return
+        activePowerRuleRef = WeakReference(powerRule)
+        if (observer != null) {
+            refreshPowerBehavior()
+            return
+        }
         val context = runCatching { XposedHelpers.getObjectField(powerRule, "mContext") as? android.content.Context }
             .getOrNull() ?: findSystemContext() ?: return
-        val apply = Runnable {
-            runCatching {
-                val helper = XposedHelpers.getObjectField(powerRule, "mMiuiShortcutTriggerHelper") ?: return@runCatching
-                val function = XposedHelpers.callMethod(powerRule, "getFunction", POWER_LONG_PRESS) as? String
-                XposedHelpers.callMethod(helper, "setVeryLongPressPowerBehavior")
-                XposedHelpers.callMethod(helper, "setLongPressPowerBehavior", function)
-            }.onFailure { log("Power menu behavior not refreshed", it) }
-        }
         val watcher = object : ContentObserver(Handler(Looper.getMainLooper())) {
-            override fun onChange(selfChange: Boolean) = apply.run()
+            override fun onChange(selfChange: Boolean) = refreshPowerBehavior()
         }
         synchronized(this) {
-            if (observer != null) return
+            if (observer != null) {
+                refreshPowerBehavior()
+                return
+            }
             val resolver = context.contentResolver
             runCatching {
-                resolver.registerContentObserver(Settings.Secure.getUriFor(SECURE_ASSISTANT), false, watcher)
-                resolver.registerContentObserver(Settings.Secure.getUriFor(SECURE_VOICE_INTERACTION_SERVICE), false, watcher)
+                registerObserver(resolver, Settings.Secure.getUriFor(SECURE_ASSISTANT), watcher)
+                registerObserver(resolver, Settings.Secure.getUriFor(SECURE_VOICE_INTERACTION_SERVICE), watcher)
                 observer = watcher
             }.onFailure {
-                runCatching { resolver.unregisterContentObserver(watcher) }
+                try { resolver.unregisterContentObserver(watcher) } catch (_: Throwable) {}
                 log("Failed to register assistant observer for power key", it)
                 return
             }
         }
-        apply.run()
+        refreshPowerBehavior()
     }
 }

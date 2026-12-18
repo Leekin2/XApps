@@ -1,14 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="module_description">XApps for HyperOS: XGoogle, XSecurity, XNotify ve XAod tek modülde. Her bölümü uygulamadan açıp kapatın.</string>
+    <string name="module_description">HyperOS için XApps: XGoogle, XSecurity, XNotify ve XAod tek modülde. Her bölümü uygulamadan açıp kapatın.</string>
+    <string name="xapps_subtitle">HyperOS için XApps</string>
     <string name="connected">LSPosed\'da etkin</string>
     <string name="connected_summary">Açık bölümler LSPosed\'da işaretli uygulamalarda çalışır.</string>
     <string name="not_connected">Etkin değil</string>
     <string name="not_connected_summary">XApps\'i LSPosed\'da etkinleştirip bu ekranı yeniden açın.</string>
     <string name="group_parts">Bölümler</string>
     <string name="google_summary">Google Asistan, Gemini, Arama için Daire Çiz, Lens, Wallet ve Google hizmetleri HyperOS\'ta</string>
-    <string name="security_summary">Güvenlik uygulaması kilitleri, Oyun Turbo ekstraları, pil sağlığı, VoLTE simgeleri ve sistem ayarları</string>
-    <string name="notify_summary">Süper Ada\'da mesajlar, her uygulamaya Xiaomi yanıt kutusu ve telefon bildirimleri Xiaomi tablette</string>
+    <string name="google_summary_tablet_no_nfc">Google Asistan, Gemini, Arama için Daire Çiz, Lens ve Google hizmetleri HyperOS\'ta</string>
+    <string name="security_summary">Güvenlik uygulaması kilit açmaları, Oyun Turbo ekstraları, pil sağlığı, VoLTE simgeleri ve sistem ayarları</string>
+    <string name="security_summary_tablet_no_telephony">Güvenlik uygulaması kilit açmaları, Oyun Turbo ekstraları, pil sağlığı ve sistem ayarları</string>
+    <string name="notify_summary">Süper Ada\'da mesajlar, her uygulamaya Xiaomi yanıt kutusu ve Xiaomi tabletlerde cihazlar arası bildirimler</string>
     <string name="open_settings">Ayarlar</string>
     <string name="xapps_restart_hint">Bir bölümü açıp kapatmak yeniden başlatınca geçerli olur.</string>
     <string name="group_old">Eski modüller</string>
@@ -17,6 +20,7 @@
     <string name="xapps_hide_icon">Ana ekran simgesini gizle</string>
     <string name="xapps_hide_icon_summary">Gizlenince uygulamayı LSPosed modül ayarlarından açın.</string>
     <string name="aod_summary">Her zaman açık ekran: zamanlayıcı, düşük pil sınırı, kenar ışığı, şarj bilgisi, çalan şarkı, kitler ve gizli stiller</string>
+    <string name="aod_summary_no_hw">Bu cihazda AOD ekranı yok; yalnızca kilit ekranı düzenleyici ve kitler kullanılabilir</string>
     <string name="group_backup">Yedekle ve geri yükle</string>
     <string name="backup_export">Ayarları yedekle</string>
     <string name="backup_export_summary">Tüm XGoogle, XSecurity, XNotify ve XAod ayarlarını JSON dosyasına kaydeder.</string>
@@ -24,6 +28,23 @@
     <string name="backup_import_summary">Daha önce kaydedilen XApps yedek dosyasını yükler; uygulamak için yeniden başlatın.</string>
     <string name="backup_exported">Yedek kaydedildi (%1$d ayar)</string>
     <string name="backup_restored">%1$d ayar geri yüklendi. Uygulamak için yeniden başlatın.</string>
+    <string name="backup_restored_with_skipped">%1$d ayar geri yüklendi (bu cihazda desteklenmeyen %2$d ayar atlandı). Uygulamak için yeniden başlatın.</string>
     <string name="backup_failed">Yedek dosyası kaydedilemedi.</string>
     <string name="backup_invalid">Geri yüklenemedi: geçersiz yedek dosyası.</string>
+    <string name="group_links">Güncellemeler ve topluluk</string>
+    <string name="link_github">GitHub</string>
+    <string name="link_github_summary">Resmî sürümler ve kaynak kodu (github.com/Leekin2/XApps)</string>
+    <string name="link_telegram">Telegram grubu</string>
+    <string name="link_telegram_summary">Güncellemeler, destek ve geri bildirim (t.me/Xgooogle)</string>
+    <string name="link_open_failed">Bağlantı açılamadı: %1$s</string>
+    <string name="freepps_state_on">Etkin</string>
+    <string name="freepps_state_off">Değil</string>
+    <string name="freepps_toast_enabled">FreePPS etkinleştirildi</string>
+    <string name="freepps_toast_enabled_replug">FreePPS etkinleştirildi. Tam PPS hızı için kabloyu çıkarıp takın.</string>
+    <string name="freepps_toast_disabled">FreePPS devre dışı bırakıldı</string>
+    <string name="freepps_toast_standalone_disabled">Bağımsız FreePPS modülü devre dışı bırakıldı, XApps FreePPS etkin.</string>
+    <string name="freepps_toast_unsupported">Bu cihazda desteklenen PPS düğümü bulunamadı.</string>
+    <string name="freepps_toast_no_root">Root izni gerekli. XApps için root yetkisi verin.</string>
+    <string name="freepps_toast_module_missing">XApps root modülü güncel değil. XGoogle içinden güncelleyin veya ZIP\'i tekrar kurun.</string>
+    <string name="freepps_toast_failed">FreePPS durumu değiştirilemedi.</string>
 </resources>

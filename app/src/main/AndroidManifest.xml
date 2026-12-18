@@ -8,6 +8,9 @@
         <package android:name="io.github.leekin2.xnotify" />
         <package android:name="io.github.leekin2.xaod" />
         <package android:name="io.github.leekin2.xreply" />
+        <!-- MiLink system service wakes XApps via GuardedXposedProvider; keep visible for UID verification. -->
+        <package android:name="com.milink.service" />
+        <package android:name="com.milink.crossdeviceservice" />
     </queries>
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
     <application

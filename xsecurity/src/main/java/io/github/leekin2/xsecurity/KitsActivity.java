@@ -18,6 +18,7 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -30,6 +31,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -45,7 +48,9 @@ public final class KitsActivity extends Activity {
     private SharedPreferences prefs;
     private List<String> order = new ArrayList<>();
     private LinearLayout rootView, preview, grid;
-    private TextView slots, layoutLabel;
+    private TextView slots, layoutLabel, positionLabel;
+    private SeekBar positionBar;
+    private int currentY;
     private TextView[] shapeOptions;
     private final List<View> gridCells = new ArrayList<>();
     private final List<String> gridIds = new ArrayList<>();
@@ -54,13 +59,18 @@ public final class KitsActivity extends Activity {
     private boolean syncingUi;
     private boolean resumedOnce;
     private float dp;
+    private final ExecutorService prefWorker = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "XSecurity-kits-prefs");
+        t.setDaemon(true);
+        return t;
+    });
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         dp = getResources().getDisplayMetrics().density;
         prefs = readRemotePreferences();
-        order = LockKits.stored(prefs);
+        order = LockKits.filterSupported(this, LockKits.stored(prefs));
         if (prefs != null) {
             LockKits.grid = LockKits.Grid.read(prefs.getString(Features.AOD_KITS_GRID, null));
             LockKits.square = prefs.getBoolean(Features.AOD_KITS_SQUARE, false);
@@ -132,8 +142,11 @@ public final class KitsActivity extends Activity {
         buildCatalogGrid();
         root.addView(grid);
 
-        root.addView(toggle(t[3], t[4], Features.AOD_KITS_ON_AOD));
+        if (Features.allowAodHardware()) {
+            root.addView(toggle(t[3], t[4], Features.AOD_KITS_ON_AOD));
+        }
         root.addView(toggle(t[5], t[6], Features.AOD_KITS_HIDE_NOTIF));
+        root.addView(positionPicker());
         root.addView(shapePicker());
         layoutLabel = label("", 16, false, 0xFFFFFFFF);
         layoutLabel.setPadding(0, px(12), 0, px(12));
@@ -156,10 +169,28 @@ public final class KitsActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(BG_COLOR);
         scroll.setClipToPadding(false);
-        scroll.addView(root);
+        scroll.setFillViewport(true);
+        int screenWidthDp = getResources().getConfiguration().screenWidthDp;
+        int effectiveDp = resolvedContentWidthDp(screenWidthDp);
+        int contentWidth = (effectiveDp > 0 && screenWidthDp > effectiveDp)
+                ? px(effectiveDp) : ViewGroup.LayoutParams.MATCH_PARENT;
+        FrameLayout container = new FrameLayout(this);
+        container.addView(root, new FrameLayout.LayoutParams(
+                contentWidth, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
+        scroll.addView(container, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         scroll.setOnApplyWindowInsetsListener((v, insets) -> {
             Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            root.setPadding(pad + bars.left, pad + bars.top, pad + bars.right, pad + bars.bottom);
+            container.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            if (effectiveDp > 0 && root.getLayoutParams() instanceof FrameLayout.LayoutParams lp) {
+                int avail = getResources().getDisplayMetrics().widthPixels - bars.left - bars.right;
+                int target = (avail > 0 && avail > px(effectiveDp))
+                        ? px(effectiveDp) : ViewGroup.LayoutParams.MATCH_PARENT;
+                if (lp.width != target) {
+                    lp.width = target;
+                    root.setLayoutParams(lp);
+                }
+            }
             return insets;
         });
         Window window = getWindow();
@@ -189,7 +220,7 @@ public final class KitsActivity extends Activity {
         // The lock screen editor or XAod panel may have changed kits, grid, shape or switches meanwhile.
         boolean changed = false;
         try {
-            List<String> now = LockKits.stored(prefs);
+            List<String> now = LockKits.filterSupported(this, LockKits.stored(prefs));
             if (!now.equals(order)) {
                 order = now;
                 changed = true;
@@ -213,6 +244,12 @@ public final class KitsActivity extends Activity {
                     boolean val = prefs.getBoolean(entry.getKey(), false);
                     if (entry.getValue().isChecked() != val) entry.getValue().setChecked(val);
                 }
+                int storedY = clampY(prefs.getInt(Features.AOD_KITS_Y, 0));
+                if (storedY != currentY) {
+                    currentY = storedY;
+                    if (positionBar != null) positionBar.setProgress(yToProgress(storedY));
+                    updatePositionLabel(storedY);
+                }
             } finally {
                 syncingUi = false;
             }
@@ -227,6 +264,7 @@ public final class KitsActivity extends Activity {
             rootView.removeCallbacks(serviceWaiter);
             serviceWaiter = null;
         }
+        prefWorker.shutdown();
         super.onDestroy();
     }
 
@@ -240,31 +278,48 @@ public final class KitsActivity extends Activity {
     private interface PrefWrite { void apply(SharedPreferences.Editor edit); }
 
     private void writePref(PrefWrite write, boolean sync) {
-        if (prefs == null) return;
+        final SharedPreferences target = prefs;
+        if (target == null) return;
+        Runnable task = () -> {
+            try {
+                SharedPreferences.Editor edit = target.edit();
+                write.apply(edit);
+                edit.commit();
+            } catch (Throwable ignored) { }
+        };
+        if (prefWorker.isShutdown()) {
+            if (sync) task.run();
+            return;
+        }
         try {
-            SharedPreferences.Editor edit = prefs.edit();
-            write.apply(edit);
-            if (sync) edit.commit(); else edit.apply();
-        } catch (Throwable ignored) { }
+            prefWorker.execute(task);
+        } catch (Throwable ignored) {
+            if (sync) task.run();
+        }
     }
 
     /** Applies the kits switch: System UI loads the lock screen kits when it starts. */
     private void restartSystemUi(Button button, String noRoot) {
         button.setEnabled(false);
         Thread t = new Thread(() -> {
+            // Flush any queued RemotePreferences commits before killing System UI / AOD.
+            if (!prefWorker.isShutdown()) {
+                try { prefWorker.submit(() -> { }).get(2, TimeUnit.SECONDS); } catch (Throwable ignored) { }
+            }
             boolean ok = false;
             Process p = null;
+            Thread reader = null;
             try {
-                String cmd = "id -u; for p in $(pidof com.miui.aod com.miui.aod:keyguardeditor com.android.systemui); do kill $p; done; true";
+                String cmd = "id -u; for p in $(pidof com.miui.aod com.miui.aod:keyguardeditor com.android.systemui); do kill \"$p\"; done; true";
                 p = new ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start();
                 try { p.getOutputStream().close(); } catch (Throwable ignored) { }
                 final InputStream in = p.getInputStream();
                 final ByteArrayOutputStream buf = new ByteArrayOutputStream();
-                Thread reader = new Thread(() -> {
+                reader = new Thread(() -> {
                     byte[] chunk = new byte[512];
                     int n;
-                    try {
-                        while ((n = in.read(chunk)) != -1) {
+                    try (InputStream stream = in) {
+                        while ((n = stream.read(chunk)) != -1) {
                             if (buf.size() < MAX_SHELL_OUTPUT) {
                                 buf.write(chunk, 0, Math.min(n, MAX_SHELL_OUTPUT - buf.size()));
                             }
@@ -276,6 +331,8 @@ public final class KitsActivity extends Activity {
                 boolean finished = p.waitFor(RESTART_TIMEOUT_SEC, TimeUnit.SECONDS);
                 if (!finished) {
                     p.destroyForcibly();
+                    reader.interrupt();
+                    try { reader.join(500); } catch (InterruptedException ignored) { }
                 } else {
                     reader.join(500);
                     String out = new String(buf.toByteArray(), StandardCharsets.UTF_8);
@@ -285,7 +342,11 @@ public final class KitsActivity extends Activity {
                 }
             } catch (Throwable ignored) {
             } finally {
-                if (p != null && p.isAlive()) p.destroyForcibly();
+                if (p != null) {
+                    try { p.getInputStream().close(); } catch (Throwable ignored) { }
+                    try { p.getErrorStream().close(); } catch (Throwable ignored) { }
+                    if (p.isAlive()) p.destroyForcibly();
+                }
             }
             final boolean done = ok;
             runOnUiThread(() -> {
@@ -314,6 +375,17 @@ public final class KitsActivity extends Activity {
         }
     }
 
+    /** Caps content width to 720 dp centered on wide tablet screens (>= 600 dp). */
+    static int maxContentWidthDp(int screenWidthDp) {
+        return screenWidthDp >= 600 ? 720 : -1;
+    }
+
+    /** Effective centered content width capped to Math.min(screenWidthDp, 720) so 600-719 dp never overflows. */
+    static int resolvedContentWidthDp(int screenWidthDp) {
+        int maxDp = maxContentWidthDp(screenWidthDp);
+        return maxDp > 0 ? Math.min(screenWidthDp, maxDp) : -1;
+    }
+
     /** Builds the static "Add kit" catalog once; later updates only dim cells or invalidate shapes. */
     private void buildCatalogGrid() {
         grid.removeAllViews();
@@ -323,7 +395,7 @@ public final class KitsActivity extends Activity {
         int size = px(64);
         LinearLayout row = null;
         int used = 0;
-        for (String id : LockKits.ALL) {
+        for (String id : LockKits.availableKits(this)) {
             int need = LockKits.slots(id);
             if (row == null || used + need > LockKits.SLOTS_PER_ROW) {
                 row = new LinearLayout(this);
@@ -470,19 +542,109 @@ public final class KitsActivity extends Activity {
         refresh();
     }
 
-    /** System UI keeps the settings it started with: send it the new choice right away. */
+    private boolean toggleState(String key) {
+        Switch sw = toggles.get(key);
+        if (sw != null) return sw.isChecked();
+        return prefs != null && prefs.getBoolean(key, false);
+    }
+
+    /** System UI and AOD keep the settings they started with: send them the new choice right away. */
     private void tellSystemUi() {
         if (prefs == null) return;
-        try {
-            sendBroadcast(new Intent(AodOverlay.ACTION_KITS).setPackage("com.android.systemui")
-                    .putExtra("order", String.join(",", order))
-                    .putExtra("on_aod", prefs.getBoolean(Features.AOD_KITS_ON_AOD, false))
-                    .putExtra("hide_notif", prefs.getBoolean(Features.AOD_KITS_HIDE_NOTIF, false))
-                    .putExtra("y", prefs.getInt(Features.AOD_KITS_Y, 0))
-                    .putExtra("enabled", prefs.getBoolean(Features.AOD_KITS, false))
-                    .putExtra("grid", prefs.getString(Features.AOD_KITS_GRID, LockKits.Grid.WIDE.name()))
-                    .putExtra("square", prefs.getBoolean(Features.AOD_KITS_SQUARE, false)));
-        } catch (Throwable ignored) { }
+        boolean onAod = toggleState(Features.AOD_KITS_ON_AOD);
+        boolean hideNotif = toggleState(Features.AOD_KITS_HIDE_NOTIF);
+        boolean enabled = toggleState(Features.AOD_KITS);
+        String gridName = LockKits.grid.name();
+        boolean squareShape = LockKits.square;
+        for (String targetPkg : new String[] {"com.android.systemui", "com.miui.aod"}) {
+            try {
+                sendBroadcast(new Intent(AodOverlay.ACTION_KITS).setPackage(targetPkg)
+                        .putExtra("order", String.join(",", order))
+                        .putExtra("on_aod", onAod)
+                        .putExtra("hide_notif", hideNotif)
+                        .putExtra("y", currentY)
+                        .putExtra("enabled", enabled)
+                        .putExtra("grid", gridName)
+                        .putExtra("square", squareShape));
+            } catch (Throwable ignored) { }
+        }
+    }
+
+    private static final int Y_MIN = 60;
+    private static final int Y_MAX = 900;
+    private static final int Y_SLIDER_MAX = 85; // 0 = Auto, 1..85 = 6%..90% (60..900)
+
+    static int clampY(int y) {
+        if (y <= 0) return 0;
+        return Math.max(Y_MIN, Math.min(Y_MAX, y));
+    }
+
+    static int yToProgress(int y) {
+        if (y <= 0) return 0;
+        return Math.max(1, Math.min(Y_SLIDER_MAX, ((clampY(y) - Y_MIN) / 10) + 1));
+    }
+
+    static int progressToY(int progress) {
+        if (progress <= 0) return 0;
+        return Math.min(Y_MAX, Y_MIN + (progress - 1) * 10);
+    }
+
+    private View positionPicker() {
+        String[] p = positionTexts();
+        currentY = clampY(prefs != null ? prefs.getInt(Features.AOD_KITS_Y, 0) : 0);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, px(10), 0, px(10));
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(label(p[0], 16, false, 0xFFFFFFFF),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        positionLabel = label("", 13, false, 0xCCFFFFFF);
+        header.addView(positionLabel);
+        box.addView(header);
+        TextView desc = label(p[1], 12, false, 0x99FFFFFF);
+        desc.setPadding(0, px(2), 0, px(8));
+        box.addView(desc);
+        SeekBar bar = new SeekBar(this);
+        bar.setMax(Y_SLIDER_MAX); // 0 = Auto, 1..85 = 6%..90% (60..900)
+        bar.setProgress(yToProgress(currentY));
+        bar.setEnabled(prefs != null);
+        positionBar = bar;
+        updatePositionLabel(currentY);
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (syncingUi || !fromUser || prefs == null) return;
+                currentY = progressToY(progress);
+                updatePositionLabel(currentY);
+                tellSystemUi();
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) { }
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                if (prefs == null) return;
+                int y = currentY;
+                writePref(edit -> edit.putInt(Features.AOD_KITS_Y, y), false);
+                tellSystemUi();
+            }
+        });
+        box.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return box;
+    }
+
+    private void updatePositionLabel(int y) {
+        if (positionLabel == null) return;
+        String[] p = positionTexts();
+        positionLabel.setText(y <= 0 ? p[2] : (y / 10) + "%");
+    }
+
+    private static String[] positionTexts() {
+        switch (lang()) {
+            case "tr": return new String[] {"Dikey konum", "Kilit ekranı ve AOD kitlerinin saatten sonraki yüksekliği", "Otomatik"};
+            case "ru": return new String[] {"Вертикальное положение", "Высота виджетов экрана блокировки и AOD", "Авто"};
+            case "es": return new String[] {"Posición vertical", "Altura de los kits en pantalla de bloqueo y AOD", "Automático"};
+            case "zh": return new String[] {"垂直位置", "锁屏与息屏小组件的垂直高度", "自动"};
+            default: return new String[] {"Vertical position", "Vertical height of lock screen & AOD kits", "Auto"};
+        }
     }
 
     /** kashi's "Kit shape": pill & circle, or rounded square & rectangle. */

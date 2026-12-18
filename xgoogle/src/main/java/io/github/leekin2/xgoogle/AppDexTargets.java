@@ -23,7 +23,7 @@ import org.luckypray.dexkit.wrap.DexMethod;
  * API reference: https://luckypray.org/DexKit/en/guide/example.html
  */
 public final class AppDexTargets implements AutoCloseable {
-    private static final int CACHE_SCHEMA = 2;
+    private static final int CACHE_SCHEMA = 3;
     private static volatile boolean nativeLoaded;
     private final String apkPath;
     private final ClassLoader loader;
@@ -38,7 +38,7 @@ public final class AppDexTargets implements AutoCloseable {
         this.loader = loader;
         cache = dataDir == null ? null : new File(dataDir, "xgoogle_app_targets_v1.cache");
         File apk = new File(apkPath);
-        String key = CACHE_SCHEMA + ":" + apkPath + ":" + apk.lastModified() + ":" + apk.length();
+        String key = cacheKey(apkPath, apk.lastModified(), apk.length());
         if (cache != null && cache.isFile() && cache.length() < 65536) {
             try (var input = Files.newInputStream(cache.toPath())) { stored.load(input); }
             catch (IOException | IllegalArgumentException invalid) { stored.clear(); }
@@ -49,22 +49,30 @@ public final class AppDexTargets implements AutoCloseable {
 
     List<Method> resolve(String feature) throws ReflectiveOperationException {
         // A revised Lens locator must not reuse the old one's miss for the same Google APK.
-        String cacheKey = FeaturePolicy.LENS.equals(feature) ? feature + ".controllers-v6" : feature;
+        String cacheKey = FeaturePolicy.LENS.equals(feature) ? feature + ".controllers-v7" : feature;
         if (!cacheKey.equals(feature) && stored.remove(feature) != null) dirty = true;
-        if (FeaturePolicy.LENS.equals(feature) && stored.remove(feature + ".controllers-v2") != null) dirty = true;
+        if (FeaturePolicy.LENS.equals(feature)) {
+            if (stored.remove(feature + ".controllers-v2") != null) dirty = true;
+            if (stored.remove(feature + ".controllers-v6") != null) dirty = true;
+        }
         String saved = stored.getProperty(cacheKey);
         if (saved != null) {
-            if (saved.isEmpty()) return List.of();
-            try {
-                List<Method> methods = new ArrayList<>();
-                for (String descriptor : saved.split("\n"))
-                    methods.add(new DexMethod(descriptor).getMethodInstance(loader));
-                if (valid(feature, methods)) return methods;
-            } catch (ReflectiveOperationException | RuntimeException | LinkageError invalid) {
-                // Stale or incompatible cached targets require a fresh scan.
+            if (saved.isEmpty()) {
+                // Never honor a poisoned empty negative cache written by an unloaded split process.
+                stored.remove(cacheKey);
+                dirty = true;
+            } else {
+                try {
+                    List<Method> methods = new ArrayList<>();
+                    for (String descriptor : saved.split("\n"))
+                        methods.add(new DexMethod(descriptor).getMethodInstance(loader));
+                    if (valid(feature, methods)) return methods;
+                } catch (ReflectiveOperationException | RuntimeException | LinkageError invalid) {
+                    // Stale or incompatible cached targets require a fresh scan.
+                }
+                stored.remove(cacheKey);
+                dirty = true;
             }
-            stored.remove(cacheKey);
-            dirty = true;
         }
         if (bridge == null) {
             loadNative();
@@ -75,9 +83,7 @@ public final class AppDexTargets implements AutoCloseable {
             default -> throw new IllegalArgumentException("Unsupported dynamic feature");
         };
         if (methods.isEmpty()) {
-            // Only deterministic misses are cached; thrown scan/binding errors are retried.
-            stored.setProperty(cacheKey, "");
-            dirty = true;
+            // Never cache empty misses into shared app dataDir (multi-process split poisoning).
             return methods;
         }
         if (!valid(feature, methods)) return List.of();
@@ -88,11 +94,14 @@ public final class AppDexTargets implements AutoCloseable {
         return methods;
     }
 
+    static String cacheKey(String apkPath, long lastModified, long length) {
+        return CACHE_SCHEMA + ":" + BuildConfig.VERSION_NAME + ":" + apkPath + ":" + lastModified + ":" + length;
+    }
+
     private static boolean valid(String feature, List<Method> methods) {
-        if (methods.size() < 2 || methods.size() > 514) return false;
+        if (methods.size() < 2 || methods.size() > 515) return false;
         if (FeaturePolicy.LENS.equals(feature)) {
-            return LensBinding.isPair(methods.get(0), methods.get(1))
-                    || LensBinding.is1775Pair(methods.get(0), methods.get(1));
+            return LensBinding.predicateCount(methods) >= 2;
         }
         return false;
     }
@@ -118,38 +127,32 @@ public final class AppDexTargets implements AutoCloseable {
                 catch (ReflectiveOperationException | LinkageError unavailable) { }
             }
         }
-        Method[] selected = LensBinding.select(candidates.keySet(), gate.getClassInstance(loader));
-        if (selected == null && gate.getClassInstance(loader).getName().equals("chmv")) {
-            // In 17.75 Talk uses the synchronous eligibility method on the gate itself.
-            // Check the inspected descriptors and keep other versions on the structural locator.
-            for (var method : gate.getDeclaredClass().getMethods()) {
-                if (method.getName().equals("c") && method.getParamCount() == 0
-                        && method.getReturnTypeName().equals("boolean")) {
-                    Method talk = method.getMethodInstance(loader);
-                    for (Method create : candidates.keySet()) {
-                        if (LensBinding.is1775Pair(create, talk)) {
-                            selected = new Method[]{create, talk};
-                            candidates.put(talk, method);
-                            break;
-                        }
-                    }
-                    break;
-                }
+        // Include the gate class's own 0-arg boolean method (e.g. czqp.c()) so callers can be deoptimized too.
+        for (MethodData own : gate.getDeclaredClass().getMethods()) {
+            if (own.isMethod() && own.getParamCount() == 0 && own.getReturnTypeName().equals("boolean")) {
+                try { candidates.putIfAbsent(own.getMethodInstance(loader), own); }
+                catch (ReflectiveOperationException | LinkageError unavailable) { }
             }
         }
-        if (selected == null) return List.of();
-        List<Method> result = new ArrayList<>(List.of(selected));
-        List<MethodData> frontier = new ArrayList<>(List.of(candidates.get(selected[0]), candidates.get(selected[1])));
+        List<Method> selected = LensBinding.selectTargets(candidates.keySet(), gate.getClassInstance(loader));
+        if (selected.size() < 2) return List.of();
+        List<Method> result = new ArrayList<>(selected);
+        List<MethodData> frontier = new ArrayList<>(selected.size());
         Set<String> visited = new LinkedHashSet<>();
-        for (MethodData method : frontier) visited.add(method.getDescriptor());
-        // Follow the inspected eligibility callers, replacing the old fixed caller-name list.
-        for (int depth = 0; depth < 3 && !frontier.isEmpty(); depth++) {
+        for (Method target : selected) {
+            MethodData data = candidates.get(target);
+            if (data != null && visited.add(data.getDescriptor())) {
+                frontier.add(data);
+            }
+        }
+        // Follow the eligibility callers (capped at 512 so wide fan-outs never abort lookup).
+        for (int depth = 0; depth < 3 && !frontier.isEmpty() && visited.size() < 512; depth++) {
             List<MethodData> next = new ArrayList<>();
             for (MethodData method : frontier) {
                 for (MethodData caller : method.getCallers()) {
+                    if (visited.size() >= 512) break;
                     if (!caller.isMethod() || Modifier.isAbstract(caller.getModifiers()) || Modifier.isNative(caller.getModifiers())
                             || !visited.add(caller.getDescriptor())) continue;
-                    if (visited.size() > 512) return List.of();
                     try {
                         result.add(caller.getMethodInstance(loader));
                         next.add(caller);
@@ -157,6 +160,7 @@ public final class AppDexTargets implements AutoCloseable {
                         // Skip callers in unloaded split APKs rather than aborting Lens lookup.
                     }
                 }
+                if (visited.size() >= 512) break;
             }
             frontier = next;
         }

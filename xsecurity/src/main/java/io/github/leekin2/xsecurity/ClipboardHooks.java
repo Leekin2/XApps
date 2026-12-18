@@ -12,13 +12,13 @@ import java.util.Set;
  * against this module's hook API. See NOTICE.
  */
 final class ClipboardHooks {
+    private static final String MMS_PACKAGE = "com.android.mms";
     private final Hooks hooks;
     private final ClassLoader loader;
 
     ClipboardHooks(Hooks hooks, ClassLoader loader) { this.hooks = hooks; this.loader = loader; }
 
     void install() {
-        if (!Features.enabled(Features.CLIPBOARD_WHITELIST)) return;
         try { hookAccess(); hooks.info("clipboard whitelist ready"); }
         catch (Throwable t) { hooks.error("clipboard whitelist unavailable; stock rule kept", t); }
     }
@@ -37,13 +37,18 @@ final class ClipboardHooks {
             final int callingPkgArg = pkgIndex;
             hooks.install(method, chain -> {
                 Object result = chain.proceed();
-                if (Boolean.TRUE.equals(result) || !Features.enabled(Features.CLIPBOARD_WHITELIST)) return result;
-                // Arguments: (op, callingPackage, uid, userId, ...); callingPackage is the first String.
-                Object pkg = chain.getArg(callingPkgArg);
-                if (pkg instanceof String name) {
-                    Set<String> allowed = Features.stringSet(Features.CLIPBOARD_APPS);
-                    if (allowed.contains(name)) return Boolean.TRUE;
-                }
+                if (Boolean.TRUE.equals(result)) return result;
+                try {
+                    // Arguments: (op, callingPackage, uid, userId, ...); callingPackage is the first String.
+                    Object pkg = chain.getArg(callingPkgArg);
+                    if (pkg instanceof String name) {
+                        if (MMS_PACKAGE.equals(name) && Features.enabled(Features.MMS_COPY_CODE)) return Boolean.TRUE;
+                        if (Features.enabled(Features.CLIPBOARD_WHITELIST)) {
+                            Set<String> allowed = Features.stringSet(Features.CLIPBOARD_APPS);
+                            if (allowed.contains(name)) return Boolean.TRUE;
+                        }
+                    }
+                } catch (Throwable ignored) { }
                 return result;
             });
             hooked++;

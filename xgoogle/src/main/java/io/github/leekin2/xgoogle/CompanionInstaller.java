@@ -192,37 +192,51 @@ public final class CompanionInstaller {
      */
     public static boolean applyHyperOsHotwordDspResult(boolean enabled) throws Exception {
         String off = "/data/adb/xapps_dsp_off";
+        int user = currentUserId();
         if (!enabled) {
-            run("touch " + off + " && "
+            run("touch " + off + " || exit 1; "
                     + "for p in com.android.hotwordenrollment.xgoogle com.android.hotwordenrollment.okgoogle; do "
-                    + "pm disable-user --user 0 \"$p\" >/dev/null 2>&1 || true; done && "
-                    + "am force-stop com.google.android.googlequicksearchbox >/dev/null 2>&1 || true", 20);
+                    + "pm disable-user --user " + user + " \"$p\" >/dev/null 2>&1 || true; done; "
+                    + "am force-stop com.google.android.googlequicksearchbox >/dev/null 2>&1 || true; "
+                    + "pm unstop --user " + user + " com.google.android.googlequicksearchbox >/dev/null 2>&1 || true", 20);
             return false;
         }
-        String out = run("rm -f " + off + " && "
+        String out = run("rm -f " + off + " || exit 1; "
                 + "adsp=$(getprop ro.xapps.hotword_signal_ops 2>/dev/null); "
                 + "st=$(cat " + DIR + "/audio-state 2>/dev/null); "
                 + "dump=$(dumpsys -t 5 soundtrigger_middleware 2>/dev/null); "
-                + "ok=0; "
+                + "real_sthal=0; "
+                + "if printf '%s\\n' \"$dump\" | grep -E 'supportedModelArch[[:space:]]*[:=][[:space:]]*[^[:space:],]+' | grep -Eviq '12345678-1234-1234-1234-123456789012|injection|supportedModelArch[[:space:]]*[:=][[:space:]]*(null|none|\"\"|\\x27\\x27)([[:space:],]|$)'; then real_sthal=1; fi; "
+                + "ok=0; mtk_riscv=0; "
                 + "case \"$st\" in prepared:*|already-enabled) "
-                + "  if { [ \"$adsp\" = 0 ] || [ \"$adsp\" = 1 ]; } && "
-                + "     printf '%s\\n' \"$dump\" | grep -E 'supportedModelArch:[[:space:]]*[^[:space:],]+' | grep -Evq '12345678-1234-1234-1234-123456789012|injection'; then ok=1; fi ;; "
+                + "  if { [ \"$adsp\" = 0 ] || [ \"$adsp\" = 1 ]; } && [ \"$real_sthal\" = 1 ]; then ok=1; fi ;; "
                 + "esac; "
-                + "sdk=$(getprop ro.build.version.sdk 2>/dev/null); "
+                + "if [ \"$ok\" = 0 ] && [ \"$real_sthal\" = 1 ] && [ \"$(getprop ro.vendor.audio.soundtrigger.aosp_supported 2>/dev/null)\" = 1 ]; then "
+                + "  for base in /product/priv-app /system/product/priv-app /system_ext/priv-app; do "
+                + "    if [ -d \"$base/HotwordEnrollmentXGoogleRISCV_WIDEBAND\" ] && [ -d \"$base/HotwordEnrollmentYGoogleRISCV_WIDEBAND\" ]; then ok=1; mtk_riscv=1; break; fi; "
+                + "  done; "
+                + "fi; "
+                + "sdk=$(getprop ro.build.version.sdk 2>/dev/null | tr -d '\\r'); "
+                + "case \"$sdk\" in ''|*[!0-9]*) sdk=0 ;; esac; "
                 + "needs_reboot=0; "
                 + "if [ \"$ok\" = 1 ]; then "
                 + "  for p in com.android.hotwordenrollment.xgoogle com.android.hotwordenrollment.okgoogle; do "
                 + "    path=$(pm path \"$p\" 2>/dev/null); "
                 + "    if [ -z \"$path\" ]; then needs_reboot=1; continue; fi; "
-                + "    if [ -n \"$sdk\" ] && [ \"$sdk\" -ge 36 ] && ! printf '%s\\n' \"$path\" | grep -Fq '/data/app/'; then needs_reboot=1; fi; "
-                + "    if ! { pm enable --user 0 \"$p\" >/dev/null 2>&1 || pm enable \"$p\" >/dev/null 2>&1; }; then needs_reboot=1; fi; "
-                + "    pm unstop --user 0 \"$p\" >/dev/null 2>&1 || true; "
+                + "    if [ \"$mtk_riscv\" = 0 ] && [ \"$sdk\" -ge 36 ] && ! printf '%s\\n' \"$path\" | grep -Eq '/data/app/|HotwordEnrollment[^/]*HEXAGON'; then "
+                + "      vc=$(dumpsys package \"$p\" 2>/dev/null | sed -n 's/.*versionCode=\\([0-9][0-9]*\\).*/\\1/p' | head -n 1); "
+                + "      case \"$vc\" in ''|*[!0-9]*) vc=0 ;; esac; "
+                + "      if [ \"$vc\" -lt 37 ]; then needs_reboot=1; fi; "
+                + "    fi; "
+                + "    if ! { pm enable --user " + user + " \"$p\" >/dev/null 2>&1 || pm enable \"$p\" >/dev/null 2>&1; }; then needs_reboot=1; fi; "
+                + "    pm unstop --user " + user + " \"$p\" >/dev/null 2>&1 || true; "
                 + "    am compat disable 255038118 \"$p\" >/dev/null 2>&1 || true; "
                 + "  done; "
                 + "else "
                 + "  needs_reboot=1; "
                 + "fi; "
                 + "am force-stop com.google.android.googlequicksearchbox >/dev/null 2>&1 || true; "
+                + "pm unstop --user " + user + " com.google.android.googlequicksearchbox >/dev/null 2>&1 || true; "
                 + "if [ \"$needs_reboot\" = 1 ]; then echo DSP_REBOOT; else echo DSP_ACTIVE; fi", 20);
         String trimmed = out == null ? "" : out.trim();
         String lastLine = trimmed.substring(trimmed.lastIndexOf('\n') + 1).trim();

@@ -3,6 +3,7 @@ package io.github.leekin2.xgoogle.migration
 
 import android.content.pm.FeatureInfo
 import android.util.ArrayMap
+import io.github.leekin2.xgoogle.migration.compat.ModernHookBridge
 import io.github.leekin2.xgoogle.migration.compat.ModernHookRegistry
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook
 import io.github.leekin2.xgoogle.migration.compat.ModernReflect
@@ -18,6 +19,7 @@ internal object GmsRegionRestrictionHooker {
     private const val CLASS_PACKAGE_MANAGER_SERVICE = "com.android.server.pm.PackageManagerService"
     private const val CLASS_IPACKAGE_MANAGER_IMPL =
         "com.android.server.pm.PackageManagerService\$IPackageManagerImpl"
+    private const val CLASS_COMPUTER_ENGINE = "com.android.server.pm.ComputerEngine"
     private const val METHOD_HAS_SYSTEM_FEATURE = "hasSystemFeature"
     private const val METHOD_GET_SYSTEM_AVAILABLE_FEATURES = "getSystemAvailableFeatures"
     private const val METHOD_GET_AVAILABLE_FEATURES = "getAvailableFeatures"
@@ -61,34 +63,46 @@ internal object GmsRegionRestrictionHooker {
                 method.name == METHOD_GET_AVAILABLE_FEATURES && method.parameterCount == 0
             }
             .count { method ->
+                ModernHookBridge.deoptimize(method)
                 install(method) { param ->
+                    if (param.throwable != null) return@install
                     // SystemConfig.mAvailableFeatures is a shared ArrayMap read concurrently across
                     // system_server threads. Return a filtered copy instead of mutating in place.
                     val map = param.result as? Map<Any?, Any?> ?: return@install
-                    if (blockedFeatures.none(map::containsKey)) return@install
                     when {
                         map is ArrayMap<*, *> -> {
-                            val filtered = ArrayMap<Any?, Any?>(map.size)
-                            for (i in 0 until map.size) {
-                                val key = map.keyAt(i)
-                                if (key !in blockedFeatures) {
-                                    filtered[key] = map.valueAt(i)
+                            val snapshot = synchronized(map) {
+                                if (blockedFeatures.none(map::containsKey)) return@install
+                                ArrayMap<Any?, Any?>(map.size).also { copy ->
+                                    for (i in 0 until map.size) {
+                                        val key = map.keyAt(i)
+                                        if (key !in blockedFeatures) {
+                                            copy[key] = map.valueAt(i)
+                                        }
+                                    }
                                 }
                             }
-                            param.result = filtered
+                            param.result = snapshot
                         }
                         method.returnType.isAssignableFrom(LinkedHashMap::class.java) -> {
-                            val filtered = LinkedHashMap<Any?, Any?>(map.size)
-                            for ((key, value) in map) {
-                                if (key !in blockedFeatures) filtered[key] = value
+                            val snapshot = synchronized(map) {
+                                if (blockedFeatures.none(map::containsKey)) return@install
+                                LinkedHashMap<Any?, Any?>(map.size).also { copy ->
+                                    for ((key, value) in map) {
+                                        if (key !in blockedFeatures) copy[key] = value
+                                    }
+                                }
                             }
-                            param.result = filtered
+                            param.result = snapshot
                         }
                         map is MutableMap<*, *> -> {
-                            synchronized(map) {
-                                val mutable = map as MutableMap<Any?, Any?>
-                                blockedFeatures.forEach(mutable::remove)
-                            }
+                            try {
+                                synchronized(map) {
+                                    if (blockedFeatures.none(map::containsKey)) return@install
+                                    val mutable = map as MutableMap<Any?, Any?>
+                                    blockedFeatures.forEach(mutable::remove)
+                                }
+                            } catch (_: Throwable) {}
                         }
                     }
                 }
@@ -96,46 +110,63 @@ internal object GmsRegionRestrictionHooker {
     }
 
     private fun hookPackageManager(classLoader: ClassLoader?): Int {
-        return listOf(CLASS_PACKAGE_MANAGER_SERVICE, CLASS_IPACKAGE_MANAGER_IMPL)
-            .sumOf { className ->
-                val targetClass = findClass(className, classLoader) ?: return@sumOf 0
-                hookHasSystemFeature(targetClass) + hookAvailableFeatures(targetClass)
-            }
+        // Primary path (Android 14-17): PackageManagerService + IPackageManagerImpl.
+        val primaryHooked = listOf(CLASS_PACKAGE_MANAGER_SERVICE, CLASS_IPACKAGE_MANAGER_IMPL)
+            .sumOf { className -> hookFeatureClass(findClass(className, classLoader)) }
+        // Optional legacy path (Android 14-16): ComputerEngine no longer declares feature query methods
+        // on Android 17 (SDK 37), so skip quietly without errors when absent or empty.
+        val computerHooked = hookFeatureClass(findClass(CLASS_COMPUTER_ENGINE, classLoader))
+        return primaryHooked + computerHooked
     }
 
-    private fun hookHasSystemFeature(targetClass: Class<*>): Int {
-        return targetClass.declaredMethods
-            .asSequence()
-            .filter { method ->
-                method.name == METHOD_HAS_SYSTEM_FEATURE &&
-                    !Modifier.isAbstract(method.modifiers) &&
-                    method.parameterTypes.firstOrNull() == String::class.java &&
-                    (method.returnType == Boolean::class.javaPrimitiveType ||
-                        method.returnType == Boolean::class.javaObjectType)
-            }
-            .count { method ->
-                installBefore(method) { param ->
-                    val featureName = param.args.firstOrNull() as? String ?: return@installBefore
-                    if (featureName in blockedFeatures) {
-                        param.result = false
-                    }
-                }
-            }
+    private fun hookFeatureClass(targetClass: Class<*>?): Int {
+        if (targetClass == null) return 0
+        val hasFeatureMethods = findHasSystemFeatureMethods(targetClass)
+        val availableMethods = findAvailableFeaturesMethods(targetClass)
+        if (hasFeatureMethods.isEmpty() && availableMethods.isEmpty()) return 0
+        return hookHasSystemFeature(hasFeatureMethods) + hookAvailableFeatures(availableMethods)
     }
 
-    private fun hookAvailableFeatures(targetClass: Class<*>): Int {
-        return targetClass.declaredMethods
-            .asSequence()
-            .filter { method ->
-                method.name == METHOD_GET_SYSTEM_AVAILABLE_FEATURES &&
-                    !Modifier.isAbstract(method.modifiers) &&
-                    method.parameterCount == 0
-            }
-            .count { method ->
-                install(method) { param ->
-                    param.result = filterFeatureResult(param.result)
+    internal fun findHasSystemFeatureMethods(targetClass: Class<*>): List<Method> {
+        val methods = runCatching { targetClass.declaredMethods }.getOrDefault(emptyArray())
+        return methods.filter { method ->
+            method.name == METHOD_HAS_SYSTEM_FEATURE &&
+                !Modifier.isAbstract(method.modifiers) &&
+                method.parameterTypes.firstOrNull() == String::class.java &&
+                (method.returnType == Boolean::class.javaPrimitiveType ||
+                    method.returnType == Boolean::class.javaObjectType)
+        }
+    }
+
+    internal fun findAvailableFeaturesMethods(targetClass: Class<*>): List<Method> {
+        val methods = runCatching { targetClass.declaredMethods }.getOrDefault(emptyArray())
+        return methods.filter { method ->
+            method.name == METHOD_GET_SYSTEM_AVAILABLE_FEATURES &&
+                !Modifier.isAbstract(method.modifiers) &&
+                method.parameterCount == 0
+        }
+    }
+
+    private fun hookHasSystemFeature(methods: List<Method>): Int {
+        return methods.count { method ->
+            installBefore(method) { param ->
+                val featureName = param.args.firstOrNull() as? String ?: return@installBefore
+                if (featureName in blockedFeatures) {
+                    param.result = false
                 }
             }
+        }
+    }
+
+    private fun hookAvailableFeatures(methods: List<Method>): Int {
+        return methods.count { method ->
+            install(method) { param ->
+                if (param.throwable != null) return@install
+                val original = param.result ?: return@install
+                val filtered = filterFeatureResult(original)
+                if (filtered !== original) param.result = filtered
+            }
+        }
     }
 
     private fun installBefore(method: Method, before: (ModernMethodHook.MethodHookParam) -> Unit): Boolean {
@@ -164,7 +195,7 @@ internal object GmsRegionRestrictionHooker {
         }.isSuccess
     }
 
-    private fun filterFeatureResult(value: Any?): Any? {
+    internal fun filterFeatureResult(value: Any?): Any? {
         if (value == null) return null
         if (value is kotlin.Array<*>) {
             if (value.none(::isBlockedFeature)) return value
@@ -173,6 +204,10 @@ internal object GmsRegionRestrictionHooker {
             val copy = ReflectArray.newInstance(componentType, retained.size)
             retained.forEachIndexed { index, feature -> ReflectArray.set(copy, index, feature) }
             return copy
+        }
+        if (value is List<*>) {
+            if (value.none(::isBlockedFeature)) return value
+            return value.filterNot(::isBlockedFeature)
         }
         if (value.javaClass.name == "android.content.pm.ParceledListSlice") {
             val getList = parceledListSliceGetList ?: return value

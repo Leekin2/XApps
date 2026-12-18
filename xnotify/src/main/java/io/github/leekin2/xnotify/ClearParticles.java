@@ -56,11 +56,13 @@ final class ClearParticles {
 
     /** Cards being eroded -> how much of their width is still shown (pixels from the left). */
     private static final Map<View, ClipState> SHOWN = new WeakHashMap<>();
+    /** Callbacks from duplicate performDismissAllAnimations calls received while an effect is running. */
+    private static final List<Runnable> PENDING_DONE = new ArrayList<>();
     private static boolean running;
     /** The row's own clip update, to give a kept card its full clip back. */
-    private static Method rowClip;
-    private static boolean clipHooked;
-    private static Method actualHeightOf;
+    private static volatile Method rowClip;
+    private static volatile boolean clipHooked;
+    private static volatile Method actualHeightOf;
 
     private final XposedInterface xposed;
 
@@ -106,28 +108,39 @@ final class ClearParticles {
     void install(ClassLoader loader) throws Exception {
         Class<?> layout = Class.forName(SB + "notification.stack.NotificationStackScrollLayout", false, loader);
         Class<?> row = Class.forName(SB + "notification.row.ExpandableNotificationRow", false, loader);
-        Method dismissAll = layout.getDeclaredMethod("performDismissAllAnimations", ArrayList.class, boolean.class, Consumer.class);
+        Method dismissAll = findDismissAllMethod(layout);
+        if (dismissAll == null) throw new NoSuchMethodException("performDismissAllAnimations");
+        boolean runnableCallback = dismissAll.getParameterTypes()[2] == Runnable.class;
         installClip(loader);
         Method actualHeight = findActualHeight(row);
         XposedInterface.Invoker original = xposed.getInvoker(dismissAll).setType(XposedInterface.Invoker.Type.ORIGIN);
 
         xposed.hook(dismissAll).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-            if (running) return null;
-            ViewGroup stack = (ViewGroup) chain.getThisObject();
-            if (stack == null) return chain.proceed();
+            if (running) {
+                Object cb = chain.getArg(2);
+                if (runnableCallback && cb instanceof Runnable r) {
+                    PENDING_DONE.add(r);
+                } else if (!runnableCallback && cb instanceof Consumer c) {
+                    PENDING_DONE.add(() -> {
+                        try { c.accept(Boolean.TRUE); } catch (Throwable ignored) { }
+                    });
+                }
+                return null;
+            }
+            if (!(chain.getThisObject() instanceof ViewGroup stack)) return chain.proceed();
             List<View> rows = new ArrayList<>();
             Object list = chain.getArg(0);
             if (list instanceof List<?> items) {
                 for (Object view : items) {
-                    if (row.isInstance(view) && ((View) view).isAttachedToWindow() && ((View) view).getWidth() > 0
-                            && ((View) view).getVisibility() == View.VISIBLE) rows.add((View) view);
+                    if (row.isInstance(view) && view instanceof View v && v.isAttachedToWindow()
+                            && v.getWidth() > 0 && v.getVisibility() == View.VISIBLE) rows.add(v);
                 }
             }
             if (rows.isEmpty()) return chain.proceed();
             // Top card first, as on screen.
             rows.sort((a, b) -> Float.compare(a.getY(), b.getY()));
             Object[] args = chain.getArgs().toArray();
-            Consumer<Object> done = (Consumer<Object>) args[2];
+            Object rawDone = args[2];
             // System UI's own dismiss-all (slide-out, removal, closing the shade) runs once the
             // cards are gone; they are invisible by then, so only the end result shows.
             Consumer<Effect> finish = effect -> {
@@ -135,24 +148,44 @@ final class ClearParticles {
                     SHOWN.put(card, new ClipState(effect, 0));
                     card.setTransitionAlpha(0f);
                 }
-                Runnable safetyRestore = () -> restore(rows, effect);
-                if (done != null) {
+                Runnable safetyRestore = () -> {
+                    restore(rows, effect);
+                    drainPendingDone();
+                };
+                long safetyDelayMs = Math.min(6_000L, Math.max(2_000L, 1_500L + rows.size() * 40L));
+                if (runnableCallback && rawDone instanceof Runnable doneRun) {
+                    args[2] = (Runnable) () -> {
+                        MainHandler.INSTANCE.removeCallbacks(safetyRestore);
+                        try { doneRun.run(); } finally {
+                            restore(rows, effect);
+                            drainPendingDone();
+                        }
+                    };
+                    MainHandler.INSTANCE.postDelayed(safetyRestore, safetyDelayMs);
+                } else if (!runnableCallback && rawDone instanceof Consumer doneConsumer) {
+                    Consumer<Object> done = (Consumer<Object>) doneConsumer;
                     args[2] = (Consumer<Object>) value -> {
                         MainHandler.INSTANCE.removeCallbacks(safetyRestore);
-                        try { done.accept(value); } finally { restore(rows, effect); }
+                        try { done.accept(value); } finally {
+                            restore(rows, effect);
+                            drainPendingDone();
+                        }
                     };
-                    MainHandler.INSTANCE.postDelayed(safetyRestore, 2_000);
+                    MainHandler.INSTANCE.postDelayed(safetyRestore, safetyDelayMs);
                 } else {
-                    MainHandler.INSTANCE.postDelayed(safetyRestore, 1_000);
+                    MainHandler.INSTANCE.postDelayed(safetyRestore, Math.max(1_000L, safetyDelayMs / 2L));
                 }
                 try {
                     original.invoke(stack, args);
                 } catch (Throwable t) {
                     MainHandler.INSTANCE.removeCallbacks(safetyRestore);
                     restore(rows, effect);
-                    if (done != null) {
-                        try { done.accept(Boolean.TRUE); } catch (Throwable ignored) { }
+                    if (runnableCallback && rawDone instanceof Runnable doneRun) {
+                        try { doneRun.run(); } catch (Throwable ignored) { }
+                    } else if (!runnableCallback && rawDone instanceof Consumer doneConsumer) {
+                        try { ((Consumer<Object>) doneConsumer).accept(Boolean.TRUE); } catch (Throwable ignored) { }
                     }
+                    drainPendingDone();
                 }
             };
             if (!Effect.start(stack, rows, actualHeight, 0f, SWEEP, finish)) return chain.proceed();
@@ -160,16 +193,43 @@ final class ClearParticles {
         });
     }
 
+    static Method findDismissAllMethod(Class<?> layout) {
+        try {
+            return layout.getDeclaredMethod("performDismissAllAnimations", ArrayList.class, boolean.class, Consumer.class);
+        } catch (NoSuchMethodException ignored) { }
+        for (Method m : layout.getDeclaredMethods()) {
+            if (!"performDismissAllAnimations".equals(m.getName()) || m.getParameterCount() != 3) continue;
+            Class<?>[] p = m.getParameterTypes();
+            if (List.class.isAssignableFrom(p[0]) && p[1] == boolean.class
+                    && (p[2] == Consumer.class || p[2] == Runnable.class)) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private static void drainPendingDone() {
+        if (PENDING_DONE.isEmpty()) return;
+        List<Runnable> callbacks = new ArrayList<>(PENDING_DONE);
+        PENDING_DONE.clear();
+        for (Runnable cb : callbacks) {
+            try { cb.run(); } catch (Throwable ignored) { }
+        }
+    }
+
     private static void restore(List<View> rows, Effect expectedOwner) {
+        if (rows == null) return;
         for (View card : rows) {
+            if (card == null) continue;
             ClipState state = SHOWN.get(card);
             if (state != null && expectedOwner != null && state.owner != expectedOwner) {
                 // Card has since been taken over by a newer particle effect; do not clobber it.
                 continue;
             }
             if (SHOWN.remove(card) != null) {
-                if (rowClip != null) {
-                    try { rowClip.invoke(card); } catch (Throwable ignored) { card.setClipBounds(null); }
+                Method clip = rowClip;
+                if (clip != null) {
+                    try { clip.invoke(card); } catch (Throwable ignored) { card.setClipBounds(null); }
                 } else {
                     card.setClipBounds(null);
                 }
@@ -237,12 +297,19 @@ final class ClearParticles {
                 long sweepMs, Consumer<Effect> finish) {
             ViewGroupOverlay overlay = null;
             Effect effect = null;
+            Runnable cleanupRef = null;
+            Runnable failsafeToRemove = null;
             try {
-                int n = rows.size();
-                if (n == 0 || !ValueAnimator.areAnimatorsEnabled() || !(stack.getRootView() instanceof ViewGroup root)) return false;
+                int n = rows == null ? 0 : rows.size();
+                if (n == 0 || Looper.myLooper() != Looper.getMainLooper()
+                        || !ValueAnimator.areAnimatorsEnabled()
+                        || !stack.isAttachedToWindow()
+                        || !(stack.getRootView() instanceof ViewGroup root)
+                        || !root.isAttachedToWindow()) return false;
                 int rootW = root.getWidth(), rootH = root.getHeight();
                 if (rootW <= 0 || rootH <= 0) return false;
                 float density = stack.getResources().getDisplayMetrics().density;
+                if (density <= 0f) density = 1f;
                 int[] rootAt = new int[2];
                 root.getLocationInWindow(rootAt);
                 long stagger = n <= 1 ? 0 : Math.min(STAGGER_MAX, STAGGER_SPAN / (n - 1));
@@ -259,10 +326,14 @@ final class ClearParticles {
                 int count = 0;
                 for (int c = 0; c < n; c++) {
                     View view = rows.get(c);
+                    if (view == null) continue;
                     int w = view.getWidth();
                     int h = view.getHeight();
                     if (actualHeight != null) {
-                        try { h = Math.min(h, (int) actualHeight.invoke(view)); } catch (Throwable ignored) { }
+                        try {
+                            Object rawH = actualHeight.invoke(view);
+                            if (rawH instanceof Integer iv && iv > 0) h = Math.min(h, iv);
+                        } catch (Throwable ignored) { }
                     }
                     Rect clip = view.getClipBounds();
                     int top = clip == null ? 0 : Math.max(0, clip.top);
@@ -311,18 +382,41 @@ final class ClearParticles {
                 ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f).setDuration(total);
                 animator.setInterpolator(new LinearInterpolator());
                 boolean[] handed = {false};
-                Runnable handOff = () -> {
-                    if (handed[0]) return;
-                    handed[0] = true;
-                    running = false;
-                    finish.accept(finalEffect);
-                };
+                Runnable[] failsafeRef = new Runnable[1];
                 View.OnAttachStateChangeListener detachCanceller = new View.OnAttachStateChangeListener() {
                     @Override public void onViewAttachedToWindow(View v) { }
                     @Override public void onViewDetachedFromWindow(View v) {
                         animator.cancel();
                     }
                 };
+                Runnable cleanupVisuals = () -> {
+                    try { root.removeOnAttachStateChangeListener(detachCanceller); } catch (Throwable ignored) { }
+                    try { finalOverlay.remove(finalEffect); } catch (Throwable ignored) { }
+                };
+                cleanupRef = cleanupVisuals;
+                Runnable handOff = () -> {
+                    if (handed[0]) return;
+                    handed[0] = true;
+                    if (failsafeRef[0] != null) MainHandler.INSTANCE.removeCallbacks(failsafeRef[0]);
+                    try {
+                        finish.accept(finalEffect);
+                    } catch (Throwable t) {
+                        Log.w("XNotify", "ClearParticles handoff failed", t);
+                        restore(rows, finalEffect);
+                        drainPendingDone();
+                    } finally {
+                        running = false;
+                    }
+                };
+                Runnable handOffFailsafe = () -> {
+                    if (handed[0]) return;
+                    Log.w("XNotify", "ClearParticles watchdog triggered; forcing dismiss handoff");
+                    cleanupVisuals.run();
+                    try { animator.cancel(); } catch (Throwable ignored) { }
+                    handOff.run();
+                };
+                failsafeRef[0] = handOffFailsafe;
+                failsafeToRemove = handOffFailsafe;
                 root.addOnAttachStateChangeListener(detachCanceller);
                 animator.addUpdateListener(a -> {
                     finalEffect.now = a.getCurrentPlayTime();
@@ -332,16 +426,25 @@ final class ClearParticles {
                     if (finalEffect.now >= handOver) handOff.run();
                 });
                 animator.addListener(new AnimatorListenerAdapter() {
+                    @Override public void onAnimationCancel(Animator animation) {
+                        cleanupVisuals.run();
+                        handOff.run();
+                    }
                     @Override public void onAnimationEnd(Animator animation) {
-                        root.removeOnAttachStateChangeListener(detachCanceller);
-                        finalOverlay.remove(finalEffect);
+                        cleanupVisuals.run();
                         handOff.run();
                     }
                 });
                 animator.start();
+                MainHandler.INSTANCE.postDelayed(handOffFailsafe, handOver + 1_000L);
                 return true;
             } catch (Throwable t) {
-                if (overlay != null && effect != null) {
+                if (failsafeToRemove != null) {
+                    MainHandler.INSTANCE.removeCallbacks(failsafeToRemove);
+                }
+                if (cleanupRef != null) {
+                    cleanupRef.run();
+                } else if (overlay != null && effect != null) {
                     try { overlay.remove(effect); } catch (Throwable ignored) { }
                 }
                 running = false;
@@ -354,6 +457,7 @@ final class ClearParticles {
         private void updateCards() {
             for (int c = 0; c < cards.size(); c++) {
                 View view = cards.get(c);
+                if (view == null) continue;
                 float progress = (now - cardStart[c]) / (float) sweepMs;
                 if (progress <= 0f) continue;
                 int shown = progress >= 1f ? 0 : Math.round(cardWidth[c] * (1f - progress));

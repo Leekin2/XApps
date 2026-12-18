@@ -55,7 +55,8 @@ final class FreeformMotionCuesHooks {
                         try {
                             if (list.get(content) instanceof Collection<?> windows) {
                                 for (Iterator<?> it = windows.iterator(); it.hasNext(); ) {
-                                    if (isUntouchableVolumeOverlay(attrsField.get(it.next()))) it.remove();
+                                    Object win = it.next();
+                                    if (win != null && isUntouchableVolumeOverlay(attrsField.get(win))) it.remove();
                                 }
                             }
                         } catch (Throwable ignored) {

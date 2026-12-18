@@ -170,7 +170,10 @@ final class CorePatchHooks {
         Field flags = info.getField("flags");
         Method method = info.getDeclaredMethod("isPackageWhitelistedForHiddenApis");
         if (method.getReturnType() != boolean.class) throw new NoSuchMethodException("ApplicationInfo hidden API check result");
-        hooks.install(method, chain -> (flags.getInt(chain.getThisObject()) & (1 | 128)) != 0 ? true : chain.proceed());
+        hooks.install(method, chain -> {
+            Object self = chain.getThisObject();
+            return self != null && (flags.getInt(self) & (1 | 128)) != 0 ? true : chain.proceed();
+        });
     }
 
     private void sharedUid() throws ReflectiveOperationException {
@@ -351,17 +354,46 @@ final class CorePatchHooks {
         if (count == 0) throw new NoSuchMethodException("DisableApkSignatureVerification targets");
     }
 
+    static boolean isInstallFrame(String className) {
+        return className != null && (className.equals("com.android.server.pm.InstallPackageHelper")
+                || className.equals("com.android.server.pm.PackageManagerServiceUtils")
+                || className.equals("com.android.server.pm.ReconcilePackageUtils")
+                || className.equals("com.android.server.pm.ScanPackageUtils")
+                || className.equals("com.android.server.pm.PackageInstallerSession")
+                || className.startsWith("android.util.apk."));
+    }
+
+    static boolean isSignatureVerifyAllowed(Iterable<String[]> classAndMethods, boolean allowSharedUid) {
+        boolean matchedFlow = false;
+        for (String[] frame : classAndMethods) {
+            if (frame == null || frame.length < 2) continue;
+            String cls = frame[0];
+            String method = frame[1];
+            if (cls == null) continue;
+            if (cls.startsWith("com.android.server.pm.permission.")
+                    || cls.startsWith("com.android.server.permission.")
+                    || "doesSignatureMatchForPermissions".equals(method)
+                    || "canGrantSignaturePermission".equals(method)) {
+                return false;
+            }
+            if (!allowSharedUid && ("com.android.server.pm.SharedUserSetting".equals(cls)
+                    || "canJoinSharedUserId".equals(method))) {
+                return false;
+            }
+            if (cls.equals("com.android.server.pm.InstallPackageHelper")
+                    || cls.equals("com.android.server.pm.PackageManagerServiceUtils")
+                    || cls.equals("com.android.server.pm.ReconcilePackageUtils")
+                    || cls.equals("com.android.server.pm.ScanPackageUtils")
+                    || cls.startsWith("android.util.apk.")) {
+                matchedFlow = true;
+            }
+        }
+        return matchedFlow;
+    }
+
     static boolean inInstallFlow() {
         if (Boolean.TRUE.equals(ORIGINAL_SIGNING.get())) return false;
-        return STACK_WALKER.walk(frames -> frames.anyMatch(frame -> {
-            String name = frame.getClassName();
-            return name.equals("com.android.server.pm.InstallPackageHelper")
-                    || name.equals("com.android.server.pm.PackageManagerServiceUtils")
-                    || name.equals("com.android.server.pm.ReconcilePackageUtils")
-                    || name.equals("com.android.server.pm.ScanPackageUtils")
-                    || name.equals("com.android.server.pm.PackageInstallerSession")
-                    || name.startsWith("android.util.apk.");
-        }));
+        return STACK_WALKER.walk(frames -> frames.anyMatch(frame -> isInstallFrame(frame.getClassName())));
     }
 
     /**
@@ -376,6 +408,7 @@ final class CorePatchHooks {
                 String cls = frame.getClassName();
                 String method = frame.getMethodName();
                 if (cls.startsWith("com.android.server.pm.permission.")
+                        || cls.startsWith("com.android.server.permission.")
                         || "doesSignatureMatchForPermissions".equals(method)
                         || "canGrantSignaturePermission".equals(method)) {
                     return false;

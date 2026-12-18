@@ -23,12 +23,14 @@ internal object ModernHookRuntime {
             runCatching { activeModule.log(priority, tag, message, throwable) }
                 .onSuccess { return }
         }
-        when (priority) {
-            Log.DEBUG -> Log.d(tag, message, throwable)
-            Log.WARN -> Log.w(tag, message, throwable)
-            Log.ERROR -> Log.e(tag, message, throwable)
-            else -> Log.i(tag, message, throwable)
-        }
+        try {
+            when (priority) {
+                Log.DEBUG -> Log.d(tag, message, throwable)
+                Log.WARN -> Log.w(tag, message, throwable)
+                Log.ERROR -> Log.e(tag, message, throwable)
+                else -> Log.i(tag, message, throwable)
+            }
+        } catch (_: Throwable) {}
     }
 }
 

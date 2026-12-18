@@ -1,10 +1,31 @@
 package io.github.leekin2.xgoogle.photos;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 
 import org.junit.Test;
 
 public final class PhotosPolicyTest {
+
+    @Test
+    public void rawMessageInfoDecoderFindsSubsequentFieldNumbers() {
+        // Header: flags=1, fieldCount=4, oneofCount=1, hasBitsCount=1, 6 header ints=0.
+        // Fields: (1, type=9|hasBits, presenceIdx=0), (2, oneof type=51, oneofIdx=0), (3, type=9), (4, type=9).
+        String info = new String(new char[]{
+                1, 4, 1, 1, 0, 0, 0, 0, 0, 0,
+                1, 9 | 4096, 0,
+                2, 51, 0,
+                3, 9,
+                4, 9
+        });
+        Object[] objects = new Object[]{"oneof_", "oneofCase_", "bitField0_", "itemsField", Object.class, "clientField", "modelField"};
+        assertEquals("itemsField", PhotosPolicy.findRawMessageFieldName(info, objects, 1));
+        assertEquals("clientField", PhotosPolicy.findRawMessageFieldName(info, objects, 3));
+        assertEquals("modelField", PhotosPolicy.findRawMessageFieldName(info, objects, 4));
+        assertNull(PhotosPolicy.findRawMessageFieldName(info, objects, 2));
+        assertNull(PhotosPolicy.findRawMessageFieldName(info, objects, 99));
+        assertNull(PhotosPolicy.findRawMessageFieldName(null, objects, 1));
+    }
 
     @Test
     public void rejectsInvalidLength() {

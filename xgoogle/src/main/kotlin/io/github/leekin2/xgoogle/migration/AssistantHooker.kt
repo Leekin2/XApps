@@ -16,6 +16,7 @@ import io.github.leekin2.xgoogle.migration.AssistantRuntime.SETTINGS_PACKAGE
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.log
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.installedHooks
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.systemContext
+import java.lang.reflect.Modifier
 import java.util.concurrent.atomic.AtomicBoolean
 
 object AssistantHooker {
@@ -36,18 +37,24 @@ object AssistantHooker {
         if (!installedHooks.add(key)) return
         val captured = AtomicBoolean(false)
         runCatching {
-            cls.declaredMethods
-                .filter { method -> method.name == "getContext" }
-                .forEach { method ->
-                    val handleKey = "assistant:system-context:${method.toGenericString()}"
-                    ModernHookRegistry.installCompat(
-                        handleKey,
-                        method,
-                        object : XC_MethodHook() {
-                            override fun afterHookedMethod(param: MethodHookParam) {
-                                (param.result as? Context)?.let {
-                                    systemContext = it
-                                    if (!captured.compareAndSet(false, true)) return
+            val getContextMethods = cls.declaredMethods
+                .filter { method -> method.name == "getContext" && !Modifier.isAbstract(method.modifiers) }
+            if (getContextMethods.isEmpty()) {
+                installedHooks.remove(key)
+                return
+            }
+            getContextMethods.forEach { method ->
+                val handleKey = "assistant:system-context:${method.toGenericString()}"
+                ModernHookRegistry.installCompat(
+                    handleKey,
+                    method,
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            if (param.throwable != null) return
+                            (param.result as? Context)?.let {
+                                systemContext = it.applicationContext ?: it
+                                if (!captured.compareAndSet(false, true)) return
+                                try {
                                     sequenceOf(
                                         param.thisObject?.javaClass?.classLoader,
                                         it.classLoader,
@@ -55,14 +62,16 @@ object AssistantHooker {
                                     ).filterNotNull().distinct().forEach { runtimeClassLoader ->
                                         retrySystemHooks(packageName, runtimeClassLoader)
                                     }
+                                } finally {
                                     // SystemService#getContext is common during boot. It is needed only to
                                     // capture the first valid context and retry late OEM targets once.
                                     ModernHookRegistry.unhookPrefix("assistant:system-context:")
                                 }
                             }
-                        },
-                    )
-                }
+                        }
+                    },
+                )
+            }
         }.onFailure {
             installedHooks.remove(key)
             log("Failed to hook SystemService.getContext", it)

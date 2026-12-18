@@ -14,45 +14,81 @@ function uncomment(s, p,q) {
 }
 {
     raw=$0; clean=uncomment(raw); rest=clean; consumed=0; targets=0
-    while (match(rest,/<stream_config[ \t\r\n]*>/)) {
-        start=consumed+RSTART; tail=substr(clean,start)
+    while (match(rest,/<stream_config([ \t\r\n]+[^>]*)?[ \t\r\n]*>/)) {
+        start=consumed+RSTART; openLen=RLENGTH
+        openTag=substr(rest,RSTART,openLen)
+        if (substr(openTag, length(openTag)-1) == "/>") {
+            consumed=start+openLen-1; rest=substr(clean,consumed+1)
+            continue
+        }
+        tail=substr(clean,start)
         closing=index(tail,"</stream_config>"); if (!closing) exit 2
         lengthBlock=closing+length("</stream_config>")-1
         block=substr(clean,start,lengthBlock)
         if (block ~ /<name>[ \t\r\n]*HOTWORD_VOICE_UI[ \t\r\n]*<\/name>/) {
             targets++
             blockStart=start; blockLen=lengthBlock
-            attrs=block; count=0
-            while (match(attrs,/get_module_version[ \t\r\n]*=/)) {
-                count++; attrs=substr(attrs,RSTART+RLENGTH)
-            }
-            if (count!=1 || !match(block,/get_module_version[ \t\r\n]*=[ \t\r\n]*["\047](false|true)["\047]/)) exit 3
-            attribute=substr(block,RSTART,RLENGTH); offset=start+RSTART-1
-            match(attribute,/["\047](false|true)["\047]$/)
-            valueStart=offset+RSTART; valueLength=RLENGTH-2
+            targetCleanBlock=block
         }
         consumed=start+lengthBlock-1; rest=substr(clean,consumed+1)
     }
     if (targets!=1) exit 4
-    out = substr(raw,1,valueStart-1) "true" substr(raw,valueStart+valueLength)
+
+    # Rewrite every uncommented get_module_version="false" inside HOTWORD_VOICE_UI to "true".
+    # If get_module_version is absent (count == 0) or already "true", keep raw bytes intact
+    # instead of failing with unsupported.
+    hb_raw = substr(raw, blockStart, blockLen)
+    hb_rest = targetCleanBlock; hb_out = ""; hb_pos = 1
+    while (match(hb_rest, /get_module_version[ \t\r\n]*=[ \t\r\n]*["\047]false["\047]/)) {
+        m_start = RSTART; m_len = RLENGTH
+        seg_start = hb_pos + m_start - 1
+        seg = substr(hb_raw, seg_start, m_len)
+        sub(/false/, "true", seg)
+        hb_out = hb_out substr(hb_raw, hb_pos, m_start - 1) seg
+        hb_pos = seg_start + m_len
+        hb_rest = substr(targetCleanBlock, hb_pos)
+    }
+    if (hb_pos > 1) {
+        hb_raw = hb_out substr(hb_raw, hb_pos)
+        out = substr(raw, 1, blockStart - 1) hb_raw substr(raw, blockStart + blockLen)
+    } else {
+        out = raw
+    }
+
     if (fix_lpi_dmic == 1) {
+        # Never write NLPI or 48kHz profiles into <low_power>; restrict lookup strictly to a
+        # real <capture_profile> definition for DUAL_MIC_16KHZ_16BIT_RAW_LPI.
         targetProfile = ""
-        if (index(clean, "name=\"DUAL_MIC_16KHZ_16BIT_RAW_LPI\"") > 0) {
+        if (clean ~ /<capture_profile[ \t\r\n]+[^>]*name[ \t\r\n]*=[ \t\r\n]*["\047]DUAL_MIC_16KHZ_16BIT_RAW_LPI["\047][^>]*>/) {
             targetProfile = "DUAL_MIC_16KHZ_16BIT_RAW_LPI"
-        } else if (index(clean, "name=\"DUAL_MIC_16KHZ_16BIT_RAW_NLPI\"") > 0) {
-            targetProfile = "DUAL_MIC_16KHZ_16BIT_RAW_NLPI"
-        } else if (index(clean, "name=\"DUAL_MIC_48KHZ_16BIT_RAW_NLPI\"") > 0) {
-            targetProfile = "DUAL_MIC_48KHZ_16BIT_RAW_NLPI"
         }
         if (targetProfile != "") {
-            # Re-locate HOTWORD_VOICE_UI block in out (length delta is at most +/- 1 byte from false->true).
+            # Re-locate HOTWORD_VOICE_UI block in out and match against its uncommented mirror
+            # so commented-out <low_power> tags are never patched instead of the active tag.
+            # Preserve existing multi-mic (TRI_MIC / QUAD_MIC) profiles untouched; only rewrite
+            # capture_profile_handset from SINGLE_MIC_16KHZ_16BIT_RAW_LPI to DUAL_MIC_16KHZ_16BIT_RAW_LPI.
             delta = length(out) - length(raw)
             hb = substr(out, blockStart, blockLen + delta)
-            if (match(hb, /<low_power[^>]*capture_profile_handset[ \t\r\n]*=[ \t\r\n]*["\047]SINGLE_MIC_16KHZ_16BIT_RAW_LPI["\047]/)) {
-                seg = substr(hb, RSTART, RLENGTH)
-                sub(/SINGLE_MIC_16KHZ_16BIT_RAW_LPI/, targetProfile, seg)
-                hb = substr(hb, 1, RSTART - 1) seg substr(hb, RSTART + RLENGTH)
-                out = substr(out, 1, blockStart - 1) hb substr(out, blockStart + blockLen + delta)
+            hb_clean = uncomment(hb)
+            if (hb_clean != "" && hb_clean !~ /<low_power[^>]*capture_profile_handset[ \t\r\n]*=[ \t\r\n]*["\047](TRI_MIC|QUAD_MIC)_/) {
+                hb_rest = hb_clean; hb_out = ""; hb_pos = 1
+                while (match(hb_rest, /<low_power[^>]*capture_profile_handset[ \t\r\n]*=[ \t\r\n]*["\047]SINGLE_MIC_16KHZ_16BIT_RAW_LPI["\047]/)) {
+                    m_start = RSTART; m_len = RLENGTH
+                    seg_start = hb_pos + m_start - 1
+                    seg = substr(hb, seg_start, m_len)
+                    if (match(seg, /capture_profile_handset[ \t\r\n]*=[ \t\r\n]*["\047]SINGLE_MIC_16KHZ_16BIT_RAW_LPI["\047]/)) {
+                        attr = substr(seg, RSTART, RLENGTH)
+                        sub(/SINGLE_MIC_16KHZ_16BIT_RAW_LPI/, targetProfile, attr)
+                        seg = substr(seg, 1, RSTART - 1) attr substr(seg, RSTART + RLENGTH)
+                    }
+                    hb_out = hb_out substr(hb, hb_pos, m_start - 1) seg
+                    hb_pos = seg_start + m_len
+                    hb_rest = substr(hb_clean, hb_pos)
+                }
+                if (hb_pos > 1) {
+                    hb = hb_out substr(hb, hb_pos)
+                    out = substr(out, 1, blockStart - 1) hb substr(out, blockStart + blockLen + delta)
+                }
             }
         }
     }

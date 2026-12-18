@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.util.Log;
+import io.github.leekin2.xapps.common.DeviceCapabilities;
 import io.github.libxposed.api.XposedInterface;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -17,13 +18,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * HyperOS Settings gets XApps rows under Notifications and Control centre (XNotify's notification
  * switches) and AOD / Lock screen (XAod and Lock screen kits), opening XApps' own screens where
  * the choices are stored.
  */
-final class SettingsEntry {
+public final class SettingsEntry {
     private static final String TAG = "XNotify";
     private static final String PAGE = "com.android.settings.NotificationControlCenterSettings";
     private static final String[] AOD_PAGES = {
@@ -38,49 +40,108 @@ final class SettingsEntry {
     private static final String IME_UTILS = "com.android.settings.inputmethod.InputMethodFunctionSelectUtils";
     private static final String KEYBOARD_PAGE = "com.android.settings.language.MiuiLanguageAndInputSettings";
     private static final Object CUSTOM_IME_LOCK = new Object();
+    private static final AtomicBoolean INSTALLED = new AtomicBoolean(false);
+    private static volatile boolean lastAodRows;
 
     private SettingsEntry() {
     }
 
-    static void install(XposedInterface xposed, ClassLoader loader) throws Exception {
-        Class<?> page = Class.forName(PAGE, false, loader);
-        Method onCreate = method(page, "onCreate", Bundle.class);
+    static void resetForTest() {
+        INSTALLED.set(false);
+        lastAodRows = false;
+    }
+
+    public static boolean install(XposedInterface xposed, ClassLoader loader) throws Exception {
+        if (xposed == null || loader == null) return false;
+        if (!INSTALLED.compareAndSet(false, true)) return lastAodRows;
+
+        boolean notifyPart = remoteBool(xposed, "xapps", "notify", true);
+        boolean aodRow = shouldInstallAodSettingsRows(xposed);
+        boolean kitsRow = shouldInstallKitsSettingsRow(xposed);
+        boolean keyboard = remoteBool(xposed, "xapps", "security", true)
+                && remoteBool(xposed, "xsecurity", "enhanced_keyboard", false);
+        lastAodRows = aodRow;
+
         Map<Method, List<java.util.function.Consumer<Object>>> handlers = new LinkedHashMap<>();
-        handlers.computeIfAbsent(onCreate, k -> new ArrayList<>()).add(self -> {
-            if (page.isInstance(self)) {
-                try { addRows(self); } catch (Throwable t) { Log.w(TAG, "Settings rows not added", t); }
-            }
-        });
-        // The XAod row only while the XAod part runs; the keyboard rules only with XSecurity's
-        // "Enhanced keyboard toolbar" switch on (both read from XApps' own settings).
-        boolean aodPart = remoteBool(xposed, "xapps", "aod", true);
-        boolean keyboard = remoteBool(xposed, "xapps", "security", true) && remoteBool(xposed, "xsecurity", "enhanced_keyboard", false);
-        if (aodPart) for (String aodClass : AOD_PAGES) {
+        if (notifyPart) {
             try {
-                Class<?> aodPage = Class.forName(aodClass, false, loader);
-                Method aodCreate = method(aodPage, "onCreate", Bundle.class);
-                handlers.computeIfAbsent(aodCreate, k -> new ArrayList<>()).add(self -> {
-                    if (aodPage.isInstance(self)) {
-                        try { addAodRow(self, loader); } catch (Throwable t) { Log.w(TAG, "AOD Settings row not added", t); }
+                Class<?> page = Class.forName(PAGE, false, loader);
+                Method onCreate = method(page, "onCreate", Bundle.class);
+                handlers.computeIfAbsent(onCreate, k -> new ArrayList<>()).add(self -> {
+                    if (page.isInstance(self)) {
+                        try { addRows(self); } catch (Throwable t) { Log.w(TAG, "Settings rows not added", t); }
                     }
                 });
             } catch (Throwable t) {
-                Log.w(TAG, "AOD Settings page unavailable: " + aodClass, t);
+                Log.w(TAG, "Notification Settings page unavailable: " + PAGE, t);
+            }
+        }
+        // Apply DeviceCapabilities.hasAodHardware() only to the OLED AOD row (KEY_AOD);
+        // Lock screen kits (KEY_KITS) remain accessible on LCD tablets via :keyguardeditor.
+        if (aodRow || kitsRow) {
+            for (String aodClass : AOD_PAGES) {
+                try {
+                    Class<?> aodPage = Class.forName(aodClass, false, loader);
+                    Method aodCreate = method(aodPage, "onCreate", Bundle.class);
+                    handlers.computeIfAbsent(aodCreate, k -> new ArrayList<>()).add(self -> {
+                        if (aodPage.isInstance(self)) {
+                            try { addAodRow(self, loader, kitsRow, aodRow); }
+                            catch (Throwable t) { Log.w(TAG, "AOD Settings row not added", t); }
+                        }
+                    });
+                } catch (Throwable t) {
+                    Log.w(TAG, "AOD Settings page unavailable: " + aodClass, t);
+                }
             }
         }
         // Hook each unique onCreate declaration only once (pages often share a superclass onCreate).
         for (Map.Entry<Method, List<java.util.function.Consumer<Object>>> entry : handlers.entrySet()) {
             List<java.util.function.Consumer<Object>> callbacks = entry.getValue();
-            xposed.hook(entry.getKey()).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-                Object result = chain.proceed();
-                Object self = chain.getThisObject();
-                if (self != null) {
-                    for (java.util.function.Consumer<Object> cb : callbacks) cb.accept(self);
-                }
-                return result;
-            });
+            try {
+                xposed.hook(entry.getKey()).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                    Object result = chain.proceed();
+                    Object self = chain.getThisObject();
+                    if (self != null) {
+                        for (java.util.function.Consumer<Object> cb : callbacks) cb.accept(self);
+                    }
+                    return result;
+                });
+            } catch (Throwable t) {
+                Log.w(TAG, "Settings onCreate hook failed for " + entry.getKey(), t);
+            }
         }
         if (keyboard) hookNativeKeyboardSettings(xposed, loader);
+        return aodRow;
+    }
+
+    static boolean shouldInstallAodSettingsRows(XposedInterface xposed) {
+        boolean isTablet = DeviceCapabilities.isTablet();
+        boolean hasAodHw = DeviceCapabilities.hasAodHardware();
+        boolean defaultEnabled = !isTablet || hasAodHw;
+        boolean aodPart = remoteBool(xposed, "xapps", "aod", defaultEnabled);
+        return shouldInstallAodSettingsRows(isTablet, hasAodHw, aodPart);
+    }
+
+    static boolean shouldInstallAodSettingsRows(boolean isTablet, boolean hasAodHardware, boolean aodPartEnabled) {
+        if (!isTablet) return aodPartEnabled;
+        if (!hasAodHardware && !aodPartEnabled) return false;
+        return aodPartEnabled;
+    }
+
+    static boolean shouldInstallAodSettingsRows(boolean hasAodHardware, boolean aodPartEnabled) {
+        return shouldInstallAodSettingsRows(DeviceCapabilities.isTablet(), hasAodHardware, aodPartEnabled);
+    }
+
+    /**
+     * Lock screen kits work on LCD devices via :keyguardeditor without OLED AOD hardware, so
+     * KEY_KITS must stay accessible on LCD tablets even when Parts.AOD defaults to off.
+     */
+    static boolean shouldInstallKitsSettingsRow(XposedInterface xposed) {
+        if (DeviceCapabilities.isTablet() && !DeviceCapabilities.hasAodHardware()) {
+            return remoteBool(xposed, "xapps", "aod", true)
+                    || remoteBool(xposed, "xapps", "security", true);
+        }
+        return remoteBool(xposed, "xapps", "aod", true);
     }
 
     /**
@@ -107,22 +168,55 @@ final class SettingsEntry {
                 if ("isMiuiImeBottomSupport".equals(name) || "isMiuiInputMethod".equals(name)) {
                     xposed.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> true);
                     hooked++;
+                } else if ("isSupportedPrivacyInputMode".equals(name) || name.startsWith("isSupported")) {
+                    // Stock CN Settings calls isMiuiInputMethod() && isSupportedPrivacyInputMode(ctx),
+                    // where getApplicationInfo(..., GET_META_DATA).metaData.getBoolean(...) throws
+                    // NullPointerException on 3rd-party IMEs without <meta-data> (e.g. OpenBoard/HeliBoard).
+                    xposed.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                        try {
+                            return chain.proceed();
+                        } catch (NullPointerException npe) {
+                            return Boolean.FALSE;
+                        }
+                    });
                 }
             }
+            // Deoptimize callers on InputMethodFunctionSelectUtils and MiuiLanguageAndInputSettings
+            // so Android 16/17 ART does not inline isMiuiImeBottomSupport / isMiuiInputMethod.
+            for (Method m : utils.getDeclaredMethods()) {
+                String name = m.getName();
+                if (!"isMiuiImeBottomSupport".equals(name) && !"isMiuiInputMethod".equals(name)
+                        && !Modifier.isAbstract(m.getModifiers()) && !Modifier.isNative(m.getModifiers())) {
+                    try { xposed.deoptimize(m); } catch (Throwable ignored) { }
+                }
+            }
+            Class<?> kbdPage = null;
+            try {
+                kbdPage = Class.forName(KEYBOARD_PAGE, false, loader);
+                for (Method m : kbdPage.getDeclaredMethods()) {
+                    if (Modifier.isAbstract(m.getModifiers()) || Modifier.isNative(m.getModifiers())) continue;
+                    String name = m.getName();
+                    if ("onCreate".equals(name) || "onResume".equals(name)
+                            || name.contains("InputMethod") || name.contains("Ime")
+                            || name.contains("Privacy") || name.contains("Miui")) {
+                        try { xposed.deoptimize(m); } catch (Throwable ignored) { }
+                    }
+                }
+            } catch (Throwable ignored) { }
+
             Field imeField = customImeField;
-            if (imeField != null) {
+            if (imeField != null && kbdPage != null) {
                 try {
-                    Class<?> kbdPage = Class.forName(KEYBOARD_PAGE, false, loader);
                     Method update = method(kbdPage, "updateInputMethodPreferenceViews");
                     Method getContext = kbdPage.getMethod("getContext");
                     Method getCurrentIme = utils.getMethod("getCurrentInputMethod", Context.class);
                     xposed.hook(update).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
                         try {
                             Object self = chain.getThisObject();
-                            Context ctx = self == null ? null : (Context) getContext.invoke(self);
-                            if (ctx != null) {
-                                String cur = (String) getCurrentIme.invoke(null, ctx);
-                                if (cur != null && !cur.isEmpty()) addCustomIme(imeField, cur);
+                            Object rawCtx = self == null ? null : getContext.invoke(self);
+                            if (rawCtx instanceof Context ctx) {
+                                Object rawCur = getCurrentIme.invoke(null, ctx);
+                                if (rawCur instanceof String cur && !cur.isEmpty()) addCustomIme(imeField, cur);
                             }
                         } catch (Throwable ignored) { }
                         return chain.proceed();
@@ -167,19 +261,22 @@ final class SettingsEntry {
         try { return xposed.getRemotePreferences(group).getBoolean(key, byDefault); } catch (Throwable t) { return byDefault; }
     }
 
-    private static void addAodRow(Object fragment, ClassLoader loader) throws Exception {
+    private static void addAodRow(Object fragment, ClassLoader loader, boolean showKits, boolean showAod) throws Exception {
+        if (!showKits && !showAod) return;
         Context context = (Context) fragment.getClass().getMethod("getContext").invoke(fragment);
         if (context == null) return;
         Method find = method(fragment.getClass(), "findPreference", CharSequence.class);
-        if (find.invoke(fragment, KEY_AOD) != null) return;
+        boolean hasKits = !showKits || find.invoke(fragment, KEY_KITS) != null;
+        boolean hasAod = !showAod || find.invoke(fragment, KEY_AOD) != null;
+        if (hasKits && hasAod) return;
         Object section = find.invoke(fragment, "lock_screen_display_category");
         if (section == null) section = find.invoke(fragment, "others_category");
         if (section == null) section = method(fragment.getClass(), "getPreferenceScreen").invoke(fragment);
         if (section == null) return;
         Class<?> rowType = Class.forName(VALUE_PREF, false, loader);
         String[] t = aodTexts(context);
-        add(section, row(rowType, context, KEY_KITS, t[2], t[3], "io.github.leekin2.xsecurity.KitsActivity"));
-        add(section, row(rowType, context, KEY_AOD, t[0], t[1], "io.github.leekin2.xsecurity.AodActivity"));
+        if (!hasKits) add(section, row(rowType, context, KEY_KITS, t[2], t[3], "io.github.leekin2.xsecurity.KitsActivity"));
+        if (!hasAod) add(section, row(rowType, context, KEY_AOD, t[0], t[1], "io.github.leekin2.xsecurity.AodActivity"));
     }
 
     private static void addRows(Object fragment) throws Exception {
@@ -229,7 +326,8 @@ final class SettingsEntry {
                                 if ("onPreferenceClick".equals(name)) {
                                     try {
                                         context.startActivity(intent);
-                                    } catch (ActivityNotFoundException | SecurityException ignored) {
+                                    } catch (Throwable t) {
+                                        Log.w(TAG, "Failed to open XApps settings screen", t);
                                     }
                                     return Boolean.TRUE;
                                 }

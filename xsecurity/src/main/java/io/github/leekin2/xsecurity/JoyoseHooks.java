@@ -6,16 +6,21 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.system.Os;
 import android.view.Display;
 import android.view.WindowManager;
+import io.github.leekin2.xapps.common.DeviceCapabilities;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -45,6 +50,7 @@ final class JoyoseHooks {
     private static final String XAPPS_PKG = "io.github.leekin2.xapps";
     private static final String XAPPS_RECEIVER = "io.github.leekin2.xapps.GameInstallReceiver";
     private static final String ACTION_SYNC_GPP = "io.github.leekin2.xapps.SYNC_GPP_GAMES";
+    private static final String EXTRA_NO_KILL = "no_kill";
     private static final String PREFS_NAME = "xapps_gpp_enhance_state";
 
     private static final int STATUS_OFF = 0;
@@ -73,6 +79,8 @@ final class JoyoseHooks {
     private final Hooks hooks;
     private final ClassLoader loader;
     private final Object gppListLock = new Object();
+    private final Object watcherLock = new Object();
+    private final Object gppStateLock = new Object();
 
     private volatile Context appContext;
     private volatile boolean pkgReceiverRegistered;
@@ -80,11 +88,18 @@ final class JoyoseHooks {
     private volatile String activeGppPkg;
     private volatile int activeGppStatus = STATUS_OFF;
     private volatile boolean activeFpsCapped;
+    private volatile Object gpuTunerStub;
+    private volatile Method resolvedIsSupportMethod;
+    private final ThreadLocal<Boolean> probingStock = new ThreadLocal<>();
     private final Set<String> stockSupportedPkgs = ConcurrentHashMap.newKeySet();
+    private final Set<String> stockCheckedPkgs = ConcurrentHashMap.newKeySet();
     private final Set<String> syncedPkgsThisSession = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, GameCacheEntry> installedGameCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Boolean> dualProcessGameCache = new ConcurrentHashMap<>();
     private volatile Set<String> cachedGppList = Set.of();
     private volatile String cachedGppListStamp = "";
+
+    private volatile Method resolvedDfWriteMethod;
 
     JoyoseHooks(Hooks hooks, ClassLoader loader) {
         this.hooks = hooks;
@@ -95,39 +110,66 @@ final class JoyoseHooks {
         boolean gpu = Features.enabled(Features.JOYOSE_GPU);
         boolean cloud = Features.enabled(Features.JOYOSE_CLOUD_OFF);
         boolean frameControl = Features.enabled(Features.JOYOSE_NO_FC);
-        boolean gameEnhance = Features.enabled(Features.GT_SUPER_RES) || gpu;
+        boolean gameEnhance = Features.enabled(Features.GT_SUPER_RES);
         if (!gpu && !cloud && !frameControl && !gameEnhance) return;
-        if (gameEnhance && isGppHardwareSupported()) {
-            run("universal GPP SR & frame interpolation", this::installUniversalGppEnhance);
-        }
-        if (!gpu && !cloud && !frameControl) return;
-        try (DexTargets targets = new DexTargets(loader, apkPath, dataDir)) {
-            if (gpu) run("GPU tuner", () -> {
-                List<Method> methods = targets.usingStrings("gpu_tuner", "boolean", "GPUTUNER_SWITCH");
-                if (methods.isEmpty()) throw new NoSuchMethodException("GPU tuner switch not found");
-                for (Method method : methods) hooks.constant(method, true);
-            });
-            if (cloud) run("Joyose cloud sync off", () -> {
-                List<Method> methods = targets.usingStrings("joyose_sync", "void", "job exist, sync local...");
-                if (methods.isEmpty()) throw new NoSuchMethodException("Joyose cloud sync not found");
-                for (Method method : methods) hooks.install(method, chain -> null);
-            });
-            // Joyose caps a game's frame rate through SurfaceFlinger ("FC"); from kashi's FPS patcher.
-            if (frameControl) run("Joyose frame cap off", () -> {
-                List<Method> methods = targets.usingStrings("joyose_fc", "void", "start FC");
-                if (methods.isEmpty()) throw new NoSuchMethodException("Joyose frame control not found");
-                for (Method method : methods) hooks.install(method, chain -> null);
-            });
+        DexTargets targets = null;
+        try {
+            if (apkPath != null && !apkPath.isEmpty()) {
+                targets = new DexTargets(loader, apkPath, dataDir);
+            }
         } catch (Throwable failure) {
             hooks.error("Joyose scan unavailable", failure);
         }
+        try {
+            if (gameEnhance && isGppHardwareSupported()) {
+                final DexTargets scan = targets;
+                run("universal GPP SR & frame interpolation", () -> installUniversalGppEnhance(scan));
+            }
+            if (targets == null || (!gpu && !cloud && !frameControl)) return;
+            if (gpu) {
+                final DexTargets scan = targets;
+                run("GPU tuner", () -> {
+                    List<Method> methods = scan.usingStrings("gpu_tuner", "boolean", "GPUTUNER_SWITCH");
+                    if (methods.isEmpty()) throw new NoSuchMethodException("GPU tuner switch not found");
+                    for (Method method : methods) {
+                        hooks.constant(method, true);
+                        hooks.deoptimize(method);
+                    }
+                });
+            }
+            if (cloud) {
+                final DexTargets scan = targets;
+                run("Joyose cloud sync off", () -> {
+                    List<Method> methods = scan.usingStrings("joyose_sync", "void", "job exist, sync local...");
+                    if (methods.isEmpty()) throw new NoSuchMethodException("Joyose cloud sync not found");
+                    for (Method method : methods) {
+                        hooks.install(method, chain -> null);
+                        hooks.deoptimize(method);
+                    }
+                });
+            }
+            // Joyose caps a game's frame rate through SurfaceFlinger ("FC"); from kashi's FPS patcher.
+            if (frameControl) {
+                final DexTargets scan = targets;
+                run("Joyose frame cap off", () -> {
+                    List<Method> methods = scan.usingStrings("joyose_fc", "void", "start FC");
+                    if (methods.isEmpty()) throw new NoSuchMethodException("Joyose frame control not found");
+                    for (Method method : methods) {
+                        hooks.install(method, chain -> null);
+                        hooks.deoptimize(method);
+                    }
+                });
+            }
+        } finally {
+            if (targets != null) targets.close();
+        }
     }
 
-    private void installUniversalGppEnhance() throws Throwable {
+    private void installUniversalGppEnhance(DexTargets targets) throws Throwable {
         // Resolve every target method up front — including the foreground app-switch guard —
         // so we never partially hook GPUTunerService or enable GPP without an exit guard.
         Class<?> serviceClass = Class.forName("com.xiaomi.joyose.securitycenter.GPUTunerService", false, loader);
-        Class<?> stubImplClass = Class.forName("com.xiaomi.joyose.securitycenter.GPUTunerService$1", false, loader);
+        Class<?> stubImplClass = resolveGpuTunerStubClass(serviceClass);
         Field outerField = findOuterServiceField(stubImplClass, serviceClass);
         Method onBindMethod = serviceClass.getDeclaredMethod("onBind", Intent.class);
         Method mIsSupport = stubImplClass.getDeclaredMethod("isSupportGameEnhancePkg", String.class);
@@ -138,31 +180,64 @@ final class JoyoseHooks {
         Method mGetType = stubImplClass.getDeclaredMethod("getFrameInsertingOrSuperResolution", String.class);
         Method mSetType = stubImplClass.getDeclaredMethod("setFrameInsertingOrSuperResolution", String.class, int.class);
         Method mSetEnhance = stubImplClass.getDeclaredMethod("setPictureEnhancement", String.class, boolean.class);
-        Method fgGuardMethod = resolvePackageChangeGuard();
+        Method fgGuardMethod = resolvePackageChangeGuard(targets);
         if (fgGuardMethod == null) {
             throw new NoSuchMethodException("GPP foreground guard not found; refusing to enable universal GPP");
         }
+        resolvedDfWriteMethod = resolveDfWriteMethod(targets);
+        resolvedIsSupportMethod = mIsSupport;
+        mIsSupport.setAccessible(true);
 
-        // Foreground app switch safety: always disable hardware GPP & release FPS cap when leaving a game,
-        // and re-engage if returning to a game whose switch is saved ON.
+        // Hook isFrameInsertWorking (and its enhance.a dispatcher) so GameThermalMonitor (u0.t) and
+        // GamePidMonitor (u0.o) see active XApps FRC and do not race /data/system/mcd/df every 10s.
+        List<Method> fiWorkingMethods = resolveFrameInsertWorkingMethods(targets);
+        for (Method fiMethod : fiWorkingMethods) {
+            hooks.install(fiMethod, chain -> {
+                String pkg = (String) chain.getArg(0);
+                if (pkg != null && isXAppsFrameInsertActive(pkg)) {
+                    return Boolean.TRUE;
+                }
+                return chain.proceed();
+            });
+            hooks.deoptimize(fiMethod);
+        }
+        if (!fiWorkingMethods.isEmpty()) {
+            hooks.info("GPP isFrameInsertWorking hooked: " + fiWorkingMethods.size());
+        }
+
+        // Foreground app switch safety: let stock Joyose notifyPackageChange run first so it never
+        // overwrites our GPP props right after we apply them, then disable/restore XApps GPP cleanly.
         hooks.install(fgGuardMethod, chain -> {
             String forePkg = (String) chain.getArg(0);
+            Object res = chain.proceed();
             onForegroundChanged(forePkg);
-            return chain.proceed();
+            return res;
         });
+        hooks.deoptimize(fgGuardMethod);
         hooks.info("GPP foreground guard hooked: " + fgGuardMethod.getDeclaringClass().getName() + "." + fgGuardMethod.getName());
 
-        // Capture Context & register dynamic PACKAGE_ADDED listener as soon as GPUTunerService binds.
+        // Capture Context & stub IBinder, and register dynamic PACKAGE_* watcher when GPUTunerService binds.
         hooks.install(onBindMethod, chain -> {
-            Context ctx = (Context) chain.getThisObject();
-            captureContext(ctx);
-            return chain.proceed();
+            if (chain.getThisObject() instanceof Context ctx) {
+                captureContext(ctx);
+            }
+            Object binder = chain.proceed();
+            if (binder != null && stubImplClass.isInstance(binder)) {
+                gpuTunerStub = binder;
+            }
+            return binder;
         });
 
         hooks.install(mIsSupport, chain -> {
-            Context ctx = contextFromStub(chain.getThisObject(), outerField);
+            Object stub = chain.getThisObject();
+            if (stub != null) gpuTunerStub = stub;
+            if (Boolean.TRUE.equals(probingStock.get())) {
+                return chain.proceed();
+            }
+            Context ctx = contextFromStub(stub, outerField);
             String pkg = (String) chain.getArg(0);
             int stock = (Integer) chain.proceed();
+            if (pkg != null && stockCheckedPkgs.size() < 256) stockCheckedPkgs.add(pkg);
             if (stock > 0) {
                 if (pkg != null) stockSupportedPkgs.add(pkg);
                 return stock;
@@ -177,11 +252,16 @@ final class JoyoseHooks {
         });
 
         hooks.install(mGetSupportType, chain -> {
-            Context ctx = contextFromStub(chain.getThisObject(), outerField);
+            Object stub = chain.getThisObject();
+            if (stub != null) gpuTunerStub = stub;
+            Context ctx = contextFromStub(stub, outerField);
             String pkg = (String) chain.getArg(0);
             int[] stock = (int[]) chain.proceed();
             if (stock != null && stock.length >= 2 && (stock[0] != 0 || stock[1] != 0)) {
-                if (pkg != null) stockSupportedPkgs.add(pkg);
+                if (pkg != null) {
+                    stockSupportedPkgs.add(pkg);
+                    if (stockCheckedPkgs.size() < 256) stockCheckedPkgs.add(pkg);
+                }
                 return stock;
             }
             if (isGameTarget(ctx, pkg)) {
@@ -191,51 +271,81 @@ final class JoyoseHooks {
         });
 
         hooks.install(mIsSupportSrFi, chain -> {
-            Context ctx = contextFromStub(chain.getThisObject(), outerField);
+            Object stub = chain.getThisObject();
+            if (stub != null) gpuTunerStub = stub;
+            Context ctx = contextFromStub(stub, outerField);
             String pkg = (String) chain.getArg(0);
             boolean stock = (Boolean) chain.proceed();
-            if (stock) return true;
+            if (stock) {
+                if (pkg != null) {
+                    stockSupportedPkgs.add(pkg);
+                    if (stockCheckedPkgs.size() < 256) stockCheckedPkgs.add(pkg);
+                }
+                return true;
+            }
             return isGameTarget(ctx, pkg) && !stockSupportedPkgs.contains(pkg);
         });
 
         hooks.install(mEnableSrFi, chain -> {
-            Context ctx = contextFromStub(chain.getThisObject(), outerField);
+            Object stub = chain.getThisObject();
+            if (stub != null) gpuTunerStub = stub;
+            Context ctx = contextFromStub(stub, outerField);
             String pkg = (String) chain.getArg(0);
             boolean stock = (Boolean) chain.proceed();
-            if (stock) return true;
+            if (stock) {
+                if (pkg != null) {
+                    stockSupportedPkgs.add(pkg);
+                    if (stockCheckedPkgs.size() < 256) stockCheckedPkgs.add(pkg);
+                }
+                return true;
+            }
             return isGameTarget(ctx, pkg) && !stockSupportedPkgs.contains(pkg);
         });
 
         hooks.install(mGetEnhance, chain -> {
-            Context ctx = contextFromStub(chain.getThisObject(), outerField);
+            Object stub = chain.getThisObject();
+            if (stub != null) gpuTunerStub = stub;
+            Context ctx = contextFromStub(stub, outerField);
             String pkg = (String) chain.getArg(0);
-            if (pkg == null || stockSupportedPkgs.contains(pkg)) return chain.proceed();
+            if (pkg == null || isStockSupported(stub, pkg) || isDualProcessRenderGame(ctx, pkg)) {
+                return chain.proceed();
+            }
             return isSavedOn(ctx, pkg);
         });
 
         hooks.install(mGetType, chain -> {
-            Context ctx = contextFromStub(chain.getThisObject(), outerField);
+            Object stub = chain.getThisObject();
+            if (stub != null) gpuTunerStub = stub;
+            Context ctx = contextFromStub(stub, outerField);
             String pkg = (String) chain.getArg(0);
-            if (pkg == null || stockSupportedPkgs.contains(pkg)) return chain.proceed();
+            if (pkg == null || isStockSupported(stub, pkg) || isDualProcessRenderGame(ctx, pkg)) {
+                return chain.proceed();
+            }
             return savedType(ctx, pkg);
         });
 
         hooks.install(mSetType, chain -> {
-            Context ctx = contextFromStub(chain.getThisObject(), outerField);
+            Object stub = chain.getThisObject();
+            if (stub != null) gpuTunerStub = stub;
+            Context ctx = contextFromStub(stub, outerField);
             String pkg = (String) chain.getArg(0);
-            int type = (Integer) chain.getArg(1);
-            if (pkg == null || stockSupportedPkgs.contains(pkg)) return chain.proceed();
-            if (!isValidGamePkg(pkg)) return null;
+            if (pkg == null || isStockSupported(stub, pkg) || isDualProcessRenderGame(ctx, pkg)) {
+                return chain.proceed();
+            }
+            if (!isValidGamePkg(pkg) || !(chain.getArg(1) instanceof Integer rawType)) return null;
+            int type = normalizeGppStatus(rawType);
             saveType(ctx, pkg, type);
             if (type == STATUS_OFF) {
+                boolean wasOn = isSavedOn(ctx, pkg);
                 saveOn(ctx, pkg, false);
-                if (pkg.equals(activeGppPkg)) {
-                    applyHardwareGpp(ctx, null, STATUS_OFF);
+                if (pkg.equals(activeGppPkg) || activeFpsCapped || wasOn) {
+                    applyHardwareGpp(ctx, null, STATUS_OFF, true);
                 }
+                return chain.proceed();
             } else if (isSavedOn(ctx, pkg)) {
                 ensureInGppWhitelist(ctx, pkg);
                 if (isForegroundOrActiveGame(ctx, pkg)) {
-                    applyHardwareGpp(ctx, pkg, type);
+                    applyHardwareGpp(ctx, pkg, type, false);
                 }
             }
             hooks.info("GPP setType pkg=" + pkg + " type=" + type + " on=" + isSavedOn(ctx, pkg));
@@ -243,24 +353,34 @@ final class JoyoseHooks {
         });
 
         hooks.install(mSetEnhance, chain -> {
-            Context ctx = contextFromStub(chain.getThisObject(), outerField);
+            Object stub = chain.getThisObject();
+            if (stub != null) gpuTunerStub = stub;
+            Context ctx = contextFromStub(stub, outerField);
             String pkg = (String) chain.getArg(0);
             boolean enable = (Boolean) chain.getArg(1);
-            if (pkg == null || stockSupportedPkgs.contains(pkg)) return chain.proceed();
-            if (!isValidGamePkg(pkg)) return null;
-            saveOn(ctx, pkg, enable);
-            if (enable) {
-                ensureInGppWhitelist(ctx, pkg);
-                int type = savedType(ctx, pkg);
-                if (type != STATUS_OFF && isForegroundOrActiveGame(ctx, pkg)) {
-                    applyHardwareGpp(ctx, pkg, type);
+            if (!enable) {
+                // Never swallow setPictureEnhancement(pkg, false): always clean up any XApps GPP/DF
+                // state and proceed so stock Joyose also turns off its own native FRC/SR state.
+                if (pkg != null && isValidGamePkg(pkg)) {
+                    boolean wasOn = isSavedOn(ctx, pkg);
+                    saveOn(ctx, pkg, false);
+                    if (pkg.equals(activeGppPkg) || activeFpsCapped || wasOn) {
+                        applyHardwareGpp(ctx, null, STATUS_OFF, true);
+                    }
                 }
-            } else {
-                if (pkg.equals(activeGppPkg)) {
-                    applyHardwareGpp(ctx, null, STATUS_OFF);
-                }
+                return chain.proceed();
             }
-            hooks.info("GPP setEnable pkg=" + pkg + " enable=" + enable + " type=" + savedType(ctx, pkg));
+            if (pkg == null || isStockSupported(stub, pkg) || isDualProcessRenderGame(ctx, pkg)) {
+                return chain.proceed();
+            }
+            if (!isValidGamePkg(pkg)) return null;
+            saveOn(ctx, pkg, true);
+            ensureInGppWhitelist(ctx, pkg);
+            int type = savedType(ctx, pkg);
+            if (type != STATUS_OFF && isForegroundOrActiveGame(ctx, pkg)) {
+                applyHardwareGpp(ctx, pkg, type, false);
+            }
+            hooks.info("GPP setEnable pkg=" + pkg + " enable=true type=" + type);
             return null;
         });
 
@@ -269,30 +389,228 @@ final class JoyoseHooks {
         resolveContext();
     }
 
-    private Method resolvePackageChangeGuard() {
+    private Class<?> resolveGpuTunerStubClass(Class<?> serviceClass) throws ClassNotFoundException {
+        String base = serviceClass.getName();
+        for (int i = 1; i <= 5; i++) {
+            try {
+                Class<?> cand = Class.forName(base + "$" + i, false, loader);
+                cand.getDeclaredMethod("isSupportGameEnhancePkg", String.class);
+                return cand;
+            } catch (Throwable ignored) { }
+        }
+        for (Class<?> inner : serviceClass.getDeclaredClasses()) {
+            try {
+                inner.getDeclaredMethod("isSupportGameEnhancePkg", String.class);
+                return inner;
+            } catch (NoSuchMethodException ignored) { }
+        }
+        return Class.forName(base + "$1", false, loader);
+    }
+
+    private Method resolvePackageChangeGuard(DexTargets targets) {
+        if (targets == null) return null;
         try {
-            Class<?> dispatcher = Class.forName("com.xiaomi.joyose.enhance.a", false, loader);
-            Class<?> iface = Class.forName("com.xiaomi.joyose.enhance.f", false, loader);
-            Method notifyInIface = iface.getDeclaredMethod("notifyPackageChange", String.class, String.class);
-            for (Method m : dispatcher.getDeclaredMethods()) {
-                Class<?>[] params = m.getParameterTypes();
-                if (m.getReturnType() == void.class && params.length == 2
-                        && params[0] == String.class && params[1] == String.class) {
-                    if ("X".equals(m.getName()) || "notifyPackageChange".equals(m.getName())) {
-                        return m;
+            List<Method> candidates = targets.matching("joyose_fg_dispatcher_v2", () ->
+                    org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                            .returnType("void")
+                            .paramTypes("java.lang.String", "java.lang.String")
+                            .addInvoke(org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                                    .name("notifyPackageChange")
+                                    .paramTypes("java.lang.String", "java.lang.String")));
+            return selectPackageChangeDispatcher(candidates);
+        } catch (Throwable failure) {
+            hooks.error("GPP foreground guard DexKit lookup failed", failure);
+            return null;
+        }
+    }
+
+    /**
+     * Picks the single top-level dispatcher method calling {@code notifyPackageChange(String, String)}
+     * while excluding concrete backend implementations of the enhance interface.
+     */
+    static Method selectPackageChangeDispatcher(List<Method> candidates) {
+        if (candidates == null || candidates.isEmpty()) return null;
+        List<Method> dispatchers = new java.util.ArrayList<>();
+        for (Method m : candidates) {
+            if (m == null) continue;
+            int mod = m.getModifiers();
+            Class<?> owner = m.getDeclaringClass();
+            if (java.lang.reflect.Modifier.isAbstract(mod) || owner.isInterface()
+                    || m.isSynthetic() || m.isBridge()) continue;
+            Class<?>[] params = m.getParameterTypes();
+            if (m.getReturnType() != void.class || params.length != 2
+                    || params[0] != String.class || params[1] != String.class) continue;
+            if (implementsNotifyPackageChangeInterface(owner)) continue;
+            dispatchers.add(m);
+        }
+        if (dispatchers.size() == 1) return dispatchers.get(0);
+        if (dispatchers.size() > 1) {
+            List<Method> narrowed = new java.util.ArrayList<>();
+            for (Method m : dispatchers) {
+                if (m.getDeclaringClass().getName().startsWith("com.xiaomi.joyose.enhance.")
+                        && !"notifyPackageChange".equals(m.getName())) {
+                    narrowed.add(m);
+                }
+            }
+            if (narrowed.size() == 1) return narrowed.get(0);
+        }
+        return null;
+    }
+
+    private static boolean implementsNotifyPackageChangeInterface(Class<?> cls) {
+        for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            for (Class<?> iface : cur.getInterfaces()) {
+                if (declaresNotifyPackageChange(iface)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean declaresNotifyPackageChange(Class<?> iface) {
+        try {
+            iface.getDeclaredMethod("notifyPackageChange", String.class, String.class);
+            return true;
+        } catch (NoSuchMethodException ignored) { }
+        for (Class<?> parent : iface.getInterfaces()) {
+            if (declaresNotifyPackageChange(parent)) return true;
+        }
+        return false;
+    }
+
+    private List<Method> resolveFrameInsertWorkingMethods(DexTargets targets) {
+        if (targets == null) return List.of();
+        List<Method> result = new java.util.ArrayList<>();
+        try {
+            List<Method> dispatchers = targets.matching("joyose_fi_working_dispatch_v1", () ->
+                    org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                            .returnType("boolean")
+                            .paramTypes("java.lang.String")
+                            .addInvoke(org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                                    .name("isFrameInsertWorking")
+                                    .paramTypes("java.lang.String")));
+            for (Method m : dispatchers) {
+                int mod = m.getModifiers();
+                if (!java.lang.reflect.Modifier.isAbstract(mod) && !m.getDeclaringClass().isInterface()
+                        && !m.isSynthetic() && !m.isBridge() && !result.contains(m)) {
+                    result.add(m);
+                }
+            }
+        } catch (Throwable ignored) { }
+        try {
+            for (Method m : targets.named("joyose_fi_working_impl_v1", "isFrameInsertWorking")) {
+                int mod = m.getModifiers();
+                Class<?>[] p = m.getParameterTypes();
+                if (!java.lang.reflect.Modifier.isAbstract(mod) && !m.getDeclaringClass().isInterface()
+                        && !m.isSynthetic() && !m.isBridge()
+                        && m.getReturnType() == boolean.class && p.length == 1 && p[0] == String.class
+                        && !result.contains(m)) {
+                    result.add(m);
+                }
+            }
+        } catch (Throwable ignored) { }
+        return result;
+    }
+
+    private boolean isXAppsFrameInsertActive(String pkg) {
+        return activeFpsCapped && pkg != null && pkg.equals(activeGppPkg)
+                && (activeGppStatus == STATUS_FI || activeGppStatus == STATUS_FISR);
+    }
+
+    private boolean isStockSupported(Object stub, String pkg) {
+        if (pkg == null) return false;
+        if (stockSupportedPkgs.contains(pkg)) return true;
+        Object targetStub = stub != null ? stub : gpuTunerStub;
+        Method isSupport = resolvedIsSupportMethod;
+        if (targetStub == null || isSupport == null || stockCheckedPkgs.contains(pkg)) return false;
+        if (Boolean.TRUE.equals(probingStock.get())) return false;
+        probingStock.set(Boolean.TRUE);
+        try {
+            Object res = isSupport.invoke(targetStub, pkg);
+            if (stockCheckedPkgs.size() < 256) stockCheckedPkgs.add(pkg);
+            if (res instanceof Integer v && v > 0) {
+                stockSupportedPkgs.add(pkg);
+                return true;
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            probingStock.remove();
+        }
+        return false;
+    }
+
+    static boolean isKnownDualProcessGame(String pkg) {
+        return "com.mobile.legends".equals(pkg);
+    }
+
+    private boolean isDualProcessRenderGame(Context ctx, String pkg) {
+        if (pkg == null) return false;
+        if (isKnownDualProcessGame(pkg)) return true;
+        Boolean cached = dualProcessGameCache.get(pkg);
+        if (cached != null) return cached;
+        Context resolved = ctx != null ? ctx : resolveContext();
+        if (resolved == null) return false;
+        boolean result = detectDualProcessRenderGame(resolved, pkg);
+        if (dualProcessGameCache.size() >= 256) dualProcessGameCache.clear();
+        dualProcessGameCache.put(pkg, result);
+        return result;
+    }
+
+    private static boolean detectDualProcessRenderGame(Context ctx, String pkg) {
+        try {
+            PackageManager pm = ctx.getPackageManager();
+            if (pm == null) return false;
+            String childPrefix = pkg + ":";
+            Intent launch = pm.getLaunchIntentForPackage(pkg);
+            if (launch != null) {
+                ResolveInfo ri = pm.resolveActivity(launch, 0);
+                if (ri != null && ri.activityInfo != null && ri.activityInfo.processName != null
+                        && ri.activityInfo.processName.startsWith(childPrefix)) {
+                    return true;
+                }
+            }
+            PackageInfo pi = pm.getPackageInfo(pkg, PackageManager.GET_ACTIVITIES);
+            if (pi != null && pi.activities != null) {
+                for (ActivityInfo ai : pi.activities) {
+                    if (ai == null || ai.processName == null || !ai.processName.startsWith(childPrefix)) continue;
+                    String lower = ai.processName.substring(childPrefix.length()).toLowerCase(java.util.Locale.ROOT);
+                    if (lower.contains("unity") || lower.contains("unreal")
+                            || lower.contains("render") || lower.contains("vulkan")) {
+                        return true;
                     }
                 }
             }
-            try {
-                Class<?> fisr = Class.forName("r.i", false, loader);
-                return fisr.getDeclaredMethod(notifyInIface.getName(), String.class, String.class);
-            } catch (Throwable fallbackFailure) {
-                hooks.error("GPP foreground guard fallback r.i unavailable", fallbackFailure);
-            }
-        } catch (Throwable failure) {
-            hooks.error("GPP foreground guard unavailable", failure);
+        } catch (Throwable ignored) { }
+        return false;
+    }
+
+    private Method resolveDfWriteMethod(DexTargets targets) {
+        if (targets == null) return null;
+        try {
+            Class<?> dfClass = targets.classUsing("joyose_df_class_v2", MCD_DF_FILE, "SmartPhoneTag_MiDFUtils");
+            return findStaticDfWriteMethod(dfClass);
+        } catch (Throwable ignored) {
+            return null;
         }
-        return null;
+    }
+
+    /** Finds the unique static {@code (Context, String, int, int) -> void} writer on MiDFUtils. */
+    static Method findStaticDfWriteMethod(Class<?> dfClass) {
+        if (dfClass == null) return null;
+        Method match = null;
+        for (Method m : dfClass.getDeclaredMethods()) {
+            int mod = m.getModifiers();
+            if (!java.lang.reflect.Modifier.isStatic(mod) || java.lang.reflect.Modifier.isAbstract(mod)
+                    || m.isSynthetic() || m.isBridge()) continue;
+            Class<?>[] p = m.getParameterTypes();
+            if (m.getReturnType() == void.class && p.length == 4
+                    && p[0] == Context.class && p[1] == String.class
+                    && p[2] == int.class && p[3] == int.class) {
+                if (match != null) return null;
+                match = m;
+            }
+        }
+        if (match != null) match.setAccessible(true);
+        return match;
     }
 
     private boolean isForegroundOrActiveGame(Context ctx, String pkg) {
@@ -303,31 +621,60 @@ final class JoyoseHooks {
         return isGameTarget(ctx, pkg);
     }
 
-    private synchronized void onForegroundChanged(String forePkg) {
-        currentForegroundPkg = forePkg;
-        Context ctx = resolveContext();
-        String active = activeGppPkg;
-        boolean wantRestore = forePkg != null && !stockSupportedPkgs.contains(forePkg)
-                && ctx != null && isSavedOn(ctx, forePkg);
-        int restoreType = wantRestore ? savedType(ctx, forePkg) : STATUS_OFF;
-        if (wantRestore && restoreType != STATUS_OFF) {
-            ensureInGppWhitelist(ctx, forePkg);
-            if (!forePkg.equals(active) || restoreType != activeGppStatus) {
-                applyHardwareGpp(ctx, forePkg, restoreType);
-                hooks.info("GPP restored on foreground: pkg=" + forePkg + " type=" + restoreType);
+    static int normalizeGppStatus(int rawType) {
+        if (rawType == STATUS_FI || rawType == STATUS_SR || rawType == STATUS_FISR) return rawType;
+        if (rawType == (STATUS_FI | STATUS_SR)) return STATUS_FISR;
+        return STATUS_OFF;
+    }
+
+    private void onForegroundChanged(String forePkg) {
+        synchronized (gppStateLock) {
+            currentForegroundPkg = forePkg;
+            Context ctx = resolveContext();
+            String active = activeGppPkg;
+            boolean wantRestore = forePkg != null
+                    && !isStockSupported(gpuTunerStub, forePkg)
+                    && !isDualProcessRenderGame(ctx, forePkg)
+                    && ctx != null && isSavedOn(ctx, forePkg);
+            int restoreType = wantRestore ? normalizeGppStatus(savedType(ctx, forePkg)) : STATUS_OFF;
+            if (wantRestore && restoreType != STATUS_OFF) {
+                ensureInGppWhitelist(ctx, forePkg);
+                if (!forePkg.equals(active) || restoreType != activeGppStatus) {
+                    applyHardwareGppLocked(ctx, forePkg, restoreType, false);
+                    hooks.info("GPP restored on foreground: pkg=" + forePkg + " type=" + restoreType);
+                }
+                return;
             }
-            return;
-        }
-        if (active != null && !active.equals(forePkg)) {
-            applyHardwareGpp(ctx, null, STATUS_OFF);
-            hooks.info("GPP stopped on leave: prev=" + active + " fore=" + forePkg);
+            if (active != null && !active.equals(forePkg)) {
+                applyHardwareGppLocked(ctx, null, STATUS_OFF, true);
+                hooks.info("GPP stopped on leave: prev=" + active + " fore=" + forePkg);
+            }
         }
     }
 
-    private synchronized void applyHardwareGpp(Context ctx, String pkg, int status) {
+    private void applyHardwareGpp(Context ctx, String pkg, int status, boolean forceDisable) {
+        synchronized (gppStateLock) {
+            applyHardwareGppLocked(ctx, pkg, status, forceDisable);
+        }
+    }
+
+    static boolean shouldApplyFrameInsertion(int panelHz) {
+        return panelHz > 60;
+    }
+
+    static int computeFrcHalfFps(int panelHz) {
+        return shouldApplyFrameInsertion(panelHz) ? Math.max(30, panelHz / 2) : -1;
+    }
+
+    static String upscaleRatioValue(boolean newerQcom, boolean wantSr) {
+        if (!wantSr) return "0";
+        return newerQcom ? "1" : "1.5";
+    }
+
+    private void applyHardwareGppLocked(Context ctx, String pkg, int status, boolean forceDisable) {
         // Idempotent guard: avoid rewriting vendor.gpp.* if state is unchanged, because every write
         // triggers a VPP session reconfiguration stall (~200ms) inside gppservice.
-        if (status == activeGppStatus && ((pkg == null && activeGppPkg == null)
+        if (!forceDisable && status == activeGppStatus && ((pkg == null && activeGppPkg == null)
                 || (pkg != null && pkg.equals(activeGppPkg)))) {
             return;
         }
@@ -337,19 +684,18 @@ final class JoyoseHooks {
             platform = getProp("ro.board.platform", "");
             cachedPlatform = platform;
         }
-        boolean newerQcom = "canoe".equals(platform) || "art".equals(platform);
+        boolean newerQcom = usesNewerGfrcProps(platform, getProp("ro.vendor.gpp.gfrc.support", ""));
         String interpProp = newerQcom ? "vendor.gpp.gfrc.interp.rate" : "vendor.gpp.frc.interp.factor";
         String upscaleProp = newerQcom ? "vendor.gpp.gfrc.upscale.ratio" : "vendor.gpp.frc.upscale.ratio";
+        String clearedDim = newerQcom ? "0" : "";
 
-        if (pkg == null || status == STATUS_OFF) {
-            if (activeFpsCapped) {
-                setDynamicRenderFps(ctx, null, -1);
-                activeFpsCapped = false;
-            }
+        if (pkg == null || status == STATUS_OFF || isDualProcessRenderGame(ctx, pkg)) {
+            setDynamicRenderFps(ctx, null, -1);
+            activeFpsCapped = false;
             setProp(interpProp, "0");
             setProp(upscaleProp, "0");
-            setProp("vendor.gpp.maxw", "");
-            setProp("vendor.gpp.maxh", "");
+            setProp("vendor.gpp.maxw", clearedDim);
+            setProp("vendor.gpp.maxh", clearedDim);
             setProp("vendor.gpp.frc.enable", "0x21");
             activeGppPkg = null;
             activeGppStatus = STATUS_OFF;
@@ -359,38 +705,64 @@ final class JoyoseHooks {
         boolean wantFi = (status == STATUS_FI || status == STATUS_FISR);
         boolean wantSr = (status == STATUS_SR || status == STATUS_FISR);
 
+        // Match stock Joyose (o/a & m/g): never engage FRC when panel refresh rate is <= 60 Hz
+        // (avoids halving 60 Hz gameplay down to 30 FPS).
+        int panelHz = wantFi ? getPanelMaxRefreshRate(ctx) : 0;
+        boolean effectiveFi = wantFi && shouldApplyFrameInsertion(panelHz);
+        if (wantFi && !effectiveFi) {
+            hooks.info("GPP FRC skipped: panelHz=" + panelHz + " <= 60 for pkg=" + pkg);
+        }
+        if (!effectiveFi && !wantSr) {
+            setDynamicRenderFps(ctx, null, -1);
+            activeFpsCapped = false;
+            setProp(interpProp, "0");
+            setProp(upscaleProp, "0");
+            setProp("vendor.gpp.maxw", clearedDim);
+            setProp("vendor.gpp.maxh", clearedDim);
+            setProp("vendor.gpp.frc.enable", "0x21");
+            activeGppPkg = null;
+            activeGppStatus = STATUS_OFF;
+            return;
+        }
+
         // 1. Frame Interpolation (2x G-FRC+): pace native game rendering to half of the panel refresh rate
-        // (e.g. 60 FPS on 120 Hz) via Xiaomi's MiDFUtils (/data/system/mcd/df). Without this cap, a game
-        // already rendering at 90-120 FPS repeatedly trips VPP high-FPS bypass and causes micro-stutters.
-        if (wantFi) {
-            int panelHz = getPanelMaxRefreshRate(ctx);
-            int halfFps = Math.max(30, panelHz / 2);
+        // via Xiaomi's MiDFUtils (/data/system/mcd/df). When wantFi is false (e.g. SR-only), ALWAYS keep
+        // /data/system/mcd/df empty and NEVER write vendor.gpp.frc.enable=0x22.
+        if (effectiveFi) {
+            int halfFps = computeFrcHalfFps(panelHz);
             setDynamicRenderFps(ctx, pkg, halfFps);
             activeFpsCapped = true;
-        } else if (activeFpsCapped) {
+        } else {
             setDynamicRenderFps(ctx, null, -1);
             activeFpsCapped = false;
         }
 
         // 2. Super Resolution (AIS 1.5x): set calibrated 16px-aligned maxw/maxh input bounds so Hexagon DSP
         // never overflows its per-frame resolution budget on WQHD (3200x1440) panels (matching Xiaomi's
-        // own 1920x864 profile on WQHD and 1600x720 on FHD+).
+        // own 1920x864 profile on WQHD and 1600x720 on FHD+). Newer GFRC (canoe/art) expects integer 1/2.
         if (wantSr) {
             int[] bounds = computeSafeSrBounds(ctx);
             setProp("vendor.gpp.maxw", String.valueOf(bounds[0]));
             setProp("vendor.gpp.maxh", String.valueOf(bounds[1]));
-            setProp(upscaleProp, "1.5");
+            setProp(upscaleProp, upscaleRatioValue(newerQcom, true));
         } else {
-            setProp("vendor.gpp.maxw", "");
-            setProp("vendor.gpp.maxh", "");
+            setProp("vendor.gpp.maxw", clearedDim);
+            setProp("vendor.gpp.maxh", clearedDim);
             setProp(upscaleProp, "0");
         }
 
-        setProp(interpProp, wantFi ? "1" : "0");
-        setProp("vendor.gpp.frc.enable", "0x22");
+        if (effectiveFi) {
+            setProp(interpProp, "1");
+            setProp("vendor.gpp.frc.enable", "0x22");
+        } else {
+            setProp(interpProp, "0");
+            if ("0x22".equalsIgnoreCase(getProp("vendor.gpp.frc.enable", ""))) {
+                setProp("vendor.gpp.frc.enable", "0x21");
+            }
+        }
         activeGppPkg = pkg;
-        activeGppStatus = status;
-        hooks.info("GPP applied: pkg=" + pkg + " fi=" + wantFi + " sr=" + wantSr
+        activeGppStatus = effectiveFi ? (wantSr ? STATUS_FISR : STATUS_FI) : STATUS_SR;
+        hooks.info("GPP applied: pkg=" + pkg + " fi=" + effectiveFi + " sr=" + wantSr
                 + " maxw=" + getProp("vendor.gpp.maxw", "") + " maxh=" + getProp("vendor.gpp.maxh", ""));
     }
 
@@ -440,6 +812,12 @@ final class JoyoseHooks {
                 }
             }
         } catch (Throwable ignored) { }
+        return computeSafeSrBoundsForSize(longSide, shortSide);
+    }
+
+    static int[] computeSafeSrBoundsForSize(int w, int h) {
+        int longSide = (w > 0 && h > 0) ? Math.max(w, h) : 2400;
+        int shortSide = (w > 0 && h > 0) ? Math.min(w, h) : 1080;
         int targetW = ((int) (longSide / 1.5f)) & ~15;
         int targetH = ((int) (shortSide / 1.5f)) & ~15;
         if (targetW > 1920) {
@@ -449,11 +827,22 @@ final class JoyoseHooks {
         return new int[]{Math.max(1280, targetW), Math.max(576, targetH)};
     }
 
+    static boolean usesNewerGfrcProps(String platform, String gfrcSupportProp) {
+        return "canoe".equals(platform) || "art".equals(platform)
+                || "kera".equals(platform) || "kaanapali".equals(platform)
+                || "true".equalsIgnoreCase(gfrcSupportProp);
+    }
+
+    static int clampPanelRefreshRate(int hz) {
+        return (hz >= 60 && hz <= 240) ? hz : 0;
+    }
+
     private static int getPanelMaxRefreshRate(Context ctx) {
         try {
             if (ctx != null) {
-                int rate = Settings.Secure.getInt(ctx.getContentResolver(), "user_refresh_rate", 0);
-                if (rate >= 60 && rate <= 165) return rate;
+                int rate = clampPanelRefreshRate(
+                        Settings.Secure.getInt(ctx.getContentResolver(), "user_refresh_rate", 0));
+                if (rate > 0) return rate;
                 // HyperOS "Default / Dynamic" refresh rate stores 0: query the active panel's max mode.
                 DisplayManager dm = ctx.getSystemService(DisplayManager.class);
                 Display display = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
@@ -462,8 +851,8 @@ final class JoyoseHooks {
                     for (Display.Mode mode : display.getSupportedModes()) {
                         if (mode.getRefreshRate() > maxHz) maxHz = mode.getRefreshRate();
                     }
-                    int rounded = Math.round(maxHz);
-                    if (rounded >= 60 && rounded <= 165) return rounded;
+                    int rounded = clampPanelRefreshRate(Math.round(maxHz));
+                    if (rounded > 0) return rounded;
                 }
             }
         } catch (Throwable ignored) { }
@@ -477,24 +866,28 @@ final class JoyoseHooks {
     private void setDynamicRenderFps(Context ctx, String pkg, int fps) {
         if (pkg != null && !isValidPkgName(pkg)) return;
         int safeFps = (pkg != null && fps > 0) ? Math.min(fps, 240) : -1;
+        boolean clearing = (pkg == null || safeFps <= 0);
         try {
-            if (ctx != null) {
-                Class<?> dfUtils = Class.forName("com.xiaomi.joyose.utils.w", false, loader);
-                Method write = dfUtils.getDeclaredMethod("i", Context.class, String.class, int.class, int.class);
-                write.setAccessible(true);
-                int reason = (pkg != null && safeFps > 0) ? 2 : 3;
+            Method write = resolvedDfWriteMethod;
+            if (ctx != null && write != null) {
+                int reason = clearing ? 3 : 2;
                 write.invoke(null, ctx, pkg, safeFps, reason);
-                return;
+                if (!clearing || new File(MCD_DF_FILE).length() == 0L) {
+                    return;
+                }
             }
         } catch (Throwable ignored) { }
         // Direct fallback for /data/system/mcd/df (system-writable node used by MCD/SurfaceFlinger).
         try (OutputStreamWriter out = new OutputStreamWriter(new FileOutputStream(MCD_DF_FILE, false), StandardCharsets.UTF_8)) {
-            if (pkg != null && safeFps > 0) {
+            if (!clearing) {
                 out.write(pkg + " " + safeFps);
             } else {
                 out.write("");
             }
             out.flush();
+        } catch (Throwable ignored) { }
+        try {
+            Os.chmod(MCD_DF_FILE, 0666);
         } catch (Throwable ignored) { }
     }
 
@@ -552,7 +945,7 @@ final class JoyoseHooks {
      */
     private void registerGameInstallWatcher(Context ctx) {
         if (pkgReceiverRegistered) return;
-        synchronized (this) {
+        synchronized (watcherLock) {
             if (pkgReceiverRegistered) return;
             try {
                 IntentFilter filter = new IntentFilter(Intent.ACTION_PACKAGE_ADDED);
@@ -564,9 +957,28 @@ final class JoyoseHooks {
                     public void onReceive(Context c, Intent intent) {
                         if (intent == null || intent.getData() == null) return;
                         String pkg = intent.getData().getSchemeSpecificPart();
-                        if (pkg != null) installedGameCache.remove(pkg);
-                        if (Intent.ACTION_PACKAGE_REMOVED.equals(intent.getAction())) return;
-                        if (!isValidGamePkg(pkg)) return;
+                        if (pkg != null) {
+                            installedGameCache.remove(pkg);
+                            dualProcessGameCache.remove(pkg);
+                            stockCheckedPkgs.remove(pkg);
+                        }
+                        if (Intent.ACTION_PACKAGE_REMOVED.equals(intent.getAction())) {
+                            if (pkg != null) {
+                                syncedPkgsThisSession.remove(pkg);
+                                stockSupportedPkgs.remove(pkg);
+                                boolean replacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false);
+                                synchronized (gppStateLock) {
+                                    if (!replacing) {
+                                        clearSavedState(c, pkg);
+                                    }
+                                    if (pkg.equals(activeGppPkg) || activeFpsCapped) {
+                                        applyHardwareGppLocked(c, null, STATUS_OFF, true);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        if (!isValidGamePkg(pkg) || isDualProcessRenderGame(c, pkg)) return;
                         if (isInstalledGame(c, pkg)) {
                             installedGameCache.put(pkg, new GameCacheEntry(true, android.os.SystemClock.elapsedRealtime()));
                             hooks.info("New game installed, syncing GPP whitelist: " + pkg);
@@ -591,8 +1003,9 @@ final class JoyoseHooks {
 
     private boolean isGameTarget(Context ctx, String pkg) {
         if (!isValidGamePkg(pkg)) return false;
-        if (isPkgInGppList(pkg)) return true;
         Context resolved = ctx != null ? ctx : resolveContext();
+        if (isDualProcessRenderGame(resolved, pkg)) return false;
+        if (isPkgInGppList(pkg)) return true;
         return resolved != null && isInstalledGameCached(resolved, pkg);
     }
 
@@ -612,11 +1025,14 @@ final class JoyoseHooks {
     }
 
     private static boolean isInstalledGame(Context ctx, String pkg) {
+        if (ctx == null || pkg == null) return false;
         try {
-            ApplicationInfo ai = ctx.getPackageManager().getApplicationInfo(pkg, 0);
+            PackageManager pm = ctx.getPackageManager();
+            if (pm == null) return false;
+            ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
             if (Build.VERSION.SDK_INT >= 26 && ai.category == ApplicationInfo.CATEGORY_GAME) return true;
             return (ai.flags & ApplicationInfo.FLAG_IS_GAME) != 0;
-        } catch (PackageManager.NameNotFoundException ignored) {
+        } catch (Throwable ignored) {
             return false;
         }
     }
@@ -634,6 +1050,8 @@ final class JoyoseHooks {
             Intent intent = new Intent(ACTION_SYNC_GPP);
             intent.setClassName(XAPPS_PKG, XAPPS_RECEIVER);
             if (pkg != null) intent.putExtra("pkg", pkg);
+            // Never kill gppservice while a game may be opening or running in foreground.
+            intent.putExtra(EXTRA_NO_KILL, true);
             intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             if (Build.VERSION.SDK_INT >= 34) {
                 Bundle opts = BroadcastOptions.makeBasic().setShareIdentityEnabled(true).toBundle();
@@ -675,18 +1093,37 @@ final class JoyoseHooks {
     }
 
     private static boolean isGppHardwareSupported() {
-        return "true".equals(getProp("ro.vendor.display.gppservice.support", ""))
-                || "true".equals(getProp("ro.vendor.gpp.frc.support", ""))
-                || new File("/system_ext/bin/gppservice").exists()
-                || new File(GPP_PROD_LIST).exists()
-                || new File(GPP_SYSEXT_LIST).exists();
+        return isGppHardwareSupported(
+                DeviceCapabilities.isXringSoc() || DeviceCapabilities.isMediaTekSoc(),
+                "true".equals(getProp("ro.vendor.display.gppservice.support", "")),
+                new File("/system_ext/bin/gppservice").exists(),
+                new File(GPP_PROD_LIST).exists(),
+                new File(GPP_SYSEXT_LIST).exists()
+        );
     }
 
-    private static boolean isValidPkgName(String pkg) {
+    /**
+     * Pure Qualcomm GPP hardware guard.
+     * Standalone {@code ro.vendor.gpp.frc.support=true} is excluded because XRING O3 devices
+     * (e.g. Pad 9 Pro Max) reuse it for XRING FISR without Qualcomm {@code gppservice} or
+     * {@code gpp_app_list}.
+     */
+    static boolean isGppHardwareSupported(
+            boolean xringSoc,
+            boolean gppServiceProp,
+            boolean hasGppServiceBin,
+            boolean hasProdList,
+            boolean hasSysExtList
+    ) {
+        if (xringSoc) return false;
+        return gppServiceProp || hasGppServiceBin || hasProdList || hasSysExtList;
+    }
+
+    static boolean isValidPkgName(String pkg) {
         return pkg != null && pkg.length() <= 255 && VALID_PKG.matcher(pkg).matches();
     }
 
-    private static boolean isValidGamePkg(String pkg) {
+    static boolean isValidGamePkg(String pkg) {
         return isValidPkgName(pkg) && !pkg.startsWith("com.miui.") && !pkg.equals("android");
     }
 
@@ -712,6 +1149,11 @@ final class JoyoseHooks {
     private static void saveType(Context ctx, String pkg, int type) {
         SharedPreferences p = prefs(ctx);
         if (p != null) p.edit().putInt("type_" + pkg, type).apply();
+    }
+
+    private static void clearSavedState(Context ctx, String pkg) {
+        SharedPreferences p = prefs(ctx);
+        if (p != null) p.edit().remove("on_" + pkg).remove("type_" + pkg).apply();
     }
 
     private static void initReflection() {

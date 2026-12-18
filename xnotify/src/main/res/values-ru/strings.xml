@@ -20,4 +20,7 @@
     <string name="settings_custom_carrier">Своё название оператора</string>
     <string name="settings_custom_carrier_summary">Показывает ваш текст вместо названия оператора на экране блокировки, в шторке и центре управления.</string>
     <string name="settings_carrier_text">Текст оператора</string>
+    <string name="settings_custom_carrier_tablet">Своя подпись в строке состояния</string>
+    <string name="settings_custom_carrier_summary_tablet">Заменяет подпись сети на экране блокировки и в шторке (на Wi-Fi планшетах отображение зависит от оформления строки состояния ROM).</string>
+    <string name="settings_carrier_text_tablet">Текст в строке состояния</string>
 </resources>

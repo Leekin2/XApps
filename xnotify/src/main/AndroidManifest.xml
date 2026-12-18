@@ -10,6 +10,6 @@
     <application>
         <!-- Opened from the XApps home screen and from HyperOS Settings (Notifications). -->
         <activity android:name=".SettingsActivity" android:exported="false"
-            android:label="XNotify" android:theme="@android:style/Theme.DeviceDefault.DayNight" />
+            android:label="XNotify" android:theme="@style/XNotifyTheme" />
     </application>
 </manifest>

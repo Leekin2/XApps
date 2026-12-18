@@ -3,6 +3,7 @@ package io.github.leekin2.xsecurity;
 import android.content.Context;
 import android.os.IBinder;
 import android.os.SystemClock;
+import io.github.leekin2.xapps.common.DeviceCapabilities;
 import io.github.libxposed.api.XposedModule;
 import java.io.BufferedReader;
 import java.io.FileReader;
@@ -49,17 +50,21 @@ final class SecurityHooks {
         // Fixed class names first: they need no scan.
         if (in(here, MAIN) && Features.enabled(Features.CHAIN_START_ONCE))
             run("app-to-app one-time approval", () -> ChainStartHooks.install(hooks, loader));
-        if (in(here, MAIN | REMOTE | POWER_PROC) && Features.enabled(Features.BATTERY_RANKING)) run("battery ranking", this::batteryRanking);
         if (in(here, MAIN | REMOTE | POWER_PROC) && Features.enabled(Features.BATTERY_SCREEN_TIME)) run("screen time", this::screenTime);
         if (in(here, MAIN) && Features.enabled(Features.BATTERY_HEALTH)) run("battery health", this::batteryHealth);
         if (in(here, MAIN) && Features.enabled(Features.BATTERY_HEALTH)) run("battery health percent", this::batteryHealthPercent);
         if (in(here, MAIN) && Features.enabled(Features.PERM_NO_WAIT)) run("permission wait", this::permissionWait);
-        if (in(here, MAIN | REMOTE) && Features.enabled(Features.WARNINGS)) run("car accident warning", this::carAccident);
+        Context appCtx = Features.currentApplication();
+        boolean hasTelephony = Features.allowTelephony(appCtx);
+        if (in(here, MAIN | REMOTE) && Features.enabled(Features.WARNINGS) && hasTelephony) run("car accident warning", this::carAccident);
         if (in(here, MAIN) && Features.enabled(Features.WARNINGS)) run("earthquake alert", this::earthquakeAlert);
         if (in(here, MAIN) && Features.enabled(Features.DOCK)) run("sidebar 50 apps", this::dockLimit);
         if (in(here, MAIN) && (Features.enabled(Features.APP_INFO) || Features.enabled(Features.APP_ICON_LAUNCH)))
             run("app info actions", this::appInfoActions);
         if (in(here, MAIN) && (Features.enabled(Features.APP_INFO) || Features.enabled(Features.APP_INFO_MORE))) run("more app details", () -> new SecurityExtraHooks(hooks, loader).moreAppDetails());
+        if (in(here, MAIN) && Features.enabled(Features.DAILY_DATA_LIMIT)
+                && !Features.enabled(Features.APP_INFO) && !Features.enabled(Features.APP_INFO_MORE))
+            run("daily data limit row", this::dailyDataLimitRow);
         if (in(here, MAIN) && Features.enabled(Features.APP_BATCH)) run("batch app actions", () -> new BatchActions(hooks, loader).install());
         if (in(here, MAIN) && Features.enabled(Features.BATTERY_LIVE)) run("live battery info", () -> new BatteryLive(hooks, loader).install());
         if (in(here, MAIN) && Features.enabled(Features.CRASH_LOGS)) run("crash logs", () -> new CrashLogs(hooks, loader).install());
@@ -68,17 +73,19 @@ final class SecurityHooks {
         if (in(here, MAIN) && Features.enabled(Features.SEC_HOME_CUBE)) run("home 3D cube", () -> HomeCubeHooks.install(hooks, loader));
         if (in(here, MAIN) && Features.enabled(Features.APPLOCK_SCRAMBLE)) run("app lock scramble", () -> new SecurityExtraHooks(hooks, loader).appLockScramble());
         if (in(here, MAIN | REMOTE | POWER_PROC) && Features.enabled(Features.LOW_BATTERY_QUIET)) run("quiet low battery", () -> new SecurityExtraHooks(hooks, loader).quietLowBattery());
-        if (in(here, REMOTE) && Features.enabled(Features.NET_QUOTA_KEEP)) run("keep mobile data", () -> new SecurityExtraHooks(hooks, loader).keepMobileData());
-        if (in(here, REMOTE) && Features.enabled(Features.NET_HOTSPOT_KEEP)) run("keep hotspot", () -> new SecurityExtraHooks(hooks, loader).keepHotspot());
+        if (in(here, REMOTE) && Features.enabled(Features.NET_QUOTA_KEEP) && hasTelephony) run("keep mobile data", () -> new SecurityExtraHooks(hooks, loader).keepMobileData());
+        if (in(here, REMOTE) && Features.enabled(Features.NET_HOTSPOT_KEEP) && hasTelephony) run("keep hotspot", () -> new SecurityExtraHooks(hooks, loader).keepHotspot());
         if (in(here, MAIN) && Features.enabled(Features.NET_APP_CONTROLS)) run("per-app network controls", () -> new NetworkControlHooks(hooks, loader).install());
-        if (in(here, BOOT) && Features.enabled(Features.SIM_SUCCESS_DIALOG_OFF)) run("SIM verification dialog", this::simSuccessDialog);
+        if (in(here, BOOT) && Features.enabled(Features.SIM_SUCCESS_DIALOG_OFF) && hasTelephony) run("SIM verification dialog", this::simSuccessDialog);
+        boolean needsRankScan = in(here, MAIN | REMOTE | POWER_PROC) && Features.enabled(Features.BATTERY_RANKING);
         boolean needsPowerScan = in(here, MAIN | REMOTE | POWER_PROC)
                 && (Features.enabled(Features.POWER_SAVE_REFRESH) || Features.enabled(Features.POWER_SAVE_BRIGHTNESS));
-        boolean needsBootScan = in(here, MAIN | REMOTE) && Features.enabled(Features.POWER_SAVE_BOOT);
+        boolean needsBootScan = in(here, MAIN | REMOTE | BOOT | POWER_PROC) && Features.enabled(Features.POWER_SAVE_BOOT);
         boolean needsMainScan = in(here, MAIN | REMOTE | UI);
-        if (!needsPowerScan && !needsBootScan && !needsMainScan) return;
+        if (!needsRankScan && !needsPowerScan && !needsBootScan && !needsMainScan) return;
         // Share one DexTargets instance across all SecurityCenter scans so a cold start opens the 60 MB APK at most once.
         try (DexTargets targets = new DexTargets(loader, apkPath, dataDir)) {
+            if (needsRankScan) run("battery ranking", () -> batteryRanking(targets));
             if (needsBootScan) {
                 run("Battery Saver boot preference", () -> new BatterySaverBootHooks(hooks).install(targets));
             }
@@ -128,12 +135,16 @@ final class SecurityHooks {
             if (in(here, MAIN) && (Features.enabled(Features.TOOLBOX) || Features.enabled(Features.CAR_SICKNESS)))
                 run("toolbox layout", () -> new ToolboxHooks(hooks, loader).install(targets));
             for (Check check : CHECKS) {
+                if (checkRequiresTelephony(check.name()) && !hasTelephony) continue;
                 if (in(here, check.processes()) && Features.enabled(check.feature())) run(check.name(), () -> answer(targets, check));
             }
             SecurityExtraHooks extra = new SecurityExtraHooks(hooks, loader);
             if (in(here, MAIN | REMOTE) && Features.enabled(Features.SMART_CHARGE)) run("smart charge", () -> extra.smartCharge(targets));
-            if (in(here, MAIN | REMOTE) && Features.enabled(Features.SUPER_WIRELESS)) run("super wireless charge", () -> extra.superWireless(targets));
-            if (Features.enabled(Features.GAME_MODES)) run("Wild Boost support", () -> extra.wildBoost(targets));
+            if (in(here, MAIN | REMOTE) && Features.enabled(Features.SUPER_WIRELESS) && Features.allowWirelessCharging()) run("super wireless charge", () -> extra.superWireless(targets));
+            if (Features.enabled(Features.GAME_MODES)) {
+                run("Wild Boost support", () -> extra.wildBoost(targets));
+                run("Game Turbo Efficiency Boost", () -> extra.efficiencyBoost(targets));
+            }
             if (Features.enabled(Features.GAME_TOAST_OFF)) run("game toasts off", () -> extra.gameToasts(targets));
             if (Features.enabled(Features.GAME_MACRO)) run("macro for all games", () -> extra.macroAllGames(targets));
             if (Features.enabled(Features.GT_EXTRAS)) run("crosshair service", () -> extra.crosshairService(targets));
@@ -209,6 +220,15 @@ final class SecurityHooks {
             new Check(Features.FBO, "FBO rules", true, "Fbo cloud rules = "),
             new Check(Features.FBO, "FBO state", true, "FBO_STATE_OPEN"),
     };
+
+    static boolean checkRequiresTelephony(String checkName) {
+        if (checkName == null) return false;
+        return switch (checkName) {
+            case "dual SIM DSDA", "enhanced DSDA", "second SIM call reject", "GWSD",
+                    "hang up with screen off", "call gestures" -> true;
+            default -> false;
+        };
+    }
 
     private void answer(DexTargets targets, Check check) throws Throwable {
         List<Method> methods = targets.usingStrings("check_" + check.name(), "boolean", check.strings());
@@ -287,7 +307,8 @@ final class SecurityHooks {
                 android.app.Activity host = (android.app.Activity) activityOf.invoke(self);
                 if (host == null) return result;
                 pinVisible(self, menuFields, menu.findItem(DISABLE_ID));
-                pinVisible(self, menuFields, menu.findItem(shareId(host)));
+                int share = shareId(host);
+                if (share != 0) pinVisible(self, menuFields, menu.findItem(share));
                 String pkg = packageOf(host);
                 android.view.MenuItem disable = menu.findItem(DISABLE_ID);
                 if (disable != null && pkg != null) disable.setTitle(disableTitle(host, isDisabled(host, pkg)));
@@ -315,7 +336,8 @@ final class SecurityHooks {
                         toggleEnabled(host, pkg, item, tr);
                         return null;
                     }
-                    if (item.getItemId() == shareId(host)) {
+                    int share = shareId(host);
+                    if (share != 0 && item.getItemId() == share) {
                         shareApk(host, pkg, tr);
                         return null;
                     }
@@ -478,6 +500,7 @@ final class SecurityHooks {
     }
 
     private static int shareId(Context context) {
+        if (context == null) return 0;
         return context.getResources().getIdentifier("app_share", "id", context.getPackageName());
     }
 
@@ -542,7 +565,16 @@ final class SecurityHooks {
      * Shares the APK of any app. The Security app's file provider only reaches /data/app, so the APK
      * is copied under a readable name to its shared cache folder ("security_share") first.
      */
-    private static final android.os.Handler MAIN_HANDLER = new android.os.Handler(android.os.Looper.getMainLooper());
+    private static volatile android.os.Handler mainHandler;
+
+    private static android.os.Handler mainHandler() {
+        android.os.Handler h = mainHandler;
+        if (h == null) {
+            h = new android.os.Handler(android.os.Looper.getMainLooper());
+            mainHandler = h;
+        }
+        return h;
+    }
 
     private static void shareApk(android.app.Activity host, String pkg, boolean tr) {
         Context app = host.getApplicationContext();
@@ -552,6 +584,9 @@ final class SecurityHooks {
             try {
                 android.content.pm.PackageManager pm = app.getPackageManager();
                 android.content.pm.PackageInfo info = pm.getPackageInfo(pkg, 0);
+                if (info == null || info.applicationInfo == null || info.applicationInfo.sourceDir == null) {
+                    throw new java.io.IOException("APK path unavailable");
+                }
                 String label = String.valueOf(info.applicationInfo.loadLabel(pm)).replaceAll("[^\\p{L}\\p{N}._ -]", "_").trim();
                 if (label.isEmpty()) label = pkg;
                 String ver = info.versionName == null ? "" : info.versionName.replaceAll("[^\\p{L}\\p{N}._ -]", "_").trim();
@@ -568,7 +603,7 @@ final class SecurityHooks {
                 android.net.Uri uri = new android.net.Uri.Builder().scheme("content")
                         .authority("com.miui.securitycenter.zman.fileProvider")
                         .encodedPath("/cache/" + android.net.Uri.encode(copy.getName())).build();
-                MAIN_HANDLER.post(() -> {
+                mainHandler().post(() -> {
                     android.app.Activity activity = hostRef.get();
                     if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
                     try {
@@ -585,7 +620,7 @@ final class SecurityHooks {
                     }
                 });
             } catch (Throwable failure) {
-                MAIN_HANDLER.post(() -> android.widget.Toast.makeText(app, (tr ? "Paylaşılamadı: " : "Cannot share: ") + failure.getMessage(),
+                mainHandler().post(() -> android.widget.Toast.makeText(app, (tr ? "Paylaşılamadı: " : "Cannot share: ") + failure.getMessage(),
                         android.widget.Toast.LENGTH_LONG).show());
             }
         }, "XSecurity-share").start();
@@ -828,8 +863,9 @@ final class SecurityHooks {
      */
     private void dockLimit() throws Throwable {
         Class<?> activity = Class.forName("com.miui.dock.edit.DockAppEditActivity", false, loader);
-        Class<?> all = Class.forName("com.miui.dock.edit.a", false, loader);
-        Class<?> chosen = Class.forName("com.miui.dock.edit.b", false, loader);
+        Class<?>[] adapters = resolveDockEditAdapters(activity);
+        Class<?> all = adapters[0];
+        Class<?> chosen = adapters[1];
         // The chosen list is the one the "chosen" adapter is built on.
         hooks.install(chosen.getConstructor(java.util.List.class), chain -> {
             Object result = chain.proceed();
@@ -917,14 +953,109 @@ final class SecurityHooks {
         if (switches == 0 || adders == 0) throw new NoSuchMethodException("Dock editor checks not found");
     }
 
+    static Class<?>[] resolveDockEditAdapters(Class<?> activity) throws ClassNotFoundException {
+        if (activity == null) throw new ClassNotFoundException("DockAppEditActivity missing");
+        Package pkgObj = activity.getPackage();
+        String pkgPrefix = pkgObj == null ? "" : pkgObj.getName() + ".";
+        java.util.LinkedHashSet<Class<?>> candidates = new java.util.LinkedHashSet<>();
+        for (Field field : activity.getDeclaredFields()) {
+            Class<?> type = field.getType();
+            String name = type.getName();
+            if (type == activity || name.startsWith(activity.getName() + "$")
+                    || (!pkgPrefix.isEmpty() && !name.startsWith(pkgPrefix))) continue;
+            if (!isDockEditAdapterClass(type)) continue;
+            candidates.add(type);
+        }
+        Class<?> all = null;
+        Class<?> chosen = null;
+        for (Class<?> cand : candidates) {
+            boolean hasBoolSwitch = hasPublicBooleanSetter(cand);
+            boolean hasListGetter = hasZeroArgListGetter(cand);
+            boolean usedAsAdderFirstArg = hasThreeArgAdderFor(activity, cand);
+            if (hasBoolSwitch && !hasListGetter) {
+                if (all == null || usedAsAdderFirstArg) all = cand;
+            } else if (hasListGetter && !hasBoolSwitch) {
+                if (chosen != null && chosen != cand) {
+                    throw new ClassNotFoundException("Ambiguous dock chosen adapter: " + chosen.getName() + ", " + cand.getName());
+                }
+                chosen = cand;
+            }
+        }
+        if (all == null || chosen == null || all == chosen) {
+            throw new ClassNotFoundException("Dock editor adapters not found (all=" + all + ", chosen=" + chosen + ")");
+        }
+        return new Class<?>[]{all, chosen};
+    }
+
+    private static boolean isDockEditAdapterClass(Class<?> type) {
+        try {
+            type.getConstructor(java.util.List.class);
+            return type.getMethod("getItemCount").getReturnType() == int.class;
+        } catch (NoSuchMethodException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean hasPublicBooleanSetter(Class<?> type) {
+        for (Method m : type.getDeclaredMethods()) {
+            int mod = m.getModifiers();
+            if (!Modifier.isStatic(mod) && Modifier.isPublic(mod) && !m.isSynthetic() && !m.isBridge()
+                    && m.getReturnType() == void.class && m.getParameterCount() == 1
+                    && m.getParameterTypes()[0] == boolean.class) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasZeroArgListGetter(Class<?> type) {
+        for (Method m : type.getDeclaredMethods()) {
+            int mod = m.getModifiers();
+            if (!Modifier.isStatic(mod) && !m.isSynthetic() && !m.isBridge()
+                    && m.getParameterCount() == 0 && m.getReturnType() == java.util.List.class) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasThreeArgAdderFor(Class<?> activity, Class<?> allAdapter) {
+        for (Method m : activity.getDeclaredMethods()) {
+            Class<?>[] types = m.getParameterTypes();
+            if (types.length == 3 && types[0] == allAdapter && types[1] == int.class && m.getReturnType() == void.class) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static Class<?> selectUniqueDeclaringClass(List<Method> methods) {
+        if (methods == null || methods.isEmpty()) return null;
+        Class<?> unique = null;
+        for (Method m : methods) {
+            if (m == null) continue;
+            Class<?> owner = m.getDeclaringClass();
+            if (unique == null) {
+                unique = owner;
+            } else if (unique != owner) {
+                return null;
+            }
+        }
+        return unique;
+    }
+
     /**
      * New sidebar (edited in place, HyperOS 2+): pinning stops at 16 apps; the modded app made it 50.
      * Every limit check compares the pinned list's size with 16, so that size is mapped to one that
      * gives the same answers as comparing the real count with 50.
      */
     private void dockLimitNew(DexTargets targets) throws Throwable {
-        Class<?> model = Class.forName("com.miui.dock.allapps.g0", false, loader);
-        // The pinnable/unpinnable markers are set by g0's (List) -> List helpers, which each ask a
+        Class<?> model = targets.outerClassUsing("dock_allapps_vm_v1", "EditDiff(added=");
+        if (model == null) {
+            model = targets.outerClassUsing("dock_allapps_vm_alt_v1", "PinyinIndex(original=");
+        }
+        if (model == null) throw new ClassNotFoundException("Dock AllApps ViewModel not found");
+        // The pinnable/unpinnable markers are set by the ViewModel's (List) -> List helpers, which each ask a
         // private no-argument method for the pinned apps; the helpers are reached through static bridges.
         java.util.Set<Method> counts = new java.util.HashSet<>();
         int bridges = 0;
@@ -933,9 +1064,24 @@ final class SecurityHooks {
             if (!Modifier.isStatic(method.getModifiers()) || types.length != 2 || types[0] != model
                     || types[1] != java.util.List.class || method.getReturnType() != java.util.List.class) continue;
             bridges++;
-            for (Method helper : targets.invokedBy("dock_helper_" + method.getName(), method)) {
+            for (Method helper : targets.invokedBy("dock_helper_" + model.getSimpleName() + "_" + method.getName(), method)) {
                 if (helper.getDeclaringClass() != model || helper.getParameterCount() != 1) continue;
-                for (Method called : targets.invokedBy("dock_count_" + helper.getName(), helper)) {
+                for (Method called : targets.invokedBy("dock_count_" + model.getSimpleName() + "_" + helper.getName(), helper)) {
+                    if (called.getDeclaringClass() == model && called.getParameterCount() == 0
+                            && called.getReturnType() == java.util.List.class) counts.add(called);
+                }
+            }
+        }
+        if (counts.isEmpty()) {
+            // Fallback when R8 inlines the static bridges: locate 1-arg List helpers comparing against 16 directly.
+            final String modelName = model.getName();
+            for (Method helper : targets.matching("dock_limit_16_helpers_v1", () ->
+                    org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                            .declaredClass(modelName)
+                            .returnType("java.util.List")
+                            .paramCount(1)
+                            .usingNumbers(16))) {
+                for (Method called : targets.invokedBy("dock_count_direct_" + model.getSimpleName() + "_" + helper.getName(), helper)) {
                     if (called.getDeclaringClass() == model && called.getParameterCount() == 0
                             && called.getReturnType() == java.util.List.class) counts.add(called);
                 }
@@ -943,8 +1089,17 @@ final class SecurityHooks {
         }
         if (counts.size() != 1) throw new NoSuchMethodException("Pinned-apps count: " + counts + " (bridges " + bridges + ")");
         Method pinnedCount = counts.iterator().next();
-        // The sidebar strip trims the pinned list to 16 (newbox.r0 helpers get 16 as their last argument).
-        Class<?> strip = Class.forName("com.miui.gamebooster.windowmanager.newbox.r0", false, loader);
+        // The sidebar strip trims the pinned list to 16 (newbox helper takes (List, ..., int) with 16 as last arg).
+        List<Method> stripTrims = targets.matching("dock_strip_trim_v1", () ->
+                org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                        .declaredClass(org.luckypray.dexkit.query.matchers.ClassMatcher.create()
+                                .className("com.miui.gamebooster.windowmanager.newbox.",
+                                        org.luckypray.dexkit.query.enums.StringMatchType.StartsWith))
+                        .modifiers(Modifier.STATIC)
+                        .returnType("java.util.List")
+                        .paramTypes("java.util.List", "int"));
+        Class<?> strip = selectUniqueDeclaringClass(stripTrims);
+        if (strip == null) throw new ClassNotFoundException("Sidebar strip trim helper not found");
         int trims = 0;
         for (Method method : strip.getDeclaredMethods()) {
             Class<?>[] types = method.getParameterTypes();
@@ -958,6 +1113,7 @@ final class SecurityHooks {
                 }
                 return chain.proceed();
             });
+            hooks.deoptimize(method);
             trims++;
         }
         if (trims == 0) throw new NoSuchMethodException("Sidebar strip trim not found");
@@ -970,6 +1126,7 @@ final class SecurityHooks {
             int shown = real >= DOCK_LIMIT ? real - (DOCK_LIMIT - 16) : real == DOCK_LIMIT - 1 ? 15 : Math.min(real, 14);
             return new java.util.ArrayList<>(pinned.subList(0, Math.max(0, Math.min(shown, real))));
         });
+        hooks.deoptimize(pinnedCount);
     }
 
     /** Earthquake alert: the modded app closes it once it leaves the screen (as the other alerts do). */
@@ -1013,8 +1170,13 @@ final class SecurityHooks {
      * Since Android 13 the Security app hides the screen from the battery ranking and merges
      * system items; one flag (SDK >= 33) drives this. The mod set it to false; so does this.
      */
-    private void batteryRanking() throws Throwable {
-        Class<?> helper = Class.forName(POWER + "legacypowerrank.f", true, loader);
+    private void batteryRanking(DexTargets targets) throws Throwable {
+        Class<?> helper = null;
+        if (targets != null) {
+            helper = targets.outerClassUsing("power_rank_holder_v1", "PowerRankHelperHolder", "refreshStats begin");
+            if (helper != null) Class.forName(helper.getName(), true, loader);
+        }
+        if (helper == null) throw new ClassNotFoundException("PowerRankHelperHolder class not found");
         Field flag = null;
         for (Field field : helper.getDeclaredFields()) {
             int m = field.getModifiers();
@@ -1025,11 +1187,31 @@ final class SecurityHooks {
                 flag = field;
             } else if (field.getType() == HashSet.class) {
                 // The drain types hidden on Android 13+ (2 = phone calls).
-                ((HashSet<?>) field.get(null)).remove(2);
+                Object setObj = field.get(null);
+                if (setObj instanceof HashSet<?> set) set.remove(2);
             }
         }
         if (flag == null) throw new NoSuchFieldException("Ranking flag missing in " + helper.getName());
-        flag.setBoolean(null, false);
+        if (!setStaticFinalBoolean(flag, false)) {
+            hooks.info("battery ranking: final flag write blocked; relying on getter hooks");
+        }
+        // Hook 0-arg static boolean getters that read the ranking flag (e.g. n() / p()) so
+        // Android 16/17 ART final-field restrictions or inlined reads cannot keep it true.
+        if (targets != null) {
+            final String helperName = helper.getName();
+            final String flagName = flag.getName();
+            try {
+                for (Method getter : targets.matching("power_rank_flag_getters_v1", () ->
+                        org.luckypray.dexkit.query.matchers.MethodMatcher.create()
+                                .declaredClass(helperName).returnType("boolean").paramCount(0)
+                                .addUsingField(org.luckypray.dexkit.query.matchers.FieldMatcher.create()
+                                        .declaredClass(helperName).name(flagName).type("boolean")))) {
+                    if (Modifier.isStatic(getter.getModifiers()) && !Modifier.isAbstract(getter.getModifiers())) {
+                        hooks.constant(getter, false);
+                    }
+                }
+            } catch (Throwable ignored) { }
+        }
         // Compiled code may have kept the old value; run the helper interpreted.
         for (Method method : helper.getDeclaredMethods()) {
             if (!Modifier.isAbstract(method.getModifiers())) module.deoptimize(method);
@@ -1044,15 +1226,124 @@ final class SecurityHooks {
             Method getValue = sipper.getDeclaredMethod("getValue");
             module.deoptimize(getValue);
             hooks.install(getValue, chain -> {
-                double value = (double) chain.proceed();
-                if (Double.isFinite(value)) {
-                    while (Math.abs(value) > 50000d) value /= 1000d;
-                }
-                return value;
+                Object raw = chain.proceed();
+                return raw instanceof Double d ? scalePowerValue(d) : raw;
             });
+            try {
+                Method getObjectValue = sipper.getDeclaredMethod("getObjectValue", String.class);
+                module.deoptimize(getObjectValue);
+                hooks.install(getObjectValue, chain -> {
+                    Object raw = chain.proceed();
+                    if ("value".equals(chain.getArg(0)) && raw instanceof Double d) {
+                        return scalePowerValue(d);
+                    }
+                    return raw;
+                });
+            } catch (NoSuchMethodException ignored) { }
         } catch (Throwable unavailable) {
             hooks.info("battery ranking: power value guard unavailable; stock values kept");
         }
+    }
+
+    /**
+     * Writes a static final boolean field, using sun.misc.Unsafe when Android 16/17 ART (or JDK)
+     * refuses reflective Field.setBoolean on final fields.
+     */
+    static boolean setStaticFinalBoolean(Field field, boolean value) {
+        if (field == null || field.getType() != boolean.class || !Modifier.isStatic(field.getModifiers())) {
+            return false;
+        }
+        try {
+            field.setAccessible(true);
+            field.setBoolean(null, value);
+            return true;
+        } catch (Throwable ignored) {
+            // Fall through to sun.misc.Unsafe static final write.
+        }
+        try {
+            field.get(null); // Ensure declaring class is initialized and field offset is resolved.
+            Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+            Field theUnsafe = unsafeCls.getDeclaredField("theUnsafe");
+            theUnsafe.setAccessible(true);
+            Object u = theUnsafe.get(null);
+            if (u == null) return false;
+            Method putBoolean = unsafeCls.getMethod("putBoolean", Object.class, long.class, boolean.class);
+            // Standard JVM path (also used by unit tests): staticFieldBase + staticFieldOffset.
+            try {
+                Method staticBase = unsafeCls.getMethod("staticFieldBase", Field.class);
+                Method staticOff = unsafeCls.getMethod("staticFieldOffset", Field.class);
+                Object base = staticBase.invoke(u, field);
+                long offset = ((Number) staticOff.invoke(u, field)).longValue();
+                putBoolean.invoke(u, base, offset, value);
+                return true;
+            } catch (NoSuchMethodException artHasNoStaticFieldOffset) {
+                // Android ART path: read java.lang.reflect.Field.offset and write into declaring Class.
+            }
+            Method getInt = unsafeCls.getMethod("getInt", Object.class, long.class);
+            Method putInt = unsafeCls.getMethod("putInt", Object.class, long.class, int.class);
+            Method objectFieldOffset = unsafeCls.getMethod("objectFieldOffset", Field.class);
+            long offsetOfOffset = resolveArtFieldOffsetOffset(u, getInt, putInt, objectFieldOffset);
+            if (offsetOfOffset < 0L) return false;
+            long fieldOffset = Integer.toUnsignedLong(((Number) getInt.invoke(u, field, offsetOfOffset)).intValue());
+            putBoolean.invoke(u, field.getDeclaringClass(), fieldOffset, value);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static volatile long cachedArtFieldOffsetOffset = -1L;
+
+    private static synchronized long resolveArtFieldOffsetOffset(
+            Object u, Method getInt, Method putInt, Method objectFieldOffset) {
+        if (cachedArtFieldOffsetOffset >= 0L) return cachedArtFieldOffsetOffset;
+        try {
+            long off = ((Number) objectFieldOffset.invoke(u, Field.class.getDeclaredField("offset"))).longValue();
+            cachedArtFieldOffsetOffset = off;
+            return off;
+        } catch (Throwable hidden) {
+            // Probe Field object layout using android.graphics.Point.x/y when Field.offset is hidden.
+        }
+        try {
+            Field probeX = android.graphics.Point.class.getDeclaredField("x");
+            Field probeY = android.graphics.Point.class.getDeclaredField("y");
+            int realX = ((Number) objectFieldOffset.invoke(u, probeX)).intValue();
+            int realY = ((Number) objectFieldOffset.invoke(u, probeY)).intValue();
+            long limit = 48L;
+            try {
+                Field objSize = Class.class.getDeclaredField("objectSize");
+                objSize.setAccessible(true);
+                int sz = objSize.getInt(Field.class);
+                if (sz >= 16 && sz <= 128) limit = sz;
+            } catch (Throwable ignored) { }
+            for (long at = 8L; at + 4L <= limit; at += 4L) {
+                if (((Number) getInt.invoke(u, probeX, at)).intValue() != realX
+                        || ((Number) getInt.invoke(u, probeY, at)).intValue() != realY) continue;
+                int seen;
+                putInt.invoke(u, probeX, at, ~realX);
+                try {
+                    seen = ((Number) objectFieldOffset.invoke(u, probeX)).intValue();
+                } finally {
+                    putInt.invoke(u, probeX, at, realX);
+                }
+                if (seen == ~realX) {
+                    cachedArtFieldOffsetOffset = at;
+                    return at;
+                }
+            }
+        } catch (Throwable ignored) { }
+        return -1L;
+    }
+
+    static double scalePowerValue(double value) {
+        if (!Double.isFinite(value)) return value;
+        while (Math.abs(value) > 50000d) value /= 1000d;
+        return value;
+    }
+
+    static long normalizeCapacityMah(long raw) {
+        if (raw <= 0) return -1;
+        return raw > 100_000L ? raw / 1000L : raw;
     }
 
     /** The screen entry shows 0 min of use; fill in the real screen-on time since the last charge. */
@@ -1105,6 +1396,12 @@ final class SecurityHooks {
         }
     }
 
+    private static final ThreadLocal<Boolean> IN_CHARGE_PROTECT_CREATE = new ThreadLocal<>();
+
+    static boolean shouldPreserveChargeProtectRow(String key) {
+        return "reference_current_temp".equals(key) || "reference_toady_charge_time".equals(key);
+    }
+
     /** Battery health rows under "Battery protection": capacity now, design capacity, cycles. */
     private void batteryHealth() throws Throwable {
         Class<?> fragment = Class.forName(POWER + "nightcharge.ChargeProtectFragment", false, loader);
@@ -1120,16 +1417,36 @@ final class SecurityHooks {
         Method setPersistent = preference.getMethod("setPersistent", boolean.class);
         Method setText = text.getMethod("setText", String.class);
         Method add = group.getMethod("addPreference", preference);
+        Method remove = group.getMethod("removePreference", preference);
         Method screen = fragment.getMethod("getPreferenceScreen");
         Method context = fragment.getMethod("getContext");
         Method findPreference = fragment.getMethod("findPreference", CharSequence.class);
         // Temperature row: "35°C Normal" as in the modded app (stock shows only "Normal").
         Method getKey = preference.getMethod("getKey");
+        // When EU ErP mode (kf_nhg_n) is enabled, ChargeProtectFragment removes temperature and
+        // charges-today rows to show cycle/production/first-use rows; keep all rows together.
+        hooks.install(remove, chain -> {
+            if (Boolean.TRUE.equals(IN_CHARGE_PROTECT_CREATE.get())) {
+                Object arg = chain.getArg(0);
+                if (arg != null) {
+                    try {
+                        Object k = getKey.invoke(arg);
+                        if (k instanceof String key && shouldPreserveChargeProtectRow(key)) {
+                            return Boolean.FALSE;
+                        }
+                    } catch (Throwable ignored) { }
+                }
+            }
+            return chain.proceed();
+        });
         hooks.install(setText, chain -> {
             Object value = chain.getArg(0);
             if (value instanceof String && !((String) value).contains("°")
                     && "reference_current_temp".equals(getKey.invoke(chain.getThisObject()))) {
                 long tenths = readLong("temp");
+                if (tenths <= 0 || tenths >= 1000) {
+                    tenths = readBatteryStickyExtra(null, android.os.BatteryManager.EXTRA_TEMPERATURE, -1);
+                }
                 if (tenths > 0 && tenths < 1000) {
                     return chain.proceed(new Object[]{Math.round(tenths / 10f) + "°C " + value});
                 }
@@ -1137,15 +1454,32 @@ final class SecurityHooks {
             return chain.proceed();
         });
         hooks.install(fragment.getMethod("onCreatePreferences", android.os.Bundle.class, String.class), chain -> {
-            Object result = chain.proceed();
+            Object result;
+            IN_CHARGE_PROTECT_CREATE.set(Boolean.TRUE);
+            try {
+                result = chain.proceed();
+            } finally {
+                IN_CHARGE_PROTECT_CREATE.remove();
+            }
             Object self = chain.getThisObject();
             Context ctx = (Context) context.invoke(self);
             Object root = screen.invoke(self);
             if (ctx == null || root == null) return result;
-            long full = readLong("charge_full");
-            long design = readLong("charge_full_design");
+            boolean batteryLiveHandlesCapacity = Features.enabled(Features.BATTERY_LIVE);
+            long full = batteryLiveHandlesCapacity ? -1 : normalizeCapacityMah(readLong("charge_full"));
+            long design = batteryLiveHandlesCapacity ? -1 : normalizeCapacityMah(readLong("charge_full_design"));
             long cycles = readLong("cycle_count");
-            if (full <= 0 && design <= 0 && cycles < 0) return result;
+            if (cycles < 0) {
+                cycles = readBatteryStickyExtra(ctx, "android.os.extra.CYCLE_COUNT", -1);
+            }
+            boolean needCycles = cycles >= 0 && findPreference.invoke(self, "reference_cycle_count") == null;
+            boolean needFull = !batteryLiveHandlesCapacity && full > 0
+                    && findPreference.invoke(self, "xsecurity_battery_actual") == null
+                    && findPreference.invoke(self, "xsecurity_" + "Actual battery capacity".hashCode()) == null;
+            boolean needDesign = !batteryLiveHandlesCapacity && design > 0
+                    && findPreference.invoke(self, "xsecurity_battery_design") == null
+                    && findPreference.invoke(self, "xsecurity_" + "Battery design capacity".hashCode()) == null;
+            if (!needCycles && !needFull && !needDesign) return result;
             // Same place and wording as the modded app: inside Xiaomi's own "Battery info" card, after
             // its rows (health %, temperature, charges today): Cycles, Actual / design capacity.
             Object section = findPreference.invoke(self, "preference_key_category_battery_info");
@@ -1157,7 +1491,7 @@ final class SecurityHooks {
                     add.invoke(root, section);
                 }
             }
-            if (cycles >= 0 && findPreference.invoke(self, "reference_cycle_count") == null) {
+            if (needCycles) {
                 int cyclesTitle = ctx.getResources().getIdentifier("pc_cycle_count_protect_title", "string", ctx.getPackageName());
                 String titleStr = cyclesTitle != 0 ? ctx.getString(cyclesTitle) : "Cycles";
                 if (findPreference.invoke(self, "xsecurity_" + titleStr.hashCode()) == null) {
@@ -1165,12 +1499,12 @@ final class SecurityHooks {
                             titleStr, String.valueOf(cycles));
                 }
             }
-            if (full > 0 && findPreference.invoke(self, "xsecurity_" + "Actual battery capacity".hashCode()) == null)
+            if (needFull)
                 row(ctx, newText, setTitle, setKey, setSelectable, setPersistent, setText, add, section,
-                        "Actual battery capacity", full / 1000 + "mAh");
-            if (design > 0 && findPreference.invoke(self, "xsecurity_" + "Battery design capacity".hashCode()) == null)
+                        "Actual battery capacity", full + "mAh");
+            if (needDesign)
                 row(ctx, newText, setTitle, setKey, setSelectable, setPersistent, setText, add, section,
-                        "Battery design capacity", design / 1000 + "mAh");
+                        "Battery design capacity", design + "mAh");
             return result;
         });
     }
@@ -1216,22 +1550,94 @@ final class SecurityHooks {
                         hooks.error("battery health percent", failure);
                     }
                 };
-                MAIN_HANDLER.post(fill);
-                MAIN_HANDLER.postDelayed(fill, 1500);
+                mainHandler().post(fill);
+                mainHandler().postDelayed(fill, 1500);
             }, "XSecurity-health").start();
             return result;
         });
     }
 
-    /** Xiaomi's battery health % (the "UI SOH"), or -1. */
+    /** Xiaomi's battery health % (provider on HyperOS 2/3 -> pc_sec_user0_ui_soh on OS4 -> IMiCharge SOH -> sysfs). */
     private static int batteryHealthValue(Context context) {
+        int providerVal = -1;
+        if (context != null) {
+            try {
+                android.os.Bundle answer = context.getContentResolver().call(
+                        android.net.Uri.parse("content://com.miui.powercenter.provider"), "getBatteryHealthValue", null, null);
+                if (answer != null) providerVal = answer.getInt("key_get_battery_health_value", -1);
+            } catch (Throwable ignored) { }
+        }
+        if (isValidHealthPercent(providerVal)) return providerVal;
+
+        int secureUiSoh = readSecureUiSoh(context);
+        if (isValidHealthPercent(secureUiSoh)) return secureUiSoh;
+
+        String miChargeSoh = readMiChargeSoh();
+        long fullMah = normalizeCapacityMah(readLong("charge_full"));
+        long designMah = normalizeCapacityMah(readLong("charge_full_design"));
+        return resolveBatteryHealthPercent(providerVal, secureUiSoh, miChargeSoh, fullMah, designMah);
+    }
+
+    private static int readSecureUiSoh(Context context) {
+        if (context == null) return -1;
         try {
-            android.os.Bundle answer = context.getContentResolver().call(
-                    android.net.Uri.parse("content://com.miui.powercenter.provider"), "getBatteryHealthValue", null, null);
-            return answer == null ? -1 : answer.getInt("key_get_battery_health_value", -1);
-        } catch (Throwable unavailable) {
+            android.content.ContentResolver cr = context.getContentResolver();
+            if (cr == null) return -1;
+            try {
+                Method getIntForUser = android.provider.Settings.Secure.class.getMethod(
+                        "getIntForUser", android.content.ContentResolver.class, String.class, int.class, int.class);
+                Object val = getIntForUser.invoke(null, cr, "pc_sec_user0_ui_soh", -1, 0);
+                if (val instanceof Integer i && isValidHealthPercent(i)) return i;
+            } catch (Throwable ignored) { }
+            return android.provider.Settings.Secure.getInt(cr, "pc_sec_user0_ui_soh", -1);
+        } catch (Throwable ignored) {
             return -1;
         }
+    }
+
+    private static String readMiChargeSoh() {
+        try {
+            Class<?> miCharge = Class.forName("miui.util.IMiCharge");
+            Object instance = miCharge.getMethod("getInstance").invoke(null);
+            if (instance == null) return null;
+            Object raw = miCharge.getMethod("getBatterySoh").invoke(instance);
+            return raw instanceof String s ? s : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static boolean isValidHealthPercent(int value) {
+        return value > 0 && value <= 100;
+    }
+
+    static int parseHealthPercent(String raw) {
+        if (raw == null) return -1;
+        String s = raw.trim();
+        if (s.endsWith("%")) s = s.substring(0, s.length() - 1).trim();
+        if (s.isEmpty()) return -1;
+        try {
+            int parsed = Integer.parseInt(s);
+            return isValidHealthPercent(parsed) ? parsed : -1;
+        } catch (NumberFormatException ignored) {
+            return -1;
+        }
+    }
+
+    static int computeSysfsHealthPercent(long fullMah, long designMah) {
+        if (fullMah <= 0L || designMah < 500L) return -1;
+        if (fullMah > designMah * 2L) return -1;
+        long pct = Math.round(fullMah * 100.0 / designMah);
+        return pct <= 0L ? -1 : (int) Math.min(100L, pct);
+    }
+
+    static int resolveBatteryHealthPercent(
+            int providerVal, int secureUiSoh, String miChargeSoh, long fullMah, long designMah) {
+        if (isValidHealthPercent(providerVal)) return providerVal;
+        if (isValidHealthPercent(secureUiSoh)) return secureUiSoh;
+        int soh = parseHealthPercent(miChargeSoh);
+        if (isValidHealthPercent(soh)) return soh;
+        return computeSysfsHealthPercent(fullMah, designMah);
     }
 
     private static void row(Context ctx, Constructor<?> newText, Method setTitle, Method setKey, Method setSelectable,
@@ -1246,13 +1652,30 @@ final class SecurityHooks {
         add.invoke(section, row);
     }
 
-    /** Reads a battery value (µAh or count) from sysfs; -1 when the kernel does not offer it. */
+    /** Reads a battery value (µAh, mAh or count) from sysfs (battery then bms); -1 when unavailable. */
     private static long readLong(String name) {
-        try (BufferedReader reader = new BufferedReader(new FileReader("/sys/class/power_supply/battery/" + name))) {
-            String line = reader.readLine();
-            return line == null ? -1 : Long.parseLong(line.trim());
+        for (String dir : new String[]{"/sys/class/power_supply/battery/", "/sys/class/power_supply/bms/"}) {
+            try (BufferedReader reader = new BufferedReader(new FileReader(dir + name))) {
+                String line = reader.readLine();
+                if (line != null) return Long.parseLong(line.trim());
+            } catch (Throwable unavailable) { }
+        }
+        return -1;
+    }
+
+    private static long readBatteryStickyExtra(Context context, String extra, int fallback) {
+        try {
+            Context ctx = context;
+            if (ctx == null) {
+                Object app = Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
+                if (app instanceof Context c) ctx = c;
+            }
+            if (ctx == null) return fallback;
+            android.content.Intent sticky = ctx.registerReceiver(null,
+                    new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+            return sticky == null ? fallback : sticky.getIntExtra(extra, fallback);
         } catch (Throwable unavailable) {
-            return -1;
+            return fallback;
         }
     }
 
@@ -1379,20 +1802,137 @@ final class SecurityHooks {
         }
     }
 
+    /** Adds the Daily Mobile Data Limit row inside AMAppInformationFragment even when APP_INFO is off. */
+    private void dailyDataLimitRow() throws Throwable {
+        Class<?> fragment = Class.forName("com.miui.appmanager.fragment.AMAppInformationFragment", false, loader);
+        Class<?> category = Class.forName("androidx.preference.PreferenceCategory", false, loader);
+        Method addRow = null;
+        Field infoField = null;
+        Field categoryField = null;
+        for (Method method : fragment.getDeclaredMethods()) {
+            Class<?>[] t = method.getParameterTypes();
+            if (method.getReturnType() == void.class && t.length == 3
+                    && t[0] == String.class && t[1] == String.class && t[2] == String.class) {
+                addRow = method;
+            }
+        }
+        for (Field field : fragment.getDeclaredFields()) {
+            if (field.getType() == android.content.pm.PackageInfo.class) { field.setAccessible(true); infoField = field; }
+            if (category.isAssignableFrom(field.getType())) { field.setAccessible(true); categoryField = field; }
+        }
+        if (addRow == null || infoField == null || categoryField == null) {
+            throw new NoSuchMethodException("App information rows for daily data limit");
+        }
+        Class<?> text = Class.forName("miuix.preference.TextPreference", false, loader);
+        Class<?> preference = Class.forName("androidx.preference.Preference", false, loader);
+        Class<?> groupType = Class.forName("androidx.preference.PreferenceGroup", false, loader);
+        Method setOnClickFound = null;
+        for (Method method : preference.getMethods()) {
+            if (method.getName().equals("setOnPreferenceClickListener") && method.getParameterCount() == 1) {
+                setOnClickFound = method;
+            }
+        }
+        final Method setOnClick = setOnClickFound;
+        final Class<?> clickListener = setOnClick == null ? null : setOnClick.getParameterTypes()[0];
+        Constructor<?> newText = text.getConstructor(Context.class);
+        Method setKey = preference.getMethod("setKey", String.class);
+        Method setTitle = preference.getMethod("setTitle", CharSequence.class);
+        Method setText = text.getMethod("setText", String.class);
+        Method add = groupType.getMethod("addPreference", preference);
+        Method find = groupType.getMethod("findPreference", CharSequence.class);
+        Method context = fragment.getMethod("getContext");
+        final Field info = infoField;
+        final Field group = categoryField;
+        hooks.install(addRow, chain -> {
+            Object result = chain.proceed();
+            java.lang.ref.WeakReference<Object> selfRef = new java.lang.ref.WeakReference<>(chain.getThisObject());
+            mainHandler().post(() -> {
+                Object self = selfRef.get();
+                if (self == null || !Features.enabled(Features.DAILY_DATA_LIMIT)) return;
+                try {
+                    Object section = group.get(self);
+                    android.content.pm.PackageInfo pkg = (android.content.pm.PackageInfo) info.get(self);
+                    Context ctx = (Context) context.invoke(self);
+                    if (section == null || pkg == null || pkg.packageName == null || ctx == null) return;
+                    if (!Features.allowTelephony(ctx) || find.invoke(section, "xsecurity_data_limit") != null) return;
+                    boolean tr = "tr".equals(Locale.getDefault().getLanguage());
+                    Object item = newText.newInstance(ctx);
+                    setKey.invoke(item, "xsecurity_data_limit");
+                    setTitle.invoke(item, tr ? "Günlük mobil veri sınırı" : "Daily mobile data limit");
+                    setText.invoke(item, DailyDataLimit.summary(ctx, pkg.packageName, tr));
+                    if (clickListener != null && clickListener.isInterface()) {
+                        java.lang.ref.WeakReference<Context> ctxRef = new java.lang.ref.WeakReference<>(ctx);
+                        java.lang.ref.WeakReference<Object> itemRef = new java.lang.ref.WeakReference<>(item);
+                        Object listener = java.lang.reflect.Proxy.newProxyInstance(loader, new Class<?>[]{clickListener}, (proxy, method, args) -> {
+                            switch (method.getName()) {
+                                case "hashCode":
+                                    return System.identityHashCode(proxy);
+                                case "equals":
+                                    return args != null && args.length == 1 && proxy == args[0];
+                                case "toString":
+                                    return "xsecurity_data_limit";
+                                default:
+                                    Context c = ctxRef.get();
+                                    if (c != null) {
+                                        DailyDataLimit.showDialog(c, pkg, tr, () -> {
+                                            Object rowObj = itemRef.get();
+                                            if (rowObj != null) {
+                                                try {
+                                                    setText.invoke(rowObj, DailyDataLimit.summary(c, pkg.packageName, tr));
+                                                } catch (Throwable ignored) { }
+                                            }
+                                        });
+                                    }
+                                    return true;
+                            }
+                        });
+                        setOnClick.invoke(item, listener);
+                    }
+                    add.invoke(section, item);
+                } catch (Throwable failure) {
+                    hooks.error("daily data limit row", failure);
+                }
+            });
+            return result;
+        });
+    }
+
     /** Super resolution / frame insertion (YSRE, FRC, VRS) and Enhanced visuals checks across all Security builds. */
-    private static boolean isSuperResHardwareSupported() {
-        return new java.io.File("/system_ext/bin/gppservice").exists()
-                || new java.io.File("/product/etc/displayconfig/gpp_app_list").exists()
-                || new java.io.File("/system_ext/etc/gpp_app_list").exists()
-                || "true".equals(getSysProp("ro.vendor.display.gppservice.support"))
-                || "true".equals(getSysProp("ro.vendor.gpp.frc.support"))
-                || "true".equals(getSysProp("persist.sys.smartop.support_ysre"))
-                || "true".equals(getSysProp("vendor.display.sr.support"))
-                || !getSysProp("ro.vendor.display.iris").isEmpty()
+    static boolean isSuperResHardwareSupported() {
+        boolean hasDiscreteDisplayChip = !getSysProp("ro.vendor.display.iris").isEmpty()
                 || !getSysProp("ro.vendor.display.d1").isEmpty()
                 || !getSysProp("ro.vendor.display.ic").isEmpty()
                 || !getSysProp("ro.vendor.display.pixelworks").isEmpty()
                 || !getSysProp("persist.vendor.display.memc").isEmpty();
+        return isSuperResHardwareSupported(
+                DeviceCapabilities.isXringSoc() || DeviceCapabilities.isMediaTekSoc(),
+                new java.io.File("/system_ext/bin/gppservice").exists(),
+                new java.io.File("/product/etc/displayconfig/gpp_app_list").exists(),
+                new java.io.File("/system_ext/etc/gpp_app_list").exists(),
+                "true".equals(getSysProp("ro.vendor.display.gppservice.support")),
+                "true".equals(getSysProp("persist.sys.smartop.support_ysre")),
+                "true".equals(getSysProp("vendor.display.sr.support")),
+                hasDiscreteDisplayChip
+        );
+    }
+
+    /**
+     * Pure Super Resolution / Frame Insertion hardware gate.
+     * Standalone {@code ro.vendor.gpp.frc.support=true} is excluded because XRING O3 devices
+     * reuse it for XRING FISR without Qualcomm GPP/gppservice.
+     */
+    static boolean isSuperResHardwareSupported(
+            boolean xringSoc,
+            boolean hasGppBin,
+            boolean hasProdList,
+            boolean hasSysExtList,
+            boolean gppServiceProp,
+            boolean ysreProp,
+            boolean vendorSrProp,
+            boolean hasDiscreteDisplayChip
+    ) {
+        boolean qcomGpp = !xringSoc && (hasGppBin || hasProdList || hasSysExtList || gppServiceProp);
+        return qcomGpp || ysreProp || vendorSrProp || hasDiscreteDisplayChip;
     }
 
     private static String getSysProp(String key) {

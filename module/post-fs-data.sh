@@ -5,7 +5,7 @@ find_busybox() {
     for bb in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
         [ -x "$bb" ] && { printf '%s\n' "$bb"; return 0; }
     done
-    command -v busybox 2>/dev/null
+    command -v busybox 2>/dev/null || true
 }
 set_prop() {
     for rp in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop /data/adb/magisk/resetprop /sbin/resetprop /debug_ramdisk/resetprop; do
@@ -29,9 +29,9 @@ set_prop() {
 BB=$(find_busybox)
 grep_bin_q() {
     if [ -n "$BB" ]; then
-        "$BB" grep -qa "$1" "$2" 2>/dev/null
+        "$BB" grep -Fqa "$1" "$2" 2>/dev/null
     else
-        grep -qa "$1" "$2" 2>/dev/null
+        grep -Fqa "$1" "$2" 2>/dev/null
     fi
 }
 # Every boot: NoMount may have been installed, enabled or removed since the companion was installed.
@@ -39,52 +39,155 @@ grep_bin_q() {
 if apply_google_mount_choice "$MODDIR" && [ -d "$MODDIR/system/priv-app/GoogleQuickSearchBox" ]; then
     prepare_google_mount "$MODDIR"
 fi
-if [ -f "$MODDIR/hotword-util/com.android.hotwordenrollment.common.util.jar" ]; then
+# Skip staging /data/xapps_fw when the ROM ships stock hotword util library XML
+# or customize.sh already removed xgoogle-hotword-library.xml on EEA/Global ROMs.
+stock_hotword_lib=0
+for lib_xml in /system_ext/etc/permissions/com.android.hotwordenrollment.common.util.xml \
+               /product/etc/permissions/com.android.hotwordenrollment.common.util.xml \
+               /system/etc/permissions/com.android.hotwordenrollment.common.util.xml; do
+    [ -f "$lib_xml" ] && { stock_hotword_lib=1; break; }
+done
+if [ "$stock_hotword_lib" != "1" ] &&
+   [ -f "$MODDIR/system/product/etc/sysconfig/xgoogle-hotword-library.xml" ] &&
+   [ -f "$MODDIR/hotword-util/com.android.hotwordenrollment.common.util.jar" ] &&
+   [ ! -L /data/xapps_fw ]; then
+    jar_dst=/data/xapps_fw/com.android.hotwordenrollment.common.util.jar
+    jar_tmp="$jar_dst.$$.tmp"
     mkdir -p /data/xapps_fw
-    cp -f "$MODDIR/hotword-util/com.android.hotwordenrollment.common.util.jar" /data/xapps_fw/com.android.hotwordenrollment.common.util.jar.tmp &&
-        mv -f /data/xapps_fw/com.android.hotwordenrollment.common.util.jar.tmp /data/xapps_fw/com.android.hotwordenrollment.common.util.jar
-    chown 0:0 /data/xapps_fw /data/xapps_fw/com.android.hotwordenrollment.common.util.jar 2>/dev/null || true
+    chown 0:0 /data/xapps_fw 2>/dev/null || true
     chmod 0755 /data/xapps_fw
-    chmod 0644 /data/xapps_fw/com.android.hotwordenrollment.common.util.jar
-    for target in /data/xapps_fw /data/xapps_fw/com.android.hotwordenrollment.common.util.jar; do
-        chcon u:object_r:system_file:s0 "$target" 2>/dev/null ||
-            { [ -n "$BB" ] && "$BB" chcon u:object_r:system_file:s0 "$target" 2>/dev/null; } ||
-            chcon u:object_r:apk_data_file:s0 "$target" 2>/dev/null || true
+    chcon u:object_r:system_file:s0 /data/xapps_fw 2>/dev/null ||
+        { [ -n "$BB" ] && "$BB" chcon u:object_r:system_file:s0 /data/xapps_fw 2>/dev/null; } ||
+        chcon u:object_r:apk_data_file:s0 /data/xapps_fw 2>/dev/null || true
+    if [ ! -L "$jar_dst" ] && cp -f "$MODDIR/hotword-util/com.android.hotwordenrollment.common.util.jar" "$jar_tmp"; then
+        chown 0:0 "$jar_tmp" 2>/dev/null || true
+        chmod 0644 "$jar_tmp"
+        chcon u:object_r:system_file:s0 "$jar_tmp" 2>/dev/null ||
+            { [ -n "$BB" ] && "$BB" chcon u:object_r:system_file:s0 "$jar_tmp" 2>/dev/null; } ||
+            chcon u:object_r:apk_data_file:s0 "$jar_tmp" 2>/dev/null || true
+        mv -f "$jar_tmp" "$jar_dst" || rm -f "$jar_tmp"
+    else
+        rm -f "$jar_tmp"
+    fi
+fi
+# Detect Xiaomi XRING SoCs (O1/O3 set ro.vendor.gpp.frc.support=true for FISR without Qualcomm GPP)
+# and MediaTek platforms (which never ship Qualcomm GPP or Qualcomm ADSP hotword firmware).
+IS_XRING=0
+for prop in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.product.board; do
+    pval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    case "$pval" in
+        *xring*|*o1_asic*|*o3_asic*) IS_XRING=1; break ;;
+    esac
+done
+if [ "$IS_XRING" != "1" ]; then
+    soc_mfg=$(getprop ro.soc.manufacturer 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    soc_model=$(getprop ro.soc.model 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    case "$soc_mfg:$soc_model" in
+        xiaomi:o1|xiaomi:o1*|xiaomi:o3|xiaomi:o3*) IS_XRING=1 ;;
+    esac
+fi
+if [ "$IS_XRING" != "1" ]; then
+    for prop in ro.product.device ro.product.vendor.device ro.product.odm.device ro.product.system.device; do
+        dval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+        case "$dval" in
+            dijun|jinghu|violin|yingtian|lhasa) IS_XRING=1; break ;;
+        esac
     done
 fi
-# Enable Qualcomm GPP Surface extension only on devices that actually ship GPP hardware/service.
-if [ -x /system_ext/bin/gppservice ] || [ -f /product/etc/displayconfig/gpp_app_list ] || [ -f /system_ext/etc/gpp_app_list ] ||
-   [ "$(getprop ro.vendor.display.gppservice.support)" = "true" ] || [ "$(getprop ro.vendor.gpp.frc.support)" = "true" ]; then
+IS_MTK=0
+for prop in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.mediatek.platform; do
+    pval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    case "$pval" in
+        mt[0-9]*|mtk|mtk_*|mtk-*|*mediatek*|*dimensity*) IS_MTK=1; break ;;
+    esac
+done
+# Enable Qualcomm GPP Surface extension only on devices that actually ship Qualcomm gppservice.
+# Standalone ro.vendor.gpp.frc.support=true is excluded because XRING O1/O3 reuse it for FISR.
+if [ "$IS_XRING" != "1" ] && [ "$IS_MTK" != "1" ] && {
+       [ -x /system_ext/bin/gppservice ] || [ -x /vendor/bin/gppservice ] ||
+       [ "$(getprop ro.vendor.display.gppservice.support 2>/dev/null | tr -d '\r')" = "true" ];
+   }; then
     set_prop vendor.gpp.create_frc_extension 1
     set_prop vendor.gpp.dynamic.settings.enable 1
 fi
-# Refresh PAL audio XML overlays automatically after a ROM OTA so stale resourcemanager XMLs never break audio HAL.
-CUR_FP=$(getprop ro.build.fingerprint 2>/dev/null)
+# Clear any stale dynamic render FPS cap left behind across an unclean reboot/crash.
+if [ -s /data/system/mcd/df ] && [ ! -L /data/system/mcd/df ]; then
+    : > /data/system/mcd/df 2>/dev/null || true
+    chmod 0666 /data/system/mcd/df 2>/dev/null || true
+fi
+# Refresh PAL audio XML and GPP overlays automatically after a ROM OTA so stale files never break HALs.
+CUR_FP=$(getprop ro.build.fingerprint 2>/dev/null | tr -d '\r')
 if [ -n "$CUR_FP" ] && [ -f "$MODDIR/audio-fp" ]; then
-    AUDIO_FP=$(cat "$MODDIR/audio-fp" 2>/dev/null)
+    AUDIO_FP=$(cat "$MODDIR/audio-fp" 2>/dev/null | tr -d '\r')
     if [ "$AUDIO_FP" != "$CUR_FP" ]; then
         rm -rf "$MODDIR/system/vendor/etc/audio" "$MODDIR/system/odm/etc/audio" \
                "$MODDIR/system/odm/etc/resourcemanager"*.xml "$MODDIR/system/vendor/etc/resourcemanager"*.xml \
                "$MODDIR/audio-originals" "$MODDIR/audio-patched" \
                "$MODDIR/system/product/etc/displayconfig/gpp_app_list" \
                "$MODDIR/system/system_ext/etc/gpp_app_list" \
-               /data/adb/xapps_gpp_stock_fp 2>/dev/null
-        [ -x "$MODDIR/prepare-audio.sh" ] && /system/bin/sh "$MODDIR/prepare-audio.sh" > /dev/null 2>&1
+               /data/adb/xapps_gpp_stock_fp /data/adb/xapps_gpp_stock_list 2>/dev/null
+        [ -f "$MODDIR/prepare-audio.sh" ] && /system/bin/sh "$MODDIR/prepare-audio.sh" > /dev/null 2>&1
+    fi
+fi
+# Bind-mount patched /odm/etc[/audio] resourcemanager XMLs directly onto /odm so both
+# Hybrid Mount (when /odm is not in extra partitions) and NoMount v2.4.0 serve them to audio HAL.
+mount_odm_audio_file() {
+    odm_src="$1"
+    [ -f "$odm_src" ] && [ ! -L "$odm_src" ] || return 0
+    odm_rel=${odm_src#"$MODDIR/system/"}
+    [ "$odm_rel" != "$odm_src" ] || return 0
+    odm_dst="/$odm_rel"
+    [ -f "$odm_dst" ] && [ ! -L "$odm_dst" ] || return 0
+    grep -Fq " $odm_dst " /proc/mounts 2>/dev/null && return 0
+    if command -v cmp > /dev/null 2>&1; then
+        cmp -s "$odm_src" "$odm_dst" 2>/dev/null && return 0
+    elif [ -n "$BB" ]; then
+        "$BB" cmp -s "$odm_src" "$odm_dst" 2>/dev/null && return 0
+    fi
+    odm_ctx=$(/system/bin/ls -dZ "$odm_dst" 2>/dev/null || ls -dZ "$odm_dst" 2>/dev/null)
+    odm_ctx=${odm_ctx%% *}
+    case "$odm_ctx" in
+        u:object_r:*:s0*) ;;
+        *) odm_ctx="u:object_r:vendor_configs_file:s0" ;;
+    esac
+    chown 0:0 "$odm_src" 2>/dev/null || true
+    chmod 0644 "$odm_src" 2>/dev/null || true
+    chcon "$odm_ctx" "$odm_src" 2>/dev/null || { [ -n "$BB" ] && "$BB" chcon "$odm_ctx" "$odm_src" 2>/dev/null; } || true
+    if mount -o bind "$odm_src" "$odm_dst" 2>/dev/null; then
+        mount -o remount,bind,ro "$odm_dst" 2>/dev/null || true
+    fi
+}
+if [ -d "$MODDIR/system/odm/etc" ]; then
+    for odm_xml in "$MODDIR/system/odm/etc"/resourcemanager*.xml \
+                   "$MODDIR/system/odm/etc/audio"/resourcemanager*.xml \
+                   "$MODDIR/system/odm/etc/audio"/*/resourcemanager*.xml; do
+        mount_odm_audio_file "$odm_xml"
+    done
+fi
+if [ -n "$CUR_FP" ] && [ -f /data/adb/xapps_gpp_stock_fp ]; then
+    GPP_FP=$(cat /data/adb/xapps_gpp_stock_fp 2>/dev/null | tr -d '\r')
+    if [ "$GPP_FP" != "$CUR_FP" ]; then
+        rm -rf "$MODDIR/system/product/etc/displayconfig/gpp_app_list" \
+               "$MODDIR/system/system_ext/etc/gpp_app_list" \
+               /data/adb/xapps_gpp_stock_fp /data/adb/xapps_gpp_stock_list 2>/dev/null
     fi
 fi
 # Detect whether Qualcomm ADSP hotword TFLM firmware uses Signal* ops (SignalFramer) or native ops (Framer).
+# Skip Qualcomm ADSP scanning on MediaTek platforms (IS_MTK computed above) when no Qualcomm ADSP firmware exists.
 # Cache per ro.build.fingerprint so subsequent boots avoid scanning firmware blobs during post-fs-data.
 ADSP_CACHE=/data/adb/xapps_adsp_ops.cache
 ADSP_CACHED=""
 if [ -n "$CUR_FP" ] && [ -r "$ADSP_CACHE" ]; then
-    cached_line=$(cat "$ADSP_CACHE" 2>/dev/null)
+    cached_line=$(cat "$ADSP_CACHE" 2>/dev/null | tr -d '\r')
     case "$cached_line" in
         "$CUR_FP|1") ADSP_CACHED=1 ;;
         "$CUR_FP|0") ADSP_CACHED=0 ;;
         "$CUR_FP|none|boot") ADSP_CACHED=none ;;
     esac
 fi
-if [ "$ADSP_CACHED" = "0" ] || [ "$ADSP_CACHED" = "1" ] || [ "$ADSP_CACHED" = "none" ]; then
+if [ "$IS_MTK" = "1" ] && [ ! -r /vendor/firmware_mnt/image/adsp.mbn ] && [ ! -r /vendor/firmware/adsp.mbn ]; then
+    :
+elif [ "$ADSP_CACHED" = "0" ] || [ "$ADSP_CACHED" = "1" ] || [ "$ADSP_CACHED" = "none" ]; then
     set_prop ro.xapps.hotword_signal_ops "$ADSP_CACHED"
 else
     ADSP_HAS_SIGNAL=0
@@ -94,7 +197,7 @@ else
              /vendor/firmware/adsp.b* /vendor/firmware/adsp.mbn \
              /odm/firmware/adsp* \
              /vendor/dsp/adsp/*.so /vendor/lib/rfsa/adsp/*.so /odm/lib/rfsa/adsp/*.so; do
-        [ -r "$f" ] || continue
+        [ -f "$f" ] && [ -r "$f" ] || continue
         if grep_bin_q "SignalFramer" "$f"; then
             ADSP_HAS_SIGNAL=1
             break
@@ -106,13 +209,21 @@ else
     # Only cache positive detections here; boot-completed.sh handles 'none' after firmware_mnt mounts.
     if [ "$ADSP_HAS_SIGNAL" = "1" ]; then
         set_prop ro.xapps.hotword_signal_ops 1
-        if [ -n "$CUR_FP" ] && printf '%s|1\n' "$CUR_FP" > "$ADSP_CACHE.tmp.$$" 2>/dev/null; then
-            mv -f "$ADSP_CACHE.tmp.$$" "$ADSP_CACHE" 2>/dev/null || rm -f "$ADSP_CACHE.tmp.$$"
+        if [ -n "$CUR_FP" ]; then
+            if printf '%s|1\n' "$CUR_FP" > "$ADSP_CACHE.tmp.$$" 2>/dev/null; then
+                mv -f "$ADSP_CACHE.tmp.$$" "$ADSP_CACHE" 2>/dev/null || rm -f "$ADSP_CACHE.tmp.$$"
+            else
+                rm -f "$ADSP_CACHE.tmp.$$"
+            fi
         fi
     elif [ "$ADSP_HAS_NATIVE" = "1" ]; then
         set_prop ro.xapps.hotword_signal_ops 0
-        if [ -n "$CUR_FP" ] && printf '%s|0\n' "$CUR_FP" > "$ADSP_CACHE.tmp.$$" 2>/dev/null; then
-            mv -f "$ADSP_CACHE.tmp.$$" "$ADSP_CACHE" 2>/dev/null || rm -f "$ADSP_CACHE.tmp.$$"
+        if [ -n "$CUR_FP" ]; then
+            if printf '%s|0\n' "$CUR_FP" > "$ADSP_CACHE.tmp.$$" 2>/dev/null; then
+                mv -f "$ADSP_CACHE.tmp.$$" "$ADSP_CACHE" 2>/dev/null || rm -f "$ADSP_CACHE.tmp.$$"
+            else
+                rm -f "$ADSP_CACHE.tmp.$$"
+            fi
         fi
     fi
 fi

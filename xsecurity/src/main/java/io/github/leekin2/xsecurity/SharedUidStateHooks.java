@@ -40,6 +40,7 @@ final class SharedUidStateHooks {
 
     private void repair(Object shared, Field packages) throws ReflectiveOperationException {
         Object storage = packages.get(shared);
+        if (storage == null) return;
         if (!(storage instanceof Iterable<?>)) storage = field(storage.getClass(), "mStorage").get(storage);
         if (!(storage instanceof Iterable<?> members)) return;
         Object current = signing(shared);
@@ -62,6 +63,7 @@ final class SharedUidStateHooks {
             }
         }
         Object signatures = field(shared.getClass(), "signatures", "mSignatures").get(shared);
+        if (signatures == null) return;
         field(signatures.getClass(), "mSigningDetails").set(signatures, merged);
     }
 

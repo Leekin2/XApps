@@ -1,5 +1,7 @@
 package io.github.leekin2.xnotify;
 
+import android.animation.Animator;
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -25,7 +27,13 @@ import java.util.Locale;
 final class ChargeIsland {
     private static final String TAG = "XNotify";
     private static final String LISTENER = "com.android.systemui.devicenotification.listener.DeviceNotificationListenerImpl";
-    private static final long WIRED_MS = 10_000, WIRELESS_MS = 15_000, TICK_MS = 1_000, DUPLICATE_DEBOUNCE_MS = 500;
+    static final long WIRED_MS = 10_000, WIRELESS_MS = 15_000, STOCK_WIRELESS_MS = 10_000;
+    private static final long TICK_MS = 1_000, DUPLICATE_DEBOUNCE_MS = 500;
+    static final long POWER_CACHE_TTL_MS = 500L;
+    private static final Object POWER_CACHE_LOCK = new Object();
+    private static long powerCachedAtMs = -1L;
+    private static String cachedPower;
+    private static int cachedPlugged;
     private static final class BatteryFilter {
         static final IntentFilter INSTANCE = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
     }
@@ -52,7 +60,9 @@ final class ChargeIsland {
     }
 
     void install(ClassLoader loader) throws Exception {
-        Class<?> listener = Class.forName(LISTENER, false, loader);
+        // Initialize before hooking static structBundleForCharge so ART <clinit>/FixupStaticTrampolines
+        // completes first and does not overwrite our static method hook.
+        Class<?> listener = Class.forName(LISTENER, true, loader);
         Class<?> statusType = Class.forName("com.miui.systemui.charge.BatteryStatus", false, loader);
         model = listener.getDeclaredMethod("structModelForCharge", String.class, int.class, statusType);
         bundle = listener.getDeclaredMethod("structBundleForCharge", boolean.class);
@@ -73,7 +83,7 @@ final class ChargeIsland {
             Object built = chain.proceed();
             if (built == null) return null;
             Object self = chain.getThisObject();
-            String nextPercent = (String) chain.getArg(0);
+            String nextPercent = chain.getArg(0) instanceof String s ? s : null;
             int nextMode = chain.getArg(1) instanceof Integer i ? i : 0;
             Object nextStatus = chain.getArg(2);
             synchronized (stateLock) {
@@ -82,7 +92,8 @@ final class ChargeIsland {
                 mode = nextMode;
                 status = nextStatus;
             }
-            Context ctx = self == null ? null : (Context) context.get(self);
+            Object rawCtx = self == null ? null : context.get(self);
+            Context ctx = rawCtx instanceof Context c ? c : null;
             String power = power(ctx);
             if (power != null) {
                 Object left = leftField.get(built);
@@ -97,14 +108,14 @@ final class ChargeIsland {
         });
 
         xposed.hook(bundle).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-            Bundle built = (Bundle) chain.proceed();
+            Object rawBuilt = chain.proceed();
             boolean isWireless = Boolean.TRUE.equals(chain.getArg(0));
             synchronized (stateLock) {
                 bundleHookSeen = true;
                 wireless = isWireless;
             }
-            if (built != null) built.putLong("duration", isWireless ? WIRELESS_MS : WIRED_MS);
-            return built;
+            if (rawBuilt instanceof Bundle built) built.putLong("duration", isWireless ? WIRELESS_MS : WIRED_MS);
+            return rawBuilt;
         });
 
         xposed.hook(handle).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
@@ -118,23 +129,32 @@ final class ChargeIsland {
             synchronized (stateLock) {
                 if (!wasShowing && !bundleHookSeen) {
                     // Fallback if ART static-method trampoline fixup bypassed structBundleForCharge.
-                    wireless = b.getLong("duration", 0L) >= WIRELESS_MS;
+                    // Stock wireless puts 10_000L (wired puts 5_000L), and cachedPlugged gives exact type.
+                    int plugged;
+                    synchronized (POWER_CACHE_LOCK) {
+                        plugged = cachedPlugged;
+                    }
+                    wireless = detectWirelessFromFallback(b.getLong("duration", 0L), plugged);
                 }
                 total = wireless ? WIRELESS_MS : WIRED_MS;
                 currentShownAt = shownAt;
             }
+            if (!wasShowing) {
+                invalidatePowerCache();
+            }
             if (wasShowing && currentShownAt > 0L) {
-                // HyperOS refreshes a showing island on every battery change and restarts its
-                // timer each time: give it only what is left, so the island still leaves on time.
-                long remaining = total - (SystemClock.elapsedRealtime() - currentShownAt);
-                b.putLong("duration", Math.max(300L, remaining));
+                // HyperOS computes islandTimeout = duration / 1000 (integer seconds), and treats
+                // 0 as "+5 seconds" (delayDeleted(key, 5L)); keep a >= 1000 ms floor so it never
+                // truncates to 0 and accidentally extends the island.
+                b.putLong("duration", computeRemainingDurationMs(total, currentShownAt, SystemClock.elapsedRealtime()));
             } else if (!wasShowing) {
                 b.putLong("duration", total);
             }
             Object result = chain.proceed();
             // HyperOS may call twice within a few ms before marking the island as showing:
             // debounce rapid back-to-back calls, while allowing a prompt replug to restart cleanly.
-            boolean interactive = isInteractive((Context) context.get(self));
+            Object rawCtx = context.get(self);
+            boolean interactive = isInteractive(rawCtx instanceof Context c ? c : null);
             long now = SystemClock.elapsedRealtime();
             boolean shouldSchedule = false;
             synchronized (stateLock) {
@@ -143,6 +163,10 @@ final class ChargeIsland {
                     shownAt = now;
                     ticking = interactive;
                     shouldSchedule = interactive;
+                    if (!interactive) {
+                        status = null;
+                        percent = null;
+                    }
                 } else if (wasShowing && interactive && !ticking && shownAt > 0L && (total - (now - shownAt)) >= TICK_MS) {
                     ownerRef = new WeakReference<>(self);
                     ticking = true;
@@ -157,6 +181,58 @@ final class ChargeIsland {
             }
             return result;
         });
+        // structBundleForCharge (static) and structModelForCharge/handleDeviceNotification (final)
+        // can be inlined by Android 16/17 ART into their same-class and inner-listener callers.
+        for (Method m : listener.getDeclaredMethods()) {
+            String n = m.getName();
+            if ("startAnimationForChargeNumber".equals(n)
+                    || "setStatus".equals(n)
+                    || "onIslandStateChanged".equals(n)) {
+                try { xposed.deoptimize(m); } catch (Throwable ignored) { }
+            }
+        }
+        deoptimizeUpdateListeners(listener, loader);
+    }
+
+    private void deoptimizeUpdateListeners(Class<?> listener, ClassLoader loader) {
+        boolean foundAnim = false;
+        boolean foundBattery = false;
+        try {
+            for (Class<?> inner : listener.getDeclaredClasses()) {
+                if (ValueAnimator.AnimatorUpdateListener.class.isAssignableFrom(inner)) {
+                    try {
+                        xposed.deoptimize(inner.getDeclaredMethod("onAnimationUpdate", ValueAnimator.class));
+                        foundAnim = true;
+                    } catch (Throwable ignored) { }
+                }
+                if (inner.getName().contains("BatteryListener")) {
+                    for (Method m : inner.getDeclaredMethods()) {
+                        if ("onRefreshBatteryInfo".equals(m.getName())) {
+                            try {
+                                xposed.deoptimize(m);
+                                foundBattery = true;
+                            } catch (Throwable ignored) { }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) { }
+        if (!foundAnim && loader != null) {
+            try {
+                Class<?> animListener = Class.forName(LISTENER + "$startAnimationForChargeNumber$1", false, loader);
+                xposed.deoptimize(animListener.getDeclaredMethod("onAnimationUpdate", ValueAnimator.class));
+            } catch (Throwable ignored) { }
+        }
+        if (!foundBattery && loader != null) {
+            try {
+                Class<?> batteryListener = Class.forName(LISTENER + "$initBatteryListener$1", false, loader);
+                for (Method m : batteryListener.getDeclaredMethods()) {
+                    if ("onRefreshBatteryInfo".equals(m.getName())) {
+                        try { xposed.deoptimize(m); } catch (Throwable ignored) { }
+                    }
+                }
+            } catch (Throwable ignored) { }
+        }
     }
 
     private static boolean isInteractive(Context ctx) {
@@ -203,7 +279,8 @@ final class ChargeIsland {
                 stopTicking();
                 return;
             }
-            Context ctx = (Context) context.get(owner);
+            Object rawCtx = context.get(owner);
+            Context ctx = rawCtx instanceof Context c ? c : null;
             if (!isInteractive(ctx)) {
                 pauseTicking();
                 return;
@@ -215,13 +292,16 @@ final class ChargeIsland {
             }
             // HyperOS's own percentage animation refreshes the island itself while it runs.
             Object currentAnimator = animator == null ? null : animator.get(owner);
-            if (currentAnimator == null && currentPercent != null && currentStatus != null) {
+            boolean animRunning = currentAnimator instanceof Animator a
+                    ? a.isRunning()
+                    : currentAnimator != null;
+            if (!animRunning && currentPercent != null && currentStatus != null) {
                 Object refreshed = model.invoke(owner, currentPercent, currentMode, currentStatus);
                 if (refreshed != null) {
                     // Each update restarts HyperOS's timer: give it only the time that is left.
                     Object receiver = Modifier.isStatic(bundle.getModifiers()) ? null : owner;
-                    Bundle args = (Bundle) bundle.invoke(receiver, isWireless);
-                    if (args != null) {
+                    Object rawArgs = bundle.invoke(receiver, isWireless);
+                    if (rawArgs instanceof Bundle args) {
                         args.putLong("duration", remaining);
                         handle.invoke(owner, args, refreshed);
                     }
@@ -241,23 +321,66 @@ final class ChargeIsland {
         }
     }
 
+    /** Computes remaining island duration with a >= 1000 ms floor so duration/1000 never becomes 0. */
+    static long computeRemainingDurationMs(long totalMs, long shownAtMs, long nowMs) {
+        long elapsed = Math.max(0L, nowMs - shownAtMs);
+        long remaining = totalMs - elapsed;
+        return Math.max(1_000L, remaining);
+    }
+
+    /** Fallback wireless detection when structBundleForCharge was not observed. */
+    static boolean detectWirelessFromFallback(long stockDurationMs, int pluggedExtra) {
+        if (pluggedExtra == BatteryManager.BATTERY_PLUGGED_WIRELESS) return true;
+        if (pluggedExtra > 0) return false;
+        return stockDurationMs >= STOCK_WIRELESS_MS;
+    }
+
+    static boolean isPowerCacheFresh(long cachedAtMs, long nowMs) {
+        return cachedAtMs >= 0L && nowMs >= cachedAtMs && (nowMs - cachedAtMs) < POWER_CACHE_TTL_MS;
+    }
+
+    static void invalidatePowerCache() {
+        synchronized (POWER_CACHE_LOCK) {
+            powerCachedAtMs = -1L;
+            cachedPower = null;
+            cachedPlugged = 0;
+        }
+    }
+
     /** Power into the battery as "27 W" or "8.4 W", or null when unreadable or out of range. */
     static String power(Context context) {
         if (context == null) return null;
+        long now = SystemClock.elapsedRealtime();
+        synchronized (POWER_CACHE_LOCK) {
+            if (isPowerCacheFresh(powerCachedAtMs, now)) {
+                return cachedPower;
+            }
+        }
+        String formatted = null;
+        int plugged = 0;
         try {
             BatteryManager battery = context.getSystemService(BatteryManager.class);
-            if (battery == null) return null;
-            Intent sticky = context.registerReceiver(null, BatteryFilter.INSTANCE);
-            if (sticky == null) return null;
-            int status = sticky.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN);
-            int plugged = sticky.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
-            if (status != BatteryManager.BATTERY_STATUS_CHARGING || plugged <= 0) return null;
-            int rawCurrent = battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
-            int milliVolts = sticky.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
-            return formatPower(rawCurrent, milliVolts);
-        } catch (Throwable t) {
-            return null;
+            if (battery != null) {
+                Intent sticky = context.registerReceiver(null, BatteryFilter.INSTANCE);
+                if (sticky != null) {
+                    int status = sticky.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN);
+                    plugged = sticky.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+                    if (status == BatteryManager.BATTERY_STATUS_CHARGING && plugged > 0) {
+                        int rawCurrent = battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+                        int milliVolts = sticky.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
+                        formatted = formatPower(rawCurrent, milliVolts);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            formatted = null;
         }
+        synchronized (POWER_CACHE_LOCK) {
+            cachedPower = formatted;
+            cachedPlugged = plugged;
+            powerCachedAtMs = now;
+        }
+        return formatted;
     }
 
     /** Pure calculation helper: converts raw kernel current (µA) and voltage (mV) to display watts. */
@@ -273,8 +396,13 @@ final class ChargeIsland {
     }
 
     private static Field field(Class<?> owner, String name) throws NoSuchFieldException {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        return f;
+        for (Class<?> c = owner; c != null; c = c.getSuperclass()) {
+            try {
+                Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (NoSuchFieldException ignored) { }
+        }
+        throw new NoSuchFieldException(owner.getName() + "." + name);
     }
 }

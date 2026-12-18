@@ -20,4 +20,7 @@
     <string name="settings_custom_carrier">Etiqueta de operador personalizada</string>
     <string name="settings_custom_carrier_summary">Muestra tu propio texto de operador en la pantalla de bloqueo y en los paneles.</string>
     <string name="settings_carrier_text">Texto del operador</string>
+    <string name="settings_custom_carrier_tablet">Etiqueta personalizada de red / barra</string>
+    <string name="settings_custom_carrier_summary_tablet">Reemplaza la etiqueta de red en la pantalla de bloqueo y los paneles (en tabletas Wi-Fi depende del diseño de la barra de estado de la ROM).</string>
+    <string name="settings_carrier_text_tablet">Texto de la barra de estado</string>
 </resources>

@@ -5,3 +5,6 @@ local.properties
 /*.apk
 /*.zip
 DEVIR.md
+keystore.properties
+*.jks
+*.keystore

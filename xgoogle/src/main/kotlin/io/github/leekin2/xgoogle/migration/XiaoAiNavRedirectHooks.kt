@@ -5,7 +5,7 @@ import android.content.Intent
 import android.os.Binder
 import android.os.Process
 import android.os.SystemClock
-import io.github.leekin2.xgoogle.FeatureConfig
+import io.github.leekin2.xapps.common.DeviceCapabilities
 import io.github.leekin2.xgoogle.FeaturePolicy
 import io.github.leekin2.xgoogle.migration.compat.ModernHookBridge as XposedBridge
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook as XC_MethodHook
@@ -13,6 +13,7 @@ import io.github.leekin2.xgoogle.migration.compat.ModernReflect as XposedHelpers
 import io.github.leekin2.xgoogle.migration.ContextualSearchHooks.triggerCircleToSearch
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.log
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.installedHooks
+import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -34,14 +35,18 @@ internal object XiaoAiNavRedirectHooks {
     private const val FUNCTION_KEY = "voice_assist_function_key"
     private const val BALL_PRESS = "home_intentional_ball"
     private const val TRIGGER_FROM = "triggerFrom"
-    private const val LAUNCHER = "MiuiHome"
+    private val TRUSTED_TRIGGER_SOURCES = setOf("MiuiHome", "PocoHome", "com.mi.android.globallauncher")
     private val VOICE_SERVICE = ComponentName(XIAOAI_PACKAGE, "com.xiaomi.voiceassistant.VoiceService")
 
     private const val DEBOUNCE_MS = 1000L
     private const val PER_USER_RANGE = 100_000
     private const val CALLER_CACHE_TTL_MS = 60_000L
     private const val MAX_CALLER_CACHE_SIZE = 256
-    private val TRUSTED_GESTURE_PACKAGES = setOf("com.miui.home", "com.android.systemui")
+    private val TRUSTED_GESTURE_PACKAGES = setOf(
+        "com.miui.home",
+        "com.mi.android.globallauncher",
+        "com.android.systemui",
+    )
     private data class CallerCacheEntry(val trusted: Boolean, val expiresAtMs: Long)
     private val trustedCallerCache = ConcurrentHashMap<Int, CallerCacheEntry>()
     private val lastRedirectAt = AtomicLong(-DEBOUNCE_MS)
@@ -52,6 +57,7 @@ internal object XiaoAiNavRedirectHooks {
         if (callingUid < 0) return false
         val appId = callingUid % PER_USER_RANGE
         if (appId == Process.SYSTEM_UID || appId == Process.ROOT_UID) return true
+        if (appId < Process.FIRST_APPLICATION_UID || appId > Process.LAST_APPLICATION_UID) return false
         val now = SystemClock.elapsedRealtime()
         trustedCallerCache[callingUid]?.let { entry ->
             if (now < entry.expiresAtMs) return entry.trusted
@@ -89,10 +95,10 @@ internal object XiaoAiNavRedirectHooks {
      * null to leave the request to XiaoAi.
      */
     private fun route(intent: Intent): Route? = when (intent.getStringExtra(TRIGGER_TYPE)) {
-        LONG_PRESS -> if (FeatureConfig.enabled(FeaturePolicy.CIRCLE_LONG_PRESS)) Route.OPEN else null
-        DOUBLE_TAP -> if (FeatureConfig.enabled(FeaturePolicy.CIRCLE_DOUBLE_TAP)) Route.OPEN else null
+        LONG_PRESS -> if (LspConfig.isEnabled(FeaturePolicy.CIRCLE_LONG_PRESS)) Route.OPEN else null
+        DOUBLE_TAP -> if (LspConfig.isEnabled(FeaturePolicy.CIRCLE_DOUBLE_TAP)) Route.OPEN else null
         SIDE_HOLD -> when {
-            !FeatureConfig.enabled(FeaturePolicy.CIRCLE_SIDE_HOLD) -> null
+            !LspConfig.isEnabled(FeaturePolicy.CIRCLE_SIDE_HOLD) -> null
             intent.getStringExtra(FUNCTION_KEY).let { it == null || it == BALL_PRESS } -> Route.OPEN
             else -> Route.SWALLOW
         }
@@ -104,17 +110,26 @@ internal object XiaoAiNavRedirectHooks {
      * unless "always vibrate" is on; then it is sent as hardware feedback, which Android does not
      * silence with touch feedback.
      */
+    internal fun shouldAttemptHaptic(context: android.content.Context?): Boolean =
+        context != null && (!DeviceCapabilities.isTablet() || DeviceCapabilities.hasVibrator(context))
+
     private fun tick(context: android.content.Context?) {
-        context ?: return
-        runCatching {
-            val always = FeatureConfig.enabled(FeaturePolicy.CIRCLE_VIBRATE)
-            if (!always && android.provider.Settings.System.getInt(context.contentResolver,
-                    android.provider.Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) == 0) return
-            val vibrator = context.getSystemService(android.os.VibratorManager::class.java)?.defaultVibrator ?: return
-            val effect = android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_HEAVY_CLICK)
-            if (always) vibrator.vibrate(effect, android.os.VibrationAttributes.createForUsage(android.os.VibrationAttributes.USAGE_HARDWARE_FEEDBACK))
-            else vibrator.vibrate(effect)
-        }.onFailure { log("Circle to Search haptic unavailable", it) }
+        if (!shouldAttemptHaptic(context)) return
+        val ctx = context ?: return
+        val token = Binder.clearCallingIdentity()
+        try {
+            runCatching {
+                val always = LspConfig.isEnabled(FeaturePolicy.CIRCLE_VIBRATE)
+                if (!always && android.provider.Settings.System.getInt(ctx.contentResolver,
+                        "haptic_feedback_enabled", 1) == 0) return
+                val vibrator = ctx.getSystemService(android.os.VibratorManager::class.java)?.defaultVibrator ?: return
+                val effect = android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_HEAVY_CLICK)
+                if (always) vibrator.vibrate(effect, android.os.VibrationAttributes.createForUsage(android.os.VibrationAttributes.USAGE_HARDWARE_FEEDBACK))
+                else vibrator.vibrate(effect)
+            }.onFailure { log("Circle to Search haptic unavailable", it) }
+        } finally {
+            Binder.restoreCallingIdentity(token)
+        }
     }
 
     fun install(classLoader: ClassLoader) {
@@ -127,7 +142,11 @@ internal object XiaoAiNavRedirectHooks {
         runCatching {
             XposedBridge.atomic {
                 val targets = cls.declaredMethods.filter {
-                    it.name == "onStartCommand" && it.parameterTypes.size == 3
+                    it.name == "onStartCommand" &&
+                        !Modifier.isAbstract(it.modifiers) &&
+                        it.returnType == Int::class.javaPrimitiveType &&
+                        it.parameterTypes.size == 3 &&
+                        it.parameterTypes[0] == Intent::class.java
                 }
                 check(targets.isNotEmpty()) { "VoiceService.onStartCommand was not found" }
                 targets.forEach { method ->
@@ -180,7 +199,9 @@ internal object XiaoAiNavRedirectHooks {
         runCatching {
             val ams = XposedHelpers.findClass("com.android.server.am.ActivityManagerService", classLoader)
             val targets = ams.declaredMethods.filter { method ->
-                method.name == "startService" && method.returnType == ComponentName::class.java &&
+                method.name == "startService" &&
+                    !Modifier.isAbstract(method.modifiers) &&
+                    method.returnType == ComponentName::class.java &&
                     Intent::class.java in method.parameterTypes
             }
             check(targets.isNotEmpty()) { "ActivityManagerService.startService was not found" }
@@ -189,13 +210,13 @@ internal object XiaoAiNavRedirectHooks {
                     val index = method.parameterTypes.indexOf(Intent::class.java)
                     XposedBridge.hookMethod(method, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
-                            val intent = param.args[index] as? Intent ?: return
+                            val intent = param.args.getOrNull(index) as? Intent ?: return
                             if (intent.action != Intent.ACTION_ASSIST || intent.component != VOICE_SERVICE) return
                             if (!LspConfig.isAssistantNativeCircleEnabledXposed()) return
                             if (!isTrustedGestureCaller()) return
                             // Only the launcher's gestures set to Circle to Search; XiaoAi keeps everything else.
                             val route = runCatching {
-                                if (intent.getStringExtra(TRIGGER_FROM) == LAUNCHER) route(intent) else null
+                                if (intent.getStringExtra(TRIGGER_FROM) in TRUSTED_TRIGGER_SOURCES) route(intent) else null
                             }.getOrNull() ?: return
                             // The launcher sends the same press twice.
                             if (route == Route.SWALLOW) {

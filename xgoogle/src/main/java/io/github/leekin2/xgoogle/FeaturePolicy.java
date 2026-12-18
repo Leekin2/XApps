@@ -1,5 +1,9 @@
 package io.github.leekin2.xgoogle;
 
+import android.content.Context;
+import io.github.leekin2.xapps.common.DeviceCapabilities;
+import java.lang.reflect.Method;
+
 /** Defaults retain verified features; newly added integrations are opt-in. */
 public final class FeaturePolicy {
     public static final String NAVIGATION="navigation", GMS="gms",
@@ -12,12 +16,60 @@ public final class FeaturePolicy {
             // HyperOS: long-press power opens Google (on) or the system's own choice, XiaoAi (off).
             POWER_KEY="power_key",
             // Network location and geocoding from Google Play services instead of the ROM's provider.
-            LOCATION="location";
+            LOCATION="location",
+            // Route third-party text-to-speech through Google Text-to-Speech instead of Xiaomi's engine.
+            GOOGLE_TTS="google_tts";
+
+    private static volatile Method currentApplicationMethod;
+
+    public static boolean isSupported(Context context, String key) {
+        return DeviceCapabilities.isFeatureSupported(context, DeviceCapabilities.MODULE_XGOOGLE, key);
+    }
+
+    public static boolean isSupported(String key) {
+        return isSupported(currentApplication(), key);
+    }
+
+    public static String unsupportedReasonCode(Context context, String key) {
+        return DeviceCapabilities.unsupportedReasonCode(context, DeviceCapabilities.MODULE_XGOOGLE, key);
+    }
+
+    public static boolean defaultValue(Context context, String key) {
+        if (!isSupported(context, key)) return false;
+        if (HEY_GOOGLE_DSP.equals(key)) {
+            return !DeviceCapabilities.isTablet() || DeviceCapabilities.hasAdspHotword(context);
+        }
+        return NAVIGATION.equals(key) || POWER_KEY.equals(key) || CIRCLE_LONG_PRESS.equals(key)
+                || CIRCLE_SIDE_HOLD.equals(key) || LENS.equals(key) || LIVE_TRANSLATE.equals(key)
+                || GOOGLE_ENTRY.equals(key);
+    }
+
     public static boolean defaultValue(String key) {
-        return NAVIGATION.equals(key) || POWER_KEY.equals(key) || HEY_GOOGLE_DSP.equals(key) || CIRCLE_LONG_PRESS.equals(key) || CIRCLE_SIDE_HOLD.equals(key) || LENS.equals(key) || LIVE_TRANSLATE.equals(key) || GOOGLE_ENTRY.equals(key);
+        return defaultValue(currentApplication(), key);
     }
+
+    public static boolean effective(Context context, String key, boolean requested, boolean companionReady) {
+        if (!requested) return false;
+        if (!isSupported(context, key)) return false;
+        return !HEY_GOOGLE.equals(key) || companionReady;
+    }
+
     public static boolean effective(String key, boolean requested, boolean companionReady) {
-        return requested && (!HEY_GOOGLE.equals(key) || companionReady);
+        return effective(currentApplication(), key, requested, companionReady);
     }
+
+    static Context currentApplication() {
+        try {
+            Method method = currentApplicationMethod;
+            if (method == null) {
+                method = Class.forName("android.app.ActivityThread").getMethod("currentApplication");
+                currentApplicationMethod = method;
+            }
+            return (Context) method.invoke(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private FeaturePolicy() {}
 }

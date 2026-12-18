@@ -43,6 +43,7 @@ final class AppCatalog {
     static final String LEGACY_SELF = "io.github.leekin2.xnotify";
     private static final String FILE_PREFIX = "xnotify_apps_";
     private static final String ICONS_FOR_PREFIX = FILE_PREFIX + "iconsfor_";
+    private static final String SENT_FOR_PREFIX = FILE_PREFIX + "sentfor_";
     private static final int MAX_PARTS = 512;
     private static final int MAX_PART_BYTES = 16 * 1024;
     private static final int MAX_CATALOG_BYTES = 512 * 1024;
@@ -61,9 +62,9 @@ final class AppCatalog {
         return SELF.equals(pkg) || LEGACY_SELF.equals(pkg);
     }
 
-    /** Bounded 4 MiB LRU cache of rendered app icons, lazily allocated on the receiving side. */
+    /** Bounded 16 MiB LRU cache of rendered app icons, lazily allocated on the receiving side. */
     private static final class IconCache {
-        static final LruCache<String, Bitmap> INSTANCE = new LruCache<String, Bitmap>(4 * 1024 * 1024) {
+        static final LruCache<String, Bitmap> INSTANCE = new LruCache<String, Bitmap>(16 * 1024 * 1024) {
             @Override
             protected int sizeOf(String key, Bitmap value) {
                 return Math.max(1, value.getAllocationByteCount());
@@ -125,8 +126,23 @@ final class AppCatalog {
         return new PartHeader(kind, index, count, id);
     }
 
+    /** Whether a notification title is an internal catalogue chunk (including legacy prefixed forms). */
+    static boolean isCatalogPartTitle(String title) {
+        if (title == null) return false;
+        String candidate = title;
+        if (!candidate.startsWith(MARKER + "|")) {
+            int sep = candidate.indexOf(" · " + MARKER + "|");
+            if (sep < 0) return false;
+            candidate = candidate.substring(sep + 3);
+        }
+        PartHeader header = parsePartHeader(candidate);
+        return header != null && MARKER.equals(header.kind);
+    }
+
     static String build(Context context) {
+        if (context == null) return "";
         PackageManager pm = context.getPackageManager();
+        if (pm == null) return "";
         Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
         Map<String, String> apps = new LinkedHashMap<>();
         List<ResolveInfo> resolved = pm.queryIntentActivities(launcher, 0);
@@ -135,7 +151,10 @@ final class AppCatalog {
                 if (r == null || r.activityInfo == null) continue;
                 String pkg = r.activityInfo.packageName;
                 if (!isValidPackageName(pkg) || isSelfPackage(pkg) || apps.containsKey(pkg)) continue;
-                CharSequence rawLabel = r.loadLabel(pm);
+                CharSequence rawLabel = null;
+                try {
+                    rawLabel = r.loadLabel(pm);
+                } catch (Throwable ignored) { }
                 String label = String.valueOf(rawLabel == null ? pkg : rawLabel)
                         .replace('\t', ' ').replace('\n', ' ').replace('\r', ' ');
                 apps.put(pkg, label);
@@ -174,8 +193,10 @@ final class AppCatalog {
     /** Whether some listed app has neither a local install nor a stored icon here. */
     static boolean missingIcons(Context context, Collection<String> packages) {
         if (context == null || packages == null || packages.isEmpty()) return false;
-        File dir = new File(context.getFilesDir(), "xnotify_icons");
+        File filesDir = context.getFilesDir();
         PackageManager pm = context.getPackageManager();
+        if (filesDir == null || pm == null) return false;
+        File dir = new File(filesDir, "xnotify_icons");
         for (String pkg : packages) {
             if (!isValidPackageName(pkg)) continue;
             if (new File(dir, pkg + ".webp").isFile()) continue;
@@ -221,7 +242,9 @@ final class AppCatalog {
 
         synchronized (FILE_LOCK) {
             if (header.id.equals(LAST_COMPLETED_ID.get(prefix))) return null;
-            File dir = new File(context.getFilesDir(), "xnotify_parts");
+            File filesDir = context.getFilesDir();
+            if (filesDir == null) return null;
+            File dir = new File(filesDir, "xnotify_parts");
             dir.mkdirs();
             long dayAgo = System.currentTimeMillis() - 24 * 60 * 60 * 1000L;
             prunePartsDir(dir, dayAgo);
@@ -321,6 +344,7 @@ final class AppCatalog {
     static String buildIcons(Context context, Collection<String> packages) {
         if (context == null || packages == null || packages.isEmpty()) return "";
         PackageManager pm = context.getPackageManager();
+        if (pm == null) return "";
         StringBuilder out = new StringBuilder();
         Bitmap reusable = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(reusable);
@@ -346,7 +370,7 @@ final class AppCatalog {
                                 .append(Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP))
                                 .append('\n');
                     }
-                } catch (Exception ignored) { }
+                } catch (Throwable ignored) { }
             }
         } finally {
             reusable.recycle();
@@ -386,27 +410,52 @@ final class AppCatalog {
         }
         if (entries.isEmpty()) return 0;
 
+        // Decode and validate icon bounds outside FILE_LOCK so UI reads never stall on CPU decode.
+        Map<String, byte[]> validated = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : entries.entrySet()) {
+            try {
+                byte[] raw = Base64.decode(e.getValue(), Base64.NO_WRAP);
+                if (raw == null || raw.length == 0 || raw.length > MAX_ICON_BYTES) continue;
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
+                if (!isValidIconBounds(opts.outWidth, opts.outHeight)) continue;
+                validated.put(e.getKey(), raw);
+            } catch (Exception ignored) { }
+        }
+        if (validated.isEmpty()) return 0;
+
         int saved = 0;
+        Set<String> updatedPkgs = new HashSet<>(validated.size());
         synchronized (FILE_LOCK) {
-            File dir = new File(context.getFilesDir(), "xnotify_icons");
+            File filesDir = context.getFilesDir();
+            if (filesDir == null) return 0;
+            File dir = new File(filesDir, "xnotify_icons");
             dir.mkdirs();
-            for (Map.Entry<String, String> e : entries.entrySet()) {
+            for (Map.Entry<String, byte[]> e : validated.entrySet()) {
                 String pkg = e.getKey();
-                try {
-                    byte[] raw = Base64.decode(e.getValue(), Base64.NO_WRAP);
-                    if (raw == null || raw.length == 0 || raw.length > MAX_ICON_BYTES) continue;
-                    BitmapFactory.Options opts = new BitmapFactory.Options();
-                    opts.inJustDecodeBounds = true;
-                    BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
-                    if (!isValidIconBounds(opts.outWidth, opts.outHeight)) continue;
-                    if (writeAtomically(new File(dir, pkg + ".webp"), raw)) {
-                        evictPackage(pkg);
-                        saved++;
-                    }
-                } catch (Exception ignored) { }
+                // Replaceable cached thumbnails use atomic rename without per-file fsync storms.
+                if (writeAtomically(new File(dir, pkg + ".webp"), e.getValue(), false)) {
+                    updatedPkgs.add(pkg);
+                    saved++;
+                }
             }
         }
+        if (!updatedPkgs.isEmpty()) {
+            evictPackages(updatedPkgs);
+        }
         return saved;
+    }
+
+    /** Fast non-blocking lookup from in-memory IconCache only; returns null on cache miss. */
+    static Drawable cachedIcon(Context context, String pkg, int px) {
+        if (context == null || !iconCacheInitialized || !isValidPackageName(pkg) || px <= 0) return null;
+        int size = Math.min(px, MAX_ICON_PX);
+        Bitmap cached = IconCache.INSTANCE.get(pkg + "@" + size);
+        if (cached != null && !cached.isRecycled()) {
+            return new BitmapDrawable(context.getResources(), cached);
+        }
+        return null;
     }
 
     /** The app's icon (this device's own when installed, else the phone's), drawn at {@code px} pixels. */
@@ -424,20 +473,32 @@ final class AppCatalog {
         Bitmap decoded = null;
         boolean localDrawable = false;
         try {
-            source = context.getPackageManager().getApplicationIcon(pkg);
-            localDrawable = source != null;
-        } catch (PackageManager.NameNotFoundException ignored) { }
+            PackageManager pm = context.getPackageManager();
+            if (pm != null) {
+                source = pm.getApplicationIcon(pkg);
+                localDrawable = source != null;
+            }
+        } catch (Throwable ignored) { }
         if (source == null) {
-            File f = new File(new File(context.getFilesDir(), "xnotify_icons"), pkg + ".webp");
+            File filesDir = context.getFilesDir();
+            if (filesDir == null) return null;
+            File f = new File(new File(filesDir, "xnotify_icons"), pkg + ".webp");
             if (f.isFile() && f.length() > 0 && f.length() <= MAX_ICON_BYTES) {
-                BitmapFactory.Options opts = new BitmapFactory.Options();
-                opts.inJustDecodeBounds = true;
-                BitmapFactory.decodeFile(f.getPath(), opts);
-                if (isValidIconBounds(opts.outWidth, opts.outHeight)) {
-                    decoded = BitmapFactory.decodeFile(f.getPath());
-                }
+                try {
+                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                    opts.inJustDecodeBounds = true;
+                    BitmapFactory.decodeFile(f.getPath(), opts);
+                    if (isValidIconBounds(opts.outWidth, opts.outHeight)) {
+                        decoded = BitmapFactory.decodeFile(f.getPath());
+                    }
+                } catch (Throwable ignored) { }
             }
             if (decoded == null) return null;
+            if (decoded.getWidth() == size && decoded.getHeight() == size) {
+                decoded.setDensity(context.getResources().getDisplayMetrics().densityDpi);
+                IconCache.INSTANCE.put(cacheKey, decoded);
+                return new BitmapDrawable(context.getResources(), decoded);
+            }
             source = new BitmapDrawable(context.getResources(), decoded);
         }
 
@@ -476,9 +537,10 @@ final class AppCatalog {
             Map<String, String> loaded = new HashMap<>();
             File dir = context.getFilesDir();
             File[] lists = dir == null ? null : dir.listFiles((d, n) ->
-                    n.startsWith(FILE_PREFIX) && !n.startsWith(ICONS_FOR_PREFIX));
+                    n.startsWith(FILE_PREFIX) && !n.startsWith(ICONS_FOR_PREFIX) && !n.startsWith(SENT_FOR_PREFIX));
             if (lists != null) {
                 for (File f : lists) {
+                    if (!f.isFile() || f.length() > MAX_CATALOG_BYTES) continue;
                     try {
                         String raw = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
                         loaded.putAll(parse(raw));
@@ -505,35 +567,44 @@ final class AppCatalog {
     }
 
     private static void saveLocked(Context context, String deviceId, String payload) {
+        File target = file(context, deviceId);
+        if (target == null) return;
         String clean = stripIconLines(payload);
-        writeAtomically(file(context, deviceId), clean.getBytes(StandardCharsets.UTF_8));
+        writeAtomically(target, clean.getBytes(StandardCharsets.UTF_8));
         storedLabels = null;
     }
 
     private static String loadLocked(Context context, String deviceId) {
         try {
             File f = file(context, deviceId);
-            return f.isFile() ? new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8) : null;
+            if (f == null || !f.isFile() || f.length() > MAX_CATALOG_BYTES) return null;
+            return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
         } catch (Exception e) {
             return null;
         }
     }
 
-    private static void evictPackage(String pkg) {
-        if (!iconCacheInitialized) return;
-        String prefix = pkg + "@";
+    private static void evictPackages(Set<String> pkgs) {
+        if (!iconCacheInitialized || pkgs == null || pkgs.isEmpty()) return;
         for (String key : IconCache.INSTANCE.snapshot().keySet()) {
-            if (key.startsWith(prefix)) IconCache.INSTANCE.remove(key);
+            int at = key.indexOf('@');
+            if (at > 0 && pkgs.contains(key.substring(0, at))) {
+                IconCache.INSTANCE.remove(key);
+            }
         }
     }
 
     private static boolean writeAtomically(File target, byte[] data) {
+        return writeAtomically(target, data, true);
+    }
+
+    private static boolean writeAtomically(File target, byte[] data, boolean sync) {
         File parent = target.getParentFile();
         if (parent != null && !parent.isDirectory()) parent.mkdirs();
         File tmp = new File(parent, target.getName() + "." + android.os.Process.myPid() + "." + System.nanoTime() + ".tmp");
         try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(data);
-            out.getFD().sync();
+            if (sync) out.getFD().sync();
         } catch (IOException e) {
             tmp.delete();
             return false;
@@ -553,7 +624,8 @@ final class AppCatalog {
     }
 
     private static File file(Context context, String deviceId) {
-        return new File(context.getFilesDir(), FILE_PREFIX + sanitizeId(deviceId));
+        File filesDir = context.getFilesDir();
+        return filesDir == null ? null : new File(filesDir, FILE_PREFIX + sanitizeId(deviceId));
     }
 
     private AppCatalog() { }

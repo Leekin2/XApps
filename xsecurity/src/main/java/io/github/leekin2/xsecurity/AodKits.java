@@ -1,13 +1,19 @@
 package io.github.leekin2.xsecurity;
 
 import android.app.AlarmManager;
-import android.bluetooth.BluetoothAdapter;
-import android.bluetooth.BluetoothDevice;
 import android.content.ContentUris;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.database.Cursor;
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.BatteryManager;
@@ -22,94 +28,137 @@ import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.lang.ref.WeakReference;
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Glass kits on the always-on display, as in kashi's HyperOS AOD mod: date and the next event,
- * alarm, battery, weather, steps and earbuds. A kit without data stays hidden. Data is read off
- * the main thread once per clock update. Written anew.
+ * Glass kits on the always-on display: date and the next event, alarm, battery, weather, steps
+ * and earbuds. Uses clean Canvas vector glyphs (no emojis) and shares LockKits' multi-provider
+ * readers for Mi Fitness steps, HyperOS Weather, and Bluetooth earbuds metadata.
  */
 final class AodKits {
-    private static final IntentFilter BATTERY_FILTER = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+    static final int ICON_DATE = 1;
+    static final int ICON_ALARM = 2;
+    static final int ICON_BATTERY = 3;
+    static final int ICON_WEATHER = 4;
+    static final int ICON_STEPS = 5;
+    static final int ICON_BUDS = 6;
+
+    private static volatile IntentFilter batteryFilter;
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "XAod-Kits");
         t.setDaemon(true);
         return t;
     });
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static volatile Handler mainHandler;
     private static final AtomicInteger GENERATION = new AtomicInteger();
+    private static volatile Runnable pendingStepRetry;
 
-    private static volatile Method btIsConnected;
-    private static volatile Method btGetBatteryLevel;
-    private static volatile boolean btReflectionFailed;
+    private static IntentFilter batteryFilter() {
+        IntentFilter f = batteryFilter;
+        if (f == null) { f = new IntentFilter(Intent.ACTION_BATTERY_CHANGED); batteryFilter = f; }
+        return f;
+    }
+
+    private static Handler mainHandler() {
+        Handler h = mainHandler;
+        if (h == null) { h = new Handler(Looper.getMainLooper()); mainHandler = h; }
+        return h;
+    }
 
     private AodKits() { }
 
     static void refresh(Context context, LinearLayout row) {
+        refresh(context, row, null);
+    }
+
+    static void refresh(Context context, LinearLayout row, Runnable onUpdated) {
         if (context == null || row == null) return;
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         WeakReference<LinearLayout> rowRef = new WeakReference<>(row);
         int gen = GENERATION.incrementAndGet();
         WORKER.execute(() -> {
             if (gen != GENERATION.get() || rowRef.get() == null) return;
-            List<String> texts = new ArrayList<>();
-            add(texts, date(app));
-            add(texts, alarm(app));
-            add(texts, battery(app));
-            add(texts, weather(app));
-            add(texts, steps(app));
-            add(texts, buds());
-            MAIN.post(() -> {
+            List<Item> items = new ArrayList<>();
+            add(items, ICON_DATE, date(app));
+            add(items, ICON_ALARM, alarm(app));
+            add(items, ICON_BATTERY, battery(app));
+            add(items, ICON_WEATHER, weather(app));
+            String stepText = steps(app);
+            add(items, ICON_STEPS, stepText);
+            add(items, ICON_BUDS, buds());
+            if (TextUtils.isEmpty(stepText)) {
+                Runnable prev = pendingStepRetry;
+                if (prev != null) LockKits.removeStepUpdateListener(prev);
+                final Runnable[] retryHolder = new Runnable[1];
+                retryHolder[0] = () -> {
+                    LockKits.removeStepUpdateListener(retryHolder[0]);
+                    if (pendingStepRetry == retryHolder[0]) pendingStepRetry = null;
+                    LinearLayout target = rowRef.get();
+                    if (target != null && target.isAttachedToWindow()) {
+                        refresh(app, target, onUpdated);
+                    }
+                };
+                pendingStepRetry = retryHolder[0];
+                LockKits.addStepUpdateListener(retryHolder[0]);
+            }
+            mainHandler().post(() -> {
                 LinearLayout target = rowRef.get();
                 if (target == null || !target.isAttachedToWindow() || gen != GENERATION.get()) return;
-                show(target.getContext(), target, texts);
+                show(target.getContext(), target, items);
+                if (onUpdated != null) onUpdated.run();
             });
         });
     }
 
-    private static void add(List<String> list, String text) {
-        if (!TextUtils.isEmpty(text)) list.add(text);
+    private static void add(List<Item> list, int icon, String text) {
+        if (!TextUtils.isEmpty(text)) list.add(new Item(icon, text));
     }
 
-    private static void show(Context context, LinearLayout row, List<String> texts) {
+    private static void show(Context context, LinearLayout row, List<Item> items) {
         row.removeAllViews();
-        if (texts.isEmpty()) {
+        if (items.isEmpty()) {
             row.setVisibility(View.GONE);
             return;
         }
         float dp = context.getResources().getDisplayMetrics().density;
+        int iconSize = Math.max(1, Math.round(13 * dp));
         LinearLayout column = new LinearLayout(context);
         column.setOrientation(LinearLayout.VERTICAL);
         LinearLayout line = null;
         // Three per line keeps them readable; the rest go on a second line.
-        for (int i = 0; i < texts.size(); i++) {
+        for (int i = 0; i < items.size(); i++) {
             if (i % 3 == 0) {
                 line = new LinearLayout(context);
                 line.setOrientation(LinearLayout.HORIZONTAL);
                 line.setGravity(Gravity.CENTER);
                 column.addView(line);
             }
+            Item item = items.get(i);
             TextView kit = new TextView(context);
-            kit.setText(texts.get(i));
+            kit.setText(item.text);
             kit.setTextColor(0xE6FFFFFF);
             kit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            kit.setGravity(Gravity.CENTER_VERTICAL);
             kit.setSingleLine(true);
             kit.setEllipsize(TextUtils.TruncateAt.END);
             kit.setMaxWidth((int) (150 * dp));
-            kit.setPadding((int) (12 * dp), (int) (6 * dp), (int) (12 * dp), (int) (6 * dp));
+            kit.setPadding((int) (10 * dp), (int) (6 * dp), (int) (12 * dp), (int) (6 * dp));
+            GlyphDrawable icon = new GlyphDrawable(item.icon, dp, 0xE6FFFFFF);
+            icon.setBounds(0, 0, iconSize, iconSize);
+            kit.setCompoundDrawables(icon, null, null, null);
+            kit.setCompoundDrawablePadding(Math.round(5 * dp));
             GradientDrawable glass = new GradientDrawable();
             glass.setColor(0x1FFFFFFF);
             glass.setStroke((int) Math.max(1, dp), 0x26FFFFFF);
             glass.setCornerRadius(16 * dp);
             kit.setBackground(glass);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             lp.setMargins((int) (4 * dp), (int) (3 * dp), (int) (4 * dp), (int) (3 * dp));
             line.addView(kit, lp);
         }
@@ -130,11 +179,11 @@ final class AodKits {
                     CalendarContract.Instances.ALL_DAY + "=0 AND " + CalendarContract.Instances.BEGIN + ">=?",
                     new String[] {String.valueOf(now)}, CalendarContract.Instances.BEGIN + " ASC")) {
                 if (c != null && c.moveToFirst() && !TextUtils.isEmpty(c.getString(0))) {
-                    return "📅 " + day + " · " + c.getString(0) + " " + DateFormat.getTimeFormat(context).format(c.getLong(1));
+                    return day + " · " + c.getString(0) + " " + DateFormat.getTimeFormat(context).format(c.getLong(1));
                 }
             }
         } catch (Throwable ignored) { }
-        return "📅 " + day;
+        return day;
     }
 
     private static String alarm(Context context) {
@@ -145,7 +194,7 @@ final class AodKits {
             if (next == null) return null;
             long delta = next.getTriggerTime() - System.currentTimeMillis();
             if (delta < 0 || delta > 24 * 3_600_000L) return null;
-            return "⏰ " + DateFormat.getTimeFormat(context).format(next.getTriggerTime());
+            return DateFormat.getTimeFormat(context).format(next.getTriggerTime());
         } catch (Throwable ignored) {
             return null;
         }
@@ -153,78 +202,122 @@ final class AodKits {
 
     private static String battery(Context context) {
         try {
-            Intent b = context.registerReceiver(null, BATTERY_FILTER);
-            if (b == null || b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0) return null; // the charging line shows it
+            Intent b = context.registerReceiver(null, batteryFilter());
+            if (b == null || b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0) return null;
             int rawLevel = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
             if (rawLevel < 0) return null;
             int level = Math.max(0, Math.min(100, rawLevel * 100 / Math.max(1, b.getIntExtra(BatteryManager.EXTRA_SCALE, 100))));
-            return "🔋 " + LockKits.percent(level);
+            return LockKits.percent(level);
         } catch (Throwable ignored) {
             return null;
         }
     }
 
-    /** Xiaomi Weather's own provider, which the AOD already reads for sunrise. */
+    /** Multi-provider Xiaomi Weather reader shared with LockKits. */
     private static String weather(Context context) {
-        try (Cursor c = context.getContentResolver().query(Uri.parse("content://weather/weather"), null, null, null, null)) {
-            if (c == null || !c.moveToFirst()) return null;
-            String temp = column(c, "temperature");
-            String desc = column(c, "description");
-            if (TextUtils.isEmpty(temp)) return null;
-            // Xiaomi Weather writes "8℃" with the single ℃ sign; shown as "8°" like the lock screen.
-            temp = temp.replace("℃", "°").replace("℉", "°F").trim();
-            if (!temp.contains("°")) temp = temp + "°";
-            return "🌤 " + temp + (TextUtils.isEmpty(desc) ? "" : " " + desc);
-        } catch (Throwable t) {
-            return null;
-        }
+        LockKits.Weather w = LockKits.Weather.read(context);
+        if (w == null || TextUtils.isEmpty(w.temp)) return null;
+        return TextUtils.isEmpty(w.description) ? w.temp : w.temp + " " + w.description;
     }
 
-    private static String column(Cursor c, String name) {
-        int i = c.getColumnIndex(name);
-        return i < 0 ? null : c.getString(i);
-    }
-
-    /** Mi Fitness steps, the provider the AOD's own step style uses. */
+    /** Mi Fitness steps with HyperOS system StepProvider fallback. */
     private static String steps(Context context) {
-        try (Cursor c = context.getContentResolver().query(Uri.parse("content://com.mi.health.provider.main/widget/steps/simple"),
-                new String[] {"content"}, null, null, null)) {
-            if (c == null || !c.moveToFirst()) return null;
-            String value = c.getString(0);
-            return TextUtils.isEmpty(value) ? null : "👣 " + value;
-        } catch (Throwable t) {
-            return null;
+        String value = LockKits.steps(context);
+        return TextUtils.isEmpty(value) ? null : value;
+    }
+
+    /** Battery of connected earbuds (Fast Pair metadata + HFP level). */
+    private static String buds() {
+        int level = LockKits.readBudsBattery();
+        return level >= 0 ? LockKits.percent(level) : null;
+    }
+
+    private static final class Item {
+        final int icon;
+        final String text;
+
+        Item(int icon, String text) {
+            this.icon = icon;
+            this.text = text;
         }
     }
 
-    /** Battery of connected earbuds (Android reports it for most Bluetooth headsets). */
-    private static String buds() {
-        if (btReflectionFailed) return null;
-        try {
-            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
-            if (adapter == null || !adapter.isEnabled()) return null;
-            Method connected = btIsConnected;
-            Method level = btGetBatteryLevel;
-            if (connected == null || level == null) {
-                connected = BluetoothDevice.class.getMethod("isConnected");
-                level = BluetoothDevice.class.getMethod("getBatteryLevel");
-                connected.setAccessible(true);
-                level.setAccessible(true);
-                btIsConnected = connected;
-                btGetBatteryLevel = level;
+    /** Clean line-vector drawable glyphs for AOD kit chips (zero emoji characters). */
+    private static final class GlyphDrawable extends Drawable {
+        private final int icon;
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
+        private final Path path = new Path();
+
+        GlyphDrawable(int icon, float dp, int color) {
+            this.icon = icon;
+            stroke.setColor(color);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeWidth(Math.max(1f, 1.25f * dp));
+            stroke.setStrokeCap(Paint.Cap.ROUND);
+            stroke.setStrokeJoin(Paint.Join.ROUND);
+            fill.setColor(color);
+            fill.setStyle(Paint.Style.FILL);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.isEmpty()) return;
+            float cx = b.exactCenterX();
+            float cy = b.exactCenterY();
+            float r = Math.min(b.width(), b.height()) * 0.42f;
+            switch (icon) {
+                case ICON_DATE:
+                    rect.set(cx - r * 0.9f, cy - r * 0.7f, cx + r * 0.9f, cy + r * 0.9f);
+                    canvas.drawRoundRect(rect, r * 0.25f, r * 0.25f, stroke);
+                    canvas.drawLine(cx - r * 0.9f, cy - r * 0.2f, cx + r * 0.9f, cy - r * 0.2f, stroke);
+                    canvas.drawLine(cx - r * 0.4f, cy - r, cx - r * 0.4f, cy - r * 0.5f, stroke);
+                    canvas.drawLine(cx + r * 0.4f, cy - r, cx + r * 0.4f, cy - r * 0.5f, stroke);
+                    break;
+                case ICON_ALARM:
+                    canvas.drawCircle(cx, cy + r * 0.05f, r * 0.85f, stroke);
+                    canvas.drawLine(cx, cy + r * 0.05f, cx, cy - r * 0.45f, stroke);
+                    canvas.drawLine(cx, cy + r * 0.05f, cx + r * 0.4f, cy + r * 0.05f, stroke);
+                    canvas.drawLine(cx - r * 0.85f, cy - r * 0.85f, cx - r * 0.35f, cy - r * 1.1f, stroke);
+                    canvas.drawLine(cx + r * 0.85f, cy - r * 0.85f, cx + r * 0.35f, cy - r * 1.1f, stroke);
+                    break;
+                case ICON_BATTERY:
+                    rect.set(cx - r * 0.55f, cy - r * 0.85f, cx + r * 0.55f, cy + r * 0.95f);
+                    canvas.drawRoundRect(rect, r * 0.22f, r * 0.22f, stroke);
+                    canvas.drawLine(cx - r * 0.22f, cy - r * 1.05f, cx + r * 0.22f, cy - r * 1.05f, stroke);
+                    canvas.drawRect(cx - r * 0.3f, cy - r * 0.2f, cx + r * 0.3f, cy + r * 0.65f, fill);
+                    break;
+                case ICON_WEATHER:
+                    canvas.drawCircle(cx - r * 0.25f, cy - r * 0.25f, r * 0.45f, stroke);
+                    rect.set(cx - r * 0.45f, cy - r * 0.05f, cx + r * 0.95f, cy + r * 0.9f);
+                    canvas.drawArc(rect, 180, 180, false, stroke);
+                    canvas.drawLine(cx - r * 0.45f, cy + r * 0.9f, cx + r * 0.95f, cy + r * 0.9f, stroke);
+                    break;
+                case ICON_STEPS:
+                    path.rewind();
+                    path.moveTo(cx - r * 0.9f, cy + r * 0.65f);
+                    path.lineTo(cx - r * 0.9f, cy - r * 0.55f);
+                    path.lineTo(cx - r * 0.15f, cy - r * 0.55f);
+                    path.quadTo(cx + r * 0.05f, cy + r * 0.15f, cx + r * 0.95f, cy + r * 0.3f);
+                    path.lineTo(cx + r * 0.95f, cy + r * 0.65f);
+                    path.close();
+                    canvas.drawPath(path, stroke);
+                    break;
+                case ICON_BUDS:
+                    canvas.drawCircle(cx - r * 0.48f, cy - r * 0.3f, r * 0.38f, stroke);
+                    canvas.drawLine(cx - r * 0.48f, cy + r * 0.08f, cx - r * 0.48f, cy + r * 0.85f, stroke);
+                    canvas.drawCircle(cx + r * 0.48f, cy - r * 0.3f, r * 0.38f, stroke);
+                    canvas.drawLine(cx + r * 0.48f, cy + r * 0.08f, cx + r * 0.48f, cy + r * 0.85f, stroke);
+                    break;
+                default:
+                    break;
             }
-            Set<BluetoothDevice> bonded = adapter.getBondedDevices();
-            if (bonded == null) return null;
-            for (BluetoothDevice d : bonded) {
-                if (d == null || !Boolean.TRUE.equals(connected.invoke(d))) continue;
-                Object batObj = level.invoke(d);
-                if (batObj instanceof Integer && (Integer) batObj >= 0) {
-                    return "🎧 " + LockKits.percent((Integer) batObj);
-                }
-            }
-        } catch (NoSuchMethodException e) {
-            btReflectionFailed = true;
-        } catch (Throwable ignored) { }
-        return null;
+        }
+
+        @Override public void setAlpha(int alpha) { stroke.setAlpha(alpha); fill.setAlpha(alpha); }
+        @Override public void setColorFilter(ColorFilter colorFilter) { stroke.setColorFilter(colorFilter); fill.setColorFilter(colorFilter); }
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
     }
 }

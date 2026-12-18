@@ -25,6 +25,16 @@ public final class XSecurityModule extends XposedModule {
         hooks.info("module loaded in " + process + "; version=" + BuildConfig.VERSION_NAME + "; settings=" + Features.ready());
     }
 
+    private interface HookAction { void run() throws Throwable; }
+
+    private void runIsolated(String name, HookAction action) {
+        try {
+            action.run();
+        } catch (Throwable failure) {
+            hooks.error(name + " failed", failure);
+        }
+    }
+
     @Override
     public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
         String name = param.getPackageName();
@@ -32,51 +42,55 @@ public final class XSecurityModule extends XposedModule {
         ApplicationInfo info = param.getApplicationInfo();
         String sourceDir = info == null ? null : info.sourceDir;
         String dataDir = info == null ? null : info.dataDir;
+        ClassLoader loader = param.getClassLoader();
         if (FlagshipAppHooks.handles(name, process)) {
-            new FlagshipAppHooks(hooks, param.getClassLoader()).install(name);
+            runIsolated("FlagshipAppHooks(" + name + ")", () -> new FlagshipAppHooks(hooks, loader).install(name, sourceDir, dataDir));
         }
         if (SECURITY.equals(name)) {
-            new SecurityHooks(hooks, this, param.getClassLoader()).install(sourceDir, dataDir, process);
+            runIsolated("SecurityHooks", () -> new SecurityHooks(hooks, this, loader).install(sourceDir, dataDir, process));
         } else if (POWERKEEPER.equals(name) && (process == null || process.equals(POWERKEEPER))) {
             // Only the main process sets the refresh rate.
-            new PowerKeeperHooks(hooks, param.getClassLoader()).install();
+            runIsolated("PowerKeeperHooks", () -> new PowerKeeperHooks(hooks, loader).install());
         } else if (UPDATER.equals(name) && (process == null || process.equals(UPDATER))) {
-            new UpdaterHooks(hooks, param.getClassLoader()).install(sourceDir, dataDir);
+            runIsolated("UpdaterHooks", () -> new UpdaterHooks(hooks, loader).install(sourceDir, dataDir));
         } else if (JOYOSE.equals(name) && (process == null || process.equals(JOYOSE))) {
-            new JoyoseHooks(hooks, param.getClassLoader()).install(sourceDir, dataDir);
+            runIsolated("JoyoseHooks", () -> new JoyoseHooks(hooks, loader).install(sourceDir, dataDir));
         } else if (THEMES.equals(name) && (process == null || process.equals(THEMES))) {
-            new ThemeHooks(hooks, param.getClassLoader(), sourceDir, dataDir).install();
+            runIsolated("ThemeHooks", () -> new ThemeHooks(hooks, loader, sourceDir, dataDir).install());
         } else if (GUARD.equals(name) && (process == null || process.equals(GUARD))) {
-            new GuardHooks(hooks, param.getClassLoader()).install(sourceDir, dataDir);
+            runIsolated("GuardHooks", () -> new GuardHooks(hooks, loader).install(sourceDir, dataDir));
         } else if (SETTINGS.equals(name) && (process == null || process.equals(SETTINGS))) {
-            new DarkModeSearchHooks(hooks, param.getClassLoader()).install();
+            runIsolated("DarkModeSearchHooks", () -> new DarkModeSearchHooks(hooks, loader).install());
+            runIsolated("NetworkAccelerationHooks", () -> new NetworkAccelerationHooks(hooks, loader).install());
+            runIsolated("FlagshipAppHooks.installSettings", () -> new FlagshipAppHooks(hooks, loader).installSettings());
+            runIsolated("NightEyeProtectionHooks.installSettings", () -> NightEyeProtectionHooks.installSettings(hooks, loader));
         } else if (SYSTEM_UI.equals(name) && (process == null || process.equals(SYSTEM_UI))) {
-            new LockscreenPinHooks(hooks, param.getClassLoader()).install();
-            new ExtendUnlockHooks(hooks, param.getClassLoader()).install();
-            new ClockSecondsHooks(hooks, param.getClassLoader()).install();
-            new ImsIconHooks(hooks, param.getClassLoader()).install();
+            runIsolated("LockscreenPinHooks", () -> new LockscreenPinHooks(hooks, loader).install());
+            runIsolated("ExtendUnlockHooks", () -> new ExtendUnlockHooks(hooks, loader).install());
+            runIsolated("ClockSecondsHooks", () -> new ClockSecondsHooks(hooks, loader).install());
+            runIsolated("ImsIconHooks", () -> new ImsIconHooks(hooks, loader).install());
+            runIsolated("FlagshipAppHooks.installSystemUi", () -> new FlagshipAppHooks(hooks, loader).installSystemUi());
         } else if (PHONE.equals(name) && (process == null || process.equals(PHONE))) {
-            new PhoneHooks(hooks, param.getClassLoader()).install();
+            runIsolated("PhoneHooks", () -> new PhoneHooks(hooks, loader).install());
         } else if ("com.miui.securityadd".equals(name) && (process == null || process.equals(name))
                 && Features.enabled(Features.GAME_CENTER_ADS_OFF)) {
-            try { GameCenterHooks.install(hooks, param.getClassLoader()); }
-            catch (ReflectiveOperationException | LinkageError failure) {
-                hooks.error("Game Center ad rule unavailable", failure);
-            }
+            runIsolated("GameCenterHooks", () -> GameCenterHooks.install(hooks, loader, sourceDir, dataDir));
         } else if (PrivacyHooks.handles(name)) {
-            new PrivacyHooks(hooks, param.getClassLoader()).install(name, sourceDir, dataDir);
+            runIsolated("PrivacyHooks(" + name + ")", () -> new PrivacyHooks(hooks, loader).install(name, sourceDir, dataDir));
         } else if ("com.xiaomi.finddevice".equals(name) && (process == null || process.equals(name))) {
-            new FindDeviceHooks(hooks, param.getClassLoader()).install(sourceDir, dataDir);
+            runIsolated("FindDeviceHooks", () -> new FindDeviceHooks(hooks, loader).install(sourceDir, dataDir));
         } else if ("com.android.mms".equals(name) && (process == null || process.equals(name))) {
-            new MessageHooks(hooks, param.getClassLoader()).install(sourceDir, dataDir);
+            runIsolated("MessageHooks", () -> new MessageHooks(hooks, loader).install(sourceDir, dataDir));
         } else if ("com.miui.home".equals(name) && (process == null || process.equals(name))) {
-            new HomeHooks(hooks, param.getClassLoader()).install();
+            runIsolated("HomeHooks", () -> new HomeHooks(hooks, loader).install());
         } else if ("com.miui.screenshot".equals(name)) {
-            new ScreenshotHooks(hooks, param.getClassLoader()).install();
+            runIsolated("ScreenshotHooks", () -> new ScreenshotHooks(hooks, loader).install());
+        } else if ("com.miui.backup".equals(name) && (process == null || process.equals(name))) {
+            runIsolated("BackupSearchHooks", () -> new BackupSearchHooks(hooks, loader).install());
         } else if (Features.enabled(Features.ENHANCED_KEYBOARD)
                 && EnhancedKeyboardHooks.isCandidateIme(name)
                 && (process == null || process.equals(name))) {
-            new EnhancedKeyboardHooks(hooks).installIme(name, param.getClassLoader());
+            runIsolated("EnhancedKeyboardHooks(" + name + ")", () -> new EnhancedKeyboardHooks(hooks).installIme(name, loader));
         }
     }
 
@@ -89,25 +103,31 @@ public final class XSecurityModule extends XposedModule {
             return;
         }
         hooks.info("system_server: settings ready");
-        new CorePatchHooks(hooks, param.getClassLoader()).install();
-        new DisplayPolicyHooks(hooks, param.getClassLoader()).install();
-        new DarkModeHooks(hooks, param.getClassLoader()).install();
-        new AppStoreHooks(hooks, param.getClassLoader()).install();
-        new ClipboardHooks(hooks, param.getClassLoader()).install();
+        ClassLoader loader = param.getClassLoader();
+        runIsolated("CorePatchHooks", () -> new CorePatchHooks(hooks, loader).install());
+        runIsolated("DisplayPolicyHooks", () -> new DisplayPolicyHooks(hooks, loader).install());
+        runIsolated("DarkModeHooks", () -> new DarkModeHooks(hooks, loader).install());
+        runIsolated("NightEyeProtectionHooks.installSystemServer", () -> NightEyeProtectionHooks.installSystemServer(hooks, loader));
+        runIsolated("AppStoreHooks", () -> new AppStoreHooks(hooks, loader).install());
+        runIsolated("ClipboardHooks", () -> new ClipboardHooks(hooks, loader).install());
+        runIsolated("StepPermissionHooks", () -> new StepPermissionHooks(hooks, loader).install());
+        if (Features.enabled(Features.HOME_SEARCH_GOOGLE)) {
+            runIsolated("HomeHooks.installSystemServer", () -> HomeHooks.installSystemServer(hooks, loader));
+        }
         if (Features.enabled(Features.THEME_FIX_RESET)) {
-            new FixThemeResetHooks(hooks, param.getClassLoader()).install();
+            runIsolated("FixThemeResetHooks", () -> new FixThemeResetHooks(hooks, loader).install());
         }
         if (Features.enabled(Features.FLAG_SECURE)) {
-            new FlagSecureHooks(hooks, param.getClassLoader()).install();
+            runIsolated("FlagSecureHooks", () -> new FlagSecureHooks(hooks, loader).install());
         }
         if (Features.enabled(Features.FREEFORM_MOTION_CUES)) {
-            new FreeformMotionCuesHooks(hooks, param.getClassLoader()).install();
+            runIsolated("FreeformMotionCuesHooks", () -> new FreeformMotionCuesHooks(hooks, loader).install());
         }
         if (Features.enabled(Features.VOLUME_SAFETY_OFF)) {
-            new VolumeSafetyHooks(hooks, param.getClassLoader()).install();
+            runIsolated("VolumeSafetyHooks", () -> new VolumeSafetyHooks(hooks, loader).install());
         }
         if (Features.enabled(Features.NOTIFY_SHORT_VIBRATION)) {
-            new NotificationVibrationHooks(hooks, param.getClassLoader()).install();
+            runIsolated("NotificationVibrationHooks", () -> new NotificationVibrationHooks(hooks, loader).install());
         }
         // The enhanced keyboard's system_server rule (AppsFilterUtils.canQueryViaComponents) is
         // not installed: it ran reflection on one of system_server's hottest paths.

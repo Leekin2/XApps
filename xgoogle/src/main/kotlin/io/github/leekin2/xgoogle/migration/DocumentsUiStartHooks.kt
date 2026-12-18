@@ -3,7 +3,8 @@ package io.github.leekin2.xgoogle.migration
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
-import io.github.leekin2.xgoogle.FeatureConfig
+import android.os.Binder
+import android.os.Process
 import io.github.leekin2.xgoogle.FeaturePolicy
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.installedHooks
 import io.github.leekin2.xgoogle.migration.AssistantRuntime.log
@@ -38,6 +39,19 @@ internal object DocumentsUiStartHooks {
         "com.android.documentsui",
     )
     private val ALLOWED_STARTER_CALLERS = GOOGLE_CALLERS + DOCUMENTS_UI_PACKAGES
+    private val DOCUMENT_ACTIONS = setOf(
+        Intent.ACTION_OPEN_DOCUMENT,
+        Intent.ACTION_GET_CONTENT,
+        Intent.ACTION_CREATE_DOCUMENT,
+        Intent.ACTION_OPEN_DOCUMENT_TREE,
+    )
+
+    private fun isEnabled(): Boolean =
+        LspConfig.isEnabled(FeaturePolicy.GMS) ||
+            LspConfig.isEnabled(FeaturePolicy.NAVIGATION) ||
+            LspConfig.isEnabled(FeaturePolicy.POWER_KEY) ||
+            LspConfig.isEnabled(FeaturePolicy.HEY_GOOGLE) ||
+            LspConfig.isEnabled(FeaturePolicy.LENS)
 
     fun install(loader: ClassLoader) {
         hookBackgroundActivityStart(loader)
@@ -53,9 +67,9 @@ internal object DocumentsUiStartHooks {
         if (!installedHooks.add(key)) return
         runCatching {
             val allowVerdict = runCatching {
-                verdictClass.getDeclaredField("ALLOW_PRIVILEGED").apply { isAccessible = true }.get(null)
+                XposedHelpers.findField(verdictClass, "ALLOW_PRIVILEGED").get(null)
             }.getOrNull() ?: runCatching {
-                verdictClass.getDeclaredField("ALLOW_BY_DEFAULT").apply { isAccessible = true }.get(null)
+                XposedHelpers.findField(verdictClass, "ALLOW_BY_DEFAULT").get(null)
             }.getOrNull()
             checkNotNull(allowVerdict) { "$BAL_VERDICT.ALLOW_PRIVILEGED/ALLOW_BY_DEFAULT was not found" }
             val targets = controllerClass.declaredMethods.filter { method ->
@@ -75,12 +89,17 @@ internal object DocumentsUiStartHooks {
                     val intentIndex = method.parameterTypes.indexOfFirst { it == Intent::class.java }
                     XposedBridge.hookMethod(method, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
-                            if (!FeatureConfig.enabled(FeaturePolicy.GOOGLE_ENTRY)) return
+                            if (!isEnabled()) return
                             val callingPackage = param.args.getOrNull(callingPackageIndex) as? String ?: return
                             if (callingPackage !in ALLOWED_STARTER_CALLERS) return
                             val intent = param.args.getOrNull(intentIndex) as? Intent ?: return
-                            val targetPackage = intent.component?.packageName ?: intent.`package` ?: return
-                            if (targetPackage !in DOCUMENTS_UI_PACKAGES) return
+                            val targetPackage = intent.component?.packageName ?: intent.`package`
+                            val allowedTarget = if (targetPackage != null) {
+                                targetPackage in DOCUMENTS_UI_PACKAGES
+                            } else {
+                                intent.action in DOCUMENT_ACTIONS
+                            }
+                            if (!allowedTarget) return
                             param.result = allowVerdict
                         }
                     })
@@ -112,7 +131,7 @@ internal object DocumentsUiStartHooks {
                     val activityInfoIndex = method.parameterTypes.indexOfFirst { it == ActivityInfo::class.java }
                     XposedBridge.hookMethod(method, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
-                            if (!FeatureConfig.enabled(FeaturePolicy.GOOGLE_ENTRY)) return
+                            if (!isEnabled()) return
                             val callingPackage = param.args.getOrNull(callingPackageIndex) as? String ?: return
                             if (callingPackage !in ALLOWED_STARTER_CALLERS) return
                             val targetInfo = param.args.getOrNull(activityInfoIndex) as? ActivityInfo ?: return
@@ -151,7 +170,7 @@ internal object DocumentsUiStartHooks {
                     val callingPackageIndex = method.parameterTypes.indexOfFirst { it == String::class.java }
                     XposedBridge.hookMethod(method, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
-                            if (!FeatureConfig.enabled(FeaturePolicy.GOOGLE_ENTRY)) return
+                            if (!isEnabled()) return
                             val callingPackage = param.args.getOrNull(callingPackageIndex) as? String ?: return
                             if (callingPackage !in GOOGLE_CALLERS) return
                             val intent = param.args.getOrNull(intentIndex) as? Intent ?: return
@@ -178,7 +197,7 @@ internal object DocumentsUiStartHooks {
         val key = "documentsui:greeze_aurogon@${System.identityHashCode(immobulusClass.classLoader)}"
         if (!installedHooks.add(key)) return
         runCatching {
-            val pkgNameField = appInfoClass.getDeclaredField("mPackageName").apply { isAccessible = true }
+            val pkgNameField = XposedHelpers.findField(appInfoClass, "mPackageName")
             val targets = immobulusClass.declaredMethods.filter { method ->
                 method.name == "checkCondition" &&
                     !Modifier.isAbstract(method.modifiers) &&
@@ -194,7 +213,7 @@ internal object DocumentsUiStartHooks {
                 targets.forEach { method ->
                     XposedBridge.hookMethod(method, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
-                            if (!FeatureConfig.enabled(FeaturePolicy.GOOGLE_ENTRY)) return
+                            if (!isEnabled()) return
                             val app = param.args.firstOrNull() ?: return
                             val pkg = runCatching { pkgNameField.get(app) as? String }.getOrNull() ?: return
                             if (pkg in ALLOWED_STARTER_CALLERS) {
@@ -236,22 +255,22 @@ internal object DocumentsUiStartHooks {
                 return
             }
             val cannotFreeze = runCatching {
-                policyClass.getDeclaredField("CANNOT_FREEZE").apply { isAccessible = true }.getInt(null)
-            }.getOrDefault(0)
+                XposedHelpers.findField(policyClass, "CANNOT_FREEZE").getInt(null)
+            }.getOrNull()
             val whiteReason = runCatching {
                 XposedHelpers.findClassIfExists(GREEZE_REASON, loader)
-                    ?.getDeclaredField("WHITE_APP")
-                    ?.apply { isAccessible = true }
-                    ?.get(null) as? String
+                    ?.let { XposedHelpers.findField(it, "WHITE_APP").get(null) as? String }
             }.getOrNull() ?: DEFAULT_WHITE_REASON
             val modeField = runCatching {
-                policyClass.getDeclaredField("mMode").apply { isAccessible = true }
+                XposedHelpers.findField(policyClass, "mMode")
             }.getOrNull()
             val ctxField = runCatching {
-                policyClass.getDeclaredField("mCtx").apply { isAccessible = true }
+                XposedHelpers.findField(policyClass, "mCtx")
             }.getOrNull()
             XposedBridge.atomic {
-                hookPolicyMakerMethod(isAllowFreezeMethods, modeField, ctxField, cannotFreeze)
+                if (cannotFreeze != null) {
+                    hookPolicyMakerMethod(isAllowFreezeMethods, modeField, ctxField, cannotFreeze)
+                }
                 hookPolicyMakerMethod(preCheckMethods, modeField, ctxField, whiteReason)
             }
             log("Exempted Google/Gemini/DocumentsUI from Greeze PolicyMaker freezing")
@@ -270,7 +289,7 @@ internal object DocumentsUiStartHooks {
         if (methods.isEmpty()) return
         val hook = object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
-                if (!FeatureConfig.enabled(FeaturePolicy.GOOGLE_ENTRY)) return
+                if (!isEnabled()) return
                 val uid = param.args.firstOrNull() as? Int ?: return
                 if (isExemptGreezeUid(param.thisObject, uid, modeField, ctxField)) {
                     param.result = exemptResult
@@ -289,6 +308,8 @@ internal object DocumentsUiStartHooks {
         ctxField: Field?,
     ): Boolean {
         if (policyMaker == null || uid <= 0) return false
+        val appId = uid % 100_000
+        if (appId < Process.FIRST_APPLICATION_UID || appId > Process.LAST_APPLICATION_UID) return false
         val pkgName = runCatching {
             val mode = modeField?.get(policyMaker) ?: return@runCatching null
             val service = XposedHelpers.callMethod(mode, "getService") ?: return@runCatching null
@@ -298,7 +319,12 @@ internal object DocumentsUiStartHooks {
             return pkgName in ALLOWED_STARTER_CALLERS
         }
         val context = runCatching { ctxField?.get(policyMaker) as? Context }.getOrNull() ?: return false
-        val packages = runCatching { context.packageManager?.getPackagesForUid(uid) }.getOrNull() ?: return false
+        val token = Binder.clearCallingIdentity()
+        val packages = try {
+            runCatching { context.packageManager?.getPackagesForUid(uid) }.getOrNull()
+        } finally {
+            Binder.restoreCallingIdentity(token)
+        } ?: return false
         return packages.any { it in ALLOWED_STARTER_CALLERS }
     }
 }

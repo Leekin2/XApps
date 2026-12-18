@@ -4,11 +4,16 @@ import java.lang.reflect.Method;
 
 final class SignalModelHooks {
     private static final String SIGNAL_OPS_PROP = "ro.xapps.hotword_signal_ops";
+    private static volatile Method sysPropGet;
 
     private static boolean adspRequiresSignalOps() {
         try {
-            Class<?> props = Class.forName("android.os.SystemProperties");
-            Method get = props.getMethod("get", String.class, String.class);
+            Method get = sysPropGet;
+            if (get == null) {
+                Class<?> props = Class.forName("android.os.SystemProperties");
+                get = props.getMethod("get", String.class, String.class);
+                sysPropGet = get;
+            }
             return "1".equals(get.invoke(null, SIGNAL_OPS_PROP, ""));
         } catch (Throwable ignored) {
             return false;

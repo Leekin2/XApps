@@ -1,7 +1,6 @@
 package io.github.leekin2.xgoogle.migration
 
 import android.content.Intent
-import io.github.leekin2.xgoogle.FeatureConfig
 import io.github.leekin2.xgoogle.FeaturePolicy
 import io.github.leekin2.xgoogle.migration.compat.ModernHookBridge as XposedBridge
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook as XC_MethodHook
@@ -18,11 +17,17 @@ import io.github.leekin2.xgoogle.migration.AssistantRuntime.log
 internal object QuickShareTileHooks {
     private const val SPEC = "custom(com.google.android.gms/.nearby.sharing.SharingTileService)"
     private const val PLUGIN = "miui.systemui.plugin"
+    private const val TILE_QUERY_COMPANION = "miui.systemui.controlcenter.qs.customize.TileQueryHelper\$Companion"
+    private const val PLUGIN_INJECTOR = "com.miui.systemui.plugin.PluginInstanceInjector"
+    private val PLUGIN_FACTORY_DEOPT_CALLERS = setOf("createClassLoader", "createPlugin", "createPluginContext")
 
     fun install(loader: ClassLoader) {
         if (!installedHooks.add("quick-share-tile")) return
-        runCatching { hookCreation(loader) }.onFailure { log("Quick Share tile not created on the China ROM", it) }
-        runCatching { hookPluginLoader(loader) }.onFailure { log("Control center plugin loader not found", it) }
+        val creationOk = runCatching { hookCreation(loader) }
+            .onFailure { log("Quick Share tile not created on the China ROM", it) }.isSuccess
+        val pluginOk = runCatching { hookPluginLoader(loader) }
+            .onFailure { log("Control center plugin loader not found", it) }.isSuccess
+        if (!creationOk && !pluginOk) installedHooks.remove("quick-share-tile")
     }
 
     /** The stored tile: create it where HyperOS returns null for it. */
@@ -30,14 +35,15 @@ internal object QuickShareTileHooks {
         val impl = XposedHelpers.findClass("com.android.systemui.qs.pipeline.domain.interactor.CurrentTilesInteractorImpl", loader)
         val tileSpec = XposedHelpers.findClass("com.android.systemui.qs.pipeline.shared.TileSpec", loader)
         val getSpec = tileSpec.getMethod("getSpec")
-        val ext = impl.getDeclaredField("interactorExt").apply { isAccessible = true }
-        val factoryField = ext.type.getDeclaredField("tileFactory").apply { isAccessible = true }
+        val ext = XposedHelpers.findField(impl, "interactorExt")
+        val factoryField = XposedHelpers.findField(ext.type, "tileFactory")
         val createTile = factoryField.type.getMethod("createTile", String::class.java)
-        XposedBridge.hookMethod(impl.getDeclaredMethod("createTileSync", tileSpec), object : XC_MethodHook() {
+        val createTileSync = XposedHelpers.findMethodExact(impl, "createTileSync", arrayOf(tileSpec))
+        XposedBridge.hookMethod(createTileSync, object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 if (param.result != null || param.throwable != null) return
                 val specObj = param.args.firstOrNull() ?: return
-                if (getSpec.invoke(specObj) != SPEC || !FeatureConfig.enabled(FeaturePolicy.GMS)) return
+                if (getSpec.invoke(specObj) != SPEC || !LspConfig.isEnabled(FeaturePolicy.GMS)) return
                 val target = param.thisObject ?: return
                 val extObj = ext.get(target) ?: return
                 val factory = factoryField.get(extObj) ?: return
@@ -50,28 +56,74 @@ internal object QuickShareTileHooks {
     /** SystemUI loads the control center plugin with a class loader of its own, unseen by LSPosed. */
     private fun hookPluginLoader(loader: ClassLoader) {
         val factory = XposedHelpers.findClass("com.android.systemui.shared.plugins.PluginInstance\$PluginFactory", loader)
-        val appInfo = factory.getDeclaredField("pluginAppInfo").apply { isAccessible = true }
-        XposedBridge.hookMethod(factory.getDeclaredMethod("createClassLoader"), object : XC_MethodHook() {
+        val appInfo = runCatching { XposedHelpers.findField(factory, "pluginAppInfo") }.getOrNull()
+            ?: runCatching { XposedHelpers.findField(factory, "mAppInfo") }.getOrNull()
+        val createLoader = XposedHelpers.findMethodExact(factory, "createClassLoader", emptyArray())
+        XposedBridge.hookMethod(createLoader, object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
+                if (param.throwable != null) return
                 val plugin = param.result as? ClassLoader ?: return
-                if ((appInfo.get(param.thisObject) as? android.content.pm.ApplicationInfo)?.packageName == PLUGIN) installPlugin(plugin)
+                val target = param.thisObject ?: return
+                val pkg = if (appInfo != null) {
+                    (appInfo.get(target) as? android.content.pm.ApplicationInfo)?.packageName
+                } else {
+                    null
+                }
+                if (pkg == PLUGIN || (pkg == null && XposedHelpers.findClassIfExists(TILE_QUERY_COMPANION, plugin) != null)) {
+                    installPlugin(plugin)
+                }
             }
         })
+        // Android 16/17 ART can inline final createClassLoader() into createPlugin / createPluginContext.
+        deoptimizePluginFactoryTargets(factory).forEach { XposedBridge.deoptimize(it) }
+        // Catch plugins MiuiSystemUI already loaded into PluginInstanceInjector.sClassLoaders before this hook attached.
+        for (cached in collectCachedPluginLoaders(loader)) {
+            if (XposedHelpers.findClassIfExists(TILE_QUERY_COMPANION, cached) != null) {
+                installPlugin(cached)
+            }
+        }
+    }
+
+    internal fun deoptimizePluginFactoryTargets(factoryClass: Class<*>): List<java.lang.reflect.Method> =
+        factoryClass.declaredMethods.filter { it.name in PLUGIN_FACTORY_DEOPT_CALLERS }
+
+    internal fun collectCachedPluginLoaders(systemUi: ClassLoader): List<ClassLoader> {
+        val injector = XposedHelpers.findClassIfExists(PLUGIN_INJECTOR, systemUi) ?: return emptyList()
+        return extractCachedPluginLoaders(injector, systemUi)
+    }
+
+    internal fun extractCachedPluginLoaders(injectorClass: Class<*>, systemUi: ClassLoader?): List<ClassLoader> {
+        val mapObj = runCatching {
+            val field = injectorClass.getDeclaredField("sClassLoaders")
+            field.isAccessible = true
+            field.get(null)
+        }.getOrNull() as? Map<*, *> ?: return emptyList()
+        val found = LinkedHashSet<ClassLoader>()
+        val direct = runCatching { mapObj[PLUGIN] }.getOrNull() as? ClassLoader
+        if (direct != null && direct !== systemUi) found.add(direct)
+        val snapshot = runCatching { ArrayList(mapObj.values) }.getOrNull() ?: return found.toList()
+        for (value in snapshot) {
+            if (value is ClassLoader && value !== systemUi) found.add(value)
+        }
+        return found.toList()
     }
 
     /** miui.systemui.plugin, loaded into SystemUI: its edit list leaves the tile out (filterNearby). */
     fun installPlugin(loader: ClassLoader) {
-        val key = "quick-share-tile-plugin@${System.identityHashCode(loader)}"
-        if (!installedHooks.add(key)) return
         runCatching {
-            val companion = XposedHelpers.findClass("miui.systemui.controlcenter.qs.customize.TileQueryHelper\$Companion", loader)
-            XposedBridge.hookMethod(companion.getDeclaredMethod("filterNearby", String::class.java), object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (param.args.firstOrNull() == SPEC && FeatureConfig.enabled(FeaturePolicy.GMS)) param.result = false
-                }
-            })
-            log("Quick Share tile offered in the control center edit list")
-        }.onFailure { installedHooks.remove(key); log("Quick Share tile not offered in the control center edit list", it) }
+            val companion = XposedHelpers.findClass(TILE_QUERY_COMPANION, loader)
+            val key = "quick-share-tile-plugin@${System.identityHashCode(companion.classLoader)}"
+            if (!installedHooks.add(key)) return
+            runCatching {
+                val filterNearby = XposedHelpers.findMethodExact(companion, "filterNearby", arrayOf(String::class.java))
+                XposedBridge.hookMethod(filterNearby, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (param.args.firstOrNull() == SPEC && LspConfig.isEnabled(FeaturePolicy.GMS)) param.result = false
+                    }
+                })
+                log("Quick Share tile offered in the control center edit list")
+            }.onFailure { installedHooks.remove(key); throw it }
+        }.onFailure { log("Quick Share tile not offered in the control center edit list", it) }
     }
 
     /**
@@ -93,16 +145,23 @@ internal object QuickShareTileHooks {
             XposedBridge.atomic {
                 targets.forEach { method ->
                     val intentIndex = method.parameterTypes.indexOf(Intent::class.java)
+                    val resolvedTypeIndex = if (
+                        intentIndex + 1 < method.parameterTypes.size &&
+                        method.parameterTypes[intentIndex + 1] == String::class.java
+                    ) intentIndex + 1 else -1
                     XposedBridge.hookMethod(method, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
-                            val intent = param.args[intentIndex] as? Intent ?: return
-                            if (intent.action != VIEW_DOWNLOADS || !FeatureConfig.enabled(FeaturePolicy.GMS)) return
+                            val intent = param.args.getOrNull(intentIndex) as? Intent ?: return
+                            if (intent.action != VIEW_DOWNLOADS || !LspConfig.isEnabled(FeaturePolicy.GMS)) return
                             val explicitComponent = intent.component
                             if (explicitComponent != null && explicitComponent.packageName !in XIAOMI_DOWNLOAD_PACKAGES) return
                             val explicitPackage = intent.`package`
                             if (explicitPackage != null && explicitPackage !in XIAOMI_DOWNLOAD_PACKAGES) return
                             val unpinned = Intent(intent).setComponent(null).setPackage(null)
                             param.args[intentIndex] = Intent.createChooser(unpinned, null).addFlags(intent.flags)
+                            if (resolvedTypeIndex >= 0 && resolvedTypeIndex < param.args.size) {
+                                param.args[resolvedTypeIndex] = null
+                            }
                         }
                     })
                 }

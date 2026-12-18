@@ -1,11 +1,11 @@
 plugins {
     id 'com.android.application' version '9.1.1' apply false
     id 'com.android.library' version '9.1.1' apply false
-    id 'org.jetbrains.kotlin.plugin.compose' version '2.4.20' apply false
+    id 'org.jetbrains.kotlin.plugin.compose' version '2.5.0' apply false
 }
 
 // One version for the app and every module's "version" texts.
 ext {
-    xappsVersionCode = 149
-    xappsVersionName = '1.0.9'
+    xappsVersionCode = 150
+    xappsVersionName = '1.0.10'
 }

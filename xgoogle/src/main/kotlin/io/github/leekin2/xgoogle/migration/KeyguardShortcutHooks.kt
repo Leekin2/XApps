@@ -1,5 +1,11 @@
 package io.github.leekin2.xgoogle.migration
 
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import io.github.leekin2.xapps.common.DeviceCapabilities
+import io.github.leekin2.xgoogle.FeaturePolicy
+import io.github.leekin2.xgoogle.WalletPowerPolicy
 import io.github.leekin2.xgoogle.migration.compat.ModernHookBridge as XposedBridge
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook as XC_MethodHook
 import io.github.leekin2.xgoogle.migration.compat.ModernReflect as XposedHelpers
@@ -17,8 +23,22 @@ internal object KeyguardShortcutHooks {
     const val AOD_PACKAGE = "com.miui.aod"
     private const val XAPPS_PACKAGE = "io.github.leekin2.xapps"
     private const val DATA_UTILS = "com.miui.keyguard.shortcuts.utils.DataUtils"
-    private val TAGS = listOf("xgoogle_assistant", "xgoogle_lens", "xgoogle_wallet", "xgoogle_home")
+    private const val WALLET_TAG = "xgoogle_wallet"
+    private val TAGS = listOf("xgoogle_assistant", "xgoogle_lens", WALLET_TAG, "xgoogle_home")
     private val FULL_TAGS = TAGS.map { "$XAPPS_PACKAGE-$it" }
+    internal val FULL_WALLET_TAG = "$XAPPS_PACKAGE-$WALLET_TAG"
+
+    internal fun shouldIncludeWalletShortcut(context: Context?): Boolean {
+        if (!DeviceCapabilities.isTablet()) return true
+        return DeviceCapabilities.hasNfcHce(context) ||
+            DeviceCapabilities.isPackageInstalled(context, WalletPowerPolicy.WALLET_PACKAGE)
+    }
+
+    internal fun allowedFullTags(includeWallet: Boolean): List<String> =
+        if (includeWallet) FULL_TAGS else FULL_TAGS.filterNot { it == FULL_WALLET_TAG }
+
+    internal fun allowedFullTags(context: Context?): List<String> =
+        allowedFullTags(shouldIncludeWalletShortcut(context))
 
     /** com.miui.aod: the shortcut classes are in the app's own loader. */
     fun install(classLoader: ClassLoader) {
@@ -26,7 +46,7 @@ internal object KeyguardShortcutHooks {
     }
 
     private const val HOME_PANEL = "com.google.android.apps.chromecast.app/.systemcontrol.panel.GoogleHomePanelActivity"
-    private val HOME_PANEL_COMPONENT = android.content.ComponentName.unflattenFromString(HOME_PANEL)
+    private val HOME_PANEL_COMPONENT by lazy { android.content.ComponentName.unflattenFromString(HOME_PANEL) }
     private val atmGetServiceMethod: java.lang.reflect.Method by lazy {
         Class.forName("android.app.ActivityTaskManager").getMethod("getService")
     }
@@ -43,6 +63,8 @@ internal object KeyguardShortcutHooks {
         }.getOrNull()
     }
 
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
     /**
      * The Home controls shortcut opens Google Home's panel over the lock screen, and HyperOS leaves
      * it open, so it is back over the lock screen the next time the phone wakes. Close it when the
@@ -51,27 +73,51 @@ internal object KeyguardShortcutHooks {
     private fun closeHomePanelOnScreenOff() {
         val key = "keyguard-shortcuts:home-panel"
         if (!installedHooks.add(key)) return
-        android.os.Handler(android.os.Looper.getMainLooper()).post {
-            runCatching {
-                val context = Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null) as android.content.Context
-                context.registerReceiver(object : android.content.BroadcastReceiver() {
-                    override fun onReceive(c: android.content.Context, intent: android.content.Intent) {
-                        runCatching {
-                            val panel = HOME_PANEL_COMPONENT ?: return@runCatching
-                            val am = c.getSystemService(android.app.ActivityManager::class.java) ?: return@runCatching
-                            @Suppress("DEPRECATION")
-                            val tasks = am.getRunningTasks(10).orEmpty()
-                            if (tasks.none { it.topActivity == panel || it.baseActivity == panel }) return@runCatching
-                            val service = atmGetServiceMethod.invoke(null) ?: return@runCatching
-                            val remove = atmRemoveTaskMethod ?: service.javaClass
-                                .getMethod("removeTask", Int::class.javaPrimitiveType)
-                                .also { atmRemoveTaskMethod = it }
-                            for (task in tasks) if (task.topActivity == panel || task.baseActivity == panel) remove.invoke(service, task.taskId)
-                        }.onFailure { log("Google Home panel not closed", it) }
-                    }
-                }, android.content.IntentFilter(android.content.Intent.ACTION_SCREEN_OFF), android.content.Context.RECEIVER_EXPORTED)
-            }.onFailure { installedHooks.remove(key); log("Failed to watch the screen for the Home panel", it) }
-        }
+        AssistantRuntime.runWithApplication(
+            handler = mainHandler,
+            action = { context ->
+                val appContext = context.applicationContext ?: context
+                appContext.registerReceiver(
+                    object : android.content.BroadcastReceiver() {
+                        override fun onReceive(c: android.content.Context, intent: android.content.Intent) {
+                            if (intent.action != android.content.Intent.ACTION_SCREEN_OFF) return
+                            if (!LspConfig.isEnabled(FeaturePolicy.QUICK_ENTRIES)) return
+                            val targetContext = c.applicationContext ?: c
+                            // Offload ActivityManager / ActivityTaskManager binder IPCs off SystemUI main thread.
+                            AssistantRuntime.bgHandler.post {
+                                runCatching {
+                                    val panel = HOME_PANEL_COMPONENT ?: return@runCatching
+                                    val am = targetContext.getSystemService(android.app.ActivityManager::class.java) ?: return@runCatching
+                                    @Suppress("DEPRECATION")
+                                    val tasks = am.getRunningTasks(10).orEmpty()
+                                    if (tasks.none { it.topActivity == panel || it.baseActivity == panel }) return@runCatching
+                                    val service = atmGetServiceMethod.invoke(null) ?: return@runCatching
+                                    val cached = atmRemoveTaskMethod
+                                    val remove = if (cached != null && cached.declaringClass.isInstance(service)) {
+                                        cached
+                                    } else {
+                                        service.javaClass
+                                            .getMethod("removeTask", Int::class.javaPrimitiveType)
+                                            .also { atmRemoveTaskMethod = it }
+                                    }
+                                    for (task in tasks) {
+                                        if (task.topActivity == panel || task.baseActivity == panel) {
+                                            remove.invoke(service, task.taskId)
+                                        }
+                                    }
+                                }.onFailure { log("Google Home panel not closed", it) }
+                            }
+                        }
+                    },
+                    android.content.IntentFilter(android.content.Intent.ACTION_SCREEN_OFF),
+                    android.content.Context.RECEIVER_NOT_EXPORTED,
+                )
+            },
+            onFailure = {
+                installedHooks.remove(key)
+                log("Failed to watch the screen for the Home panel", it)
+            },
+        )
     }
 
     /**
@@ -87,17 +133,21 @@ internal object KeyguardShortcutHooks {
                 android.content.ContentResolver::class.java, String::class.java, String::class.java, Int::class.javaPrimitiveType)
             XposedBridge.hookMethod(put, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    val name = param.args[1] as? String ?: return
+                    val name = param.args.getOrNull(1) as? String ?: return
                     if (name != "keyguard_shortcut_left" && name != "keyguard_shortcut_right") return
-                    if (!io.github.leekin2.xgoogle.FeatureConfig.enabled(io.github.leekin2.xgoogle.FeaturePolicy.QUICK_ENTRIES)) return
-                    val value = param.args[2] as? String
+                    if (!LspConfig.isEnabled(FeaturePolicy.QUICK_ENTRIES)) return
+                    val value = param.args.getOrNull(2) as? String
                     if (value != null && value.contains("packageName")) return
-                    val resolver = param.args[0] as? android.content.ContentResolver ?: return
+                    val resolver = param.args.getOrNull(0) as? android.content.ContentResolver ?: return
                     val userId = param.args.getOrNull(3) as? Int
                     val saved = (if (userId != null) {
                         runCatching { getStringForUserMethod?.invoke(null, resolver, name, userId) as? String }.getOrNull()
-                    } else null) ?: android.provider.Settings.Secure.getString(resolver, name) ?: return
+                    } else null) ?: runCatching {
+                        android.provider.Settings.Secure.getString(resolver, name)
+                    }.getOrNull() ?: return
                     if (!saved.contains(XAPPS_PACKAGE)) return
+                    val app = AssistantRuntime.currentApplication()
+                    if (saved.contains(WALLET_TAG) && app != null && !shouldIncludeWalletShortcut(app)) return
                     log("Kept the XGoogle lock screen shortcut ($name) that SystemUI tried to reset")
                     param.result = true
                 }
@@ -105,10 +155,17 @@ internal object KeyguardShortcutHooks {
         }.onFailure { installedHooks.remove(key); log("Failed to keep lock screen shortcuts at boot", it) }
     }
 
-    /** SystemUI: catch the loader created for MIUIAod.apk. */
-    fun installInSystemUi() {
+    /** SystemUI: catch the loader created for MIUIAod.apk (both system and updated /data/app paths). */
+    fun installInSystemUi(systemUiLoader: ClassLoader? = null) {
         closeHomePanelOnScreenOff()
         keepShortcutsAtBoot()
+        if (systemUiLoader != null) {
+            for (cached in QuickShareTileHooks.collectCachedPluginLoaders(systemUiLoader)) {
+                if (XposedHelpers.findClassIfExists(DATA_UTILS, cached) != null) {
+                    hookWhiteList(cached)
+                }
+            }
+        }
         val key = "keyguard-shortcuts:aod-loader"
         if (!installedHooks.add(key)) return
         runCatching {
@@ -116,8 +173,11 @@ internal object KeyguardShortcutHooks {
                 dalvik.system.BaseDexClassLoader::class.java,
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.throwable != null) return
                         val dexPath = param.args.firstOrNull() as? String ?: return
-                        if (!dexPath.contains("MIUIAod")) return
+                        if (!dexPath.contains("MIUIAod", ignoreCase = true) &&
+                            !dexPath.contains(AOD_PACKAGE, ignoreCase = true)
+                        ) return
                         val loader = param.thisObject as? ClassLoader ?: return
                         hookWhiteList(loader)
                     }
@@ -131,23 +191,37 @@ internal object KeyguardShortcutHooks {
 
     private fun hookWhiteList(classLoader: ClassLoader) {
         val cls = XposedHelpers.findClassIfExists(DATA_UTILS, classLoader) ?: return
-        val key = "keyguard-shortcuts:white-list@${System.identityHashCode(classLoader)}"
+        val key = "keyguard-shortcuts:white-list@${System.identityHashCode(cls.classLoader)}"
         if (!installedHooks.add(key)) return
         runCatching {
-            XposedBridge.hookAllMethods(
+            val handles = XposedBridge.hookAllMethods(
                 cls,
                 "loadWhiteItems",
                 object : XC_MethodHook() {
                     @Suppress("UNCHECKED_CAST")
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        val items = param.result as? MutableList<Any?> ?: return
-                        // DataUtils.buildUniqueTag joins package and tag with "-".
-                        FULL_TAGS
-                            .filterNot(items::contains)
-                            .forEach(items::add)
+                        if (param.throwable != null) return
+                        if (!LspConfig.isEnabled(FeaturePolicy.QUICK_ENTRIES)) return
+                        val items = param.result as? List<*> ?: return
+                        val context = param.args.firstOrNull { it is Context } as? Context
+                            ?: AssistantRuntime.currentApplication()
+                        val allowedTags = allowedFullTags(context)
+                        if (allowedTags.all(items::contains)) return
+                        if (items is MutableList<*>) {
+                            val mutable = items as MutableList<Any?>
+                            val mutated = runCatching {
+                                allowedTags.filterNot(mutable::contains).forEach(mutable::add)
+                            }.isSuccess
+                            if (mutated) return
+                        }
+                        val copy = ArrayList<Any?>(items.size + allowedTags.size)
+                        copy.addAll(items)
+                        allowedTags.filterNot(copy::contains).forEach(copy::add)
+                        param.result = copy
                     }
                 },
             )
+            check(handles.isNotEmpty()) { "${cls.name}.loadWhiteItems was not found" }
             log("Admitted XGoogle entries to the HyperOS lock screen shortcut list")
         }.onFailure {
             installedHooks.remove(key)

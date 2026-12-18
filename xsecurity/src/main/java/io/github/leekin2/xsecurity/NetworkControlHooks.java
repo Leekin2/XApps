@@ -39,7 +39,7 @@ final class NetworkControlHooks {
         hooks.install(init, chain -> {
             Object self = chain.getThisObject();
             Object original = app.get(self);
-            if (managed.getBoolean(self) || !eligible(original, uid, packageName, protectedFirewall, protectedBackground)) {
+            if (managed.getBoolean(self) || !eligible(original, uid, packageName, protectedFirewall, protectedBackground, true)) {
                 return chain.proceed();
             }
             Object localCopy = copy.newInstance(original);
@@ -48,33 +48,63 @@ final class NetworkControlHooks {
             try { return chain.proceed(); }
             finally { app.set(self, original); }
         });
+        hooks.deoptimize(init);
+        for (Method caller : details.getDeclaredMethods()) {
+            if (!java.lang.reflect.Modifier.isAbstract(caller.getModifiers()) && !caller.equals(init)) {
+                hooks.deoptimize(caller);
+            }
+        }
 
         // The WLAN page normally shows only non-system apps. Add eligible app UIDs,
         // without modifying AppMonitorWrapper's shared lists or identities.
         hooks.install(list, chain -> {
             Object result = chain.proceed();
             if (!(result instanceof List<?> existing)) return result;
-            Object service = monitor.get(chain.getThisObject());
-            if (service == null) return result;
-            Object extra = systemList.invoke(service);
-            if (!(extra instanceof List<?> apps)) return result;
-            ArrayList<Object> combined = new ArrayList<>(existing);
-            Set<String> seen = new HashSet<>();
-            for (Object item : existing) seen.add(packageName.get(item) + ":" + uid.getInt(item));
-            for (Object item : apps) {
-                if (eligible(item, uid, packageName, protectedFirewall, protectedBackground)
-                        && seen.add(packageName.get(item) + ":" + uid.getInt(item))) combined.add(item);
+            try {
+                Object service = monitor.get(chain.getThisObject());
+                if (service == null) return result;
+                Object extra = systemList.invoke(service);
+                if (!(extra instanceof List<?> apps)) return result;
+                ArrayList<Object> combined = new ArrayList<>(existing);
+                Set<String> seen = new HashSet<>();
+                for (Object item : existing) {
+                    if (item != null) seen.add(packageName.get(item) + ":" + uid.getInt(item));
+                }
+                for (Object item : apps) {
+                    if (eligible(item, uid, packageName, protectedFirewall, protectedBackground, false)
+                            && seen.add(packageName.get(item) + ":" + uid.getInt(item))) combined.add(item);
+                }
+                return combined;
+            } catch (Throwable failure) {
+                hooks.error("WLAN firewall system app merge failed; stock list kept", failure);
+                return result;
             }
-            return combined;
         });
+        hooks.deoptimize(list);
     }
 
-    private static boolean eligible(Object app, Field uid, Field name, Method firewall, Method background)
+    private static final int PER_USER_RANGE = 100000;
+    private static final int XSPACE_USER_ID = 999;
+
+    static boolean isEligibleUid(int id) {
+        if (id < 0) return false;
+        int userId = id / PER_USER_RANGE;
+        int appId = id % PER_USER_RANGE;
+        // Allow User 0 and MIUI Dual Apps (XSpace, userId 999) app UIDs (appId >= 10000);
+        // keep platform/shared service UIDs (< 10000) and managed-profile UIDs excluded.
+        return appId >= 10000 && (userId == 0 || userId == XSPACE_USER_ID);
+    }
+
+    static boolean isEligibleAppId(int id) {
+        return id >= 0 && (id % PER_USER_RANGE) >= 10000;
+    }
+
+    private static boolean eligible(Object app, Field uid, Field name, Method firewall, Method background,
+                                    boolean managedAlreadyChecked)
             throws ReflectiveOperationException {
         if (app == null) return false;
         int id = uid.getInt(app);
-        // Never expose platform/shared service UIDs or managed-profile apps as ordinary apps.
-        if (id < 10000 || id >= 100000) return false;
+        if (!(managedAlreadyChecked ? isEligibleAppId(id) : isEligibleUid(id))) return false;
         Object value = name.get(app);
         if (value == null || value.toString().isEmpty()) return false;
         String pkg = value.toString();

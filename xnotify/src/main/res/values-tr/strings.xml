@@ -20,4 +20,7 @@
     <string name="settings_custom_carrier">Özel operatör etiketi</string>
     <string name="settings_custom_carrier_summary">Kilit ekranında, bildirim panelinde ve kontrol merkezinde kendi operatör metnini gösterir.</string>
     <string name="settings_carrier_text">Operatör metni</string>
+    <string name="settings_custom_carrier_tablet">Özel durum çubuğu / ağ adı</string>
+    <string name="settings_custom_carrier_summary_tablet">Kilit ekranında ve panellerde görünen ağ adını değiştirir (Wi-Fi tabletlerde görünüm ROM\'un durum çubuğu düzenine bağlıdır).</string>
+    <string name="settings_carrier_text_tablet">Durum çubuğu metni</string>
 </resources>

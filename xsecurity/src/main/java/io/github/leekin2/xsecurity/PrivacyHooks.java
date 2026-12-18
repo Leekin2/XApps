@@ -92,6 +92,8 @@ final class PrivacyHooks {
                 "AppUsageStateModel", "getLastUsedTime start:");
         answer(targets, "ad_first_active", "long", -1L, new Class<?>[] {Context.class, String.class}, null,
                 "getFirstActiveTime pkg=");
+        answer(targets, "sysad_usage_checker_v1", "boolean", false, new Class<?>[] {Context.class, String.class}, null,
+                "AppUsageChecker", "hasAppBeenOpenedToday");
     }
 
     /**

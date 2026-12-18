@@ -3,6 +3,8 @@ package io.github.leekin2.xgoogle.ui
 import android.content.Context
 import android.content.res.Configuration
 import android.content.res.Resources
+import io.github.leekin2.xapps.common.DeviceCapabilities
+import io.github.leekin2.xgoogle.FeaturePolicy
 import io.github.leekin2.xgoogle.R
 import java.util.Locale
 
@@ -82,6 +84,8 @@ class Texts internal constructor(private val resources: Resources) {
     val passkeySummary = resources.getString(R.string.passkey_summary)
     val location = resources.getString(R.string.location)
     val locationSummary = resources.getString(R.string.location_summary)
+    val googleTts = resources.getString(R.string.google_tts)
+    val googleTtsSummary = resources.getString(R.string.google_tts_summary)
     val groupOther = resources.getString(R.string.group_other)
     val hideIcon = resources.getString(R.string.hide_icon)
     val hideIconSummary = resources.getString(R.string.hide_icon_summary)
@@ -202,6 +206,49 @@ class Texts internal constructor(private val resources: Resources) {
     val powerKey = resources.getString(R.string.power_key)
     val powerKeySummary = resources.getString(R.string.power_key_summary)
     val updateMessage: (String) -> String = { resources.getString(R.string.update_message, it) }
+    val lockShortcutsSummaryNoWallet = resources.getString(R.string.lock_shortcuts_summary_no_wallet)
+    val timelineNoGpsNote = resources.getString(R.string.timeline_no_gps_note)
+    val unsupportedSectionTitle: (Int) -> String = { resources.getString(R.string.unsupported_section_title, it) }
+    val unsupportedReasonNoNfc = resources.getString(R.string.unsupported_reason_no_nfc)
+    val unsupportedReasonNoVibrator = resources.getString(R.string.unsupported_reason_no_vibrator)
+    val unsupportedReasonNoAdsp = resources.getString(R.string.unsupported_reason_no_adsp)
+    val unsupportedReasonNoTelephony = resources.getString(R.string.unsupported_reason_no_telephony)
+    val unsupportedReasonNoAod = resources.getString(R.string.unsupported_reason_no_aod)
+    val unsupportedReasonGeneric = resources.getString(R.string.unsupported_reason_generic)
+
+    fun unsupportedReason(code: String?): String = when (code) {
+        DeviceCapabilities.REASON_NO_NFC -> unsupportedReasonNoNfc
+        DeviceCapabilities.REASON_NO_VIBRATOR -> unsupportedReasonNoVibrator
+        DeviceCapabilities.REASON_NO_ADSP -> unsupportedReasonNoAdsp
+        DeviceCapabilities.REASON_NO_TELEPHONY -> unsupportedReasonNoTelephony
+        DeviceCapabilities.REASON_NO_AOD -> unsupportedReasonNoAod
+        else -> unsupportedReasonGeneric
+    }
+
+    fun featureTitle(key: String): String = when (key) {
+        FeaturePolicy.HEY_GOOGLE -> heyGoogle
+        FeaturePolicy.HEY_GOOGLE_DSP -> heyGoogleDsp
+        FeaturePolicy.GMS -> gms
+        FeaturePolicy.GOOGLE_ENTRY -> googleEntry
+        FeaturePolicy.NAVIGATION -> circle
+        FeaturePolicy.LENS -> lens
+        FeaturePolicy.WALLET -> wallet
+        FeaturePolicy.QUICK_ENTRIES -> lockShortcuts
+        FeaturePolicy.LIVE_TRANSLATE -> liveTranslate
+        FeaturePolicy.CIRCLE_VIBRATE -> circleVibrate
+        FeaturePolicy.CAMERA_LENS -> cameraLens
+        FeaturePolicy.CIRCLE_LONG_PRESS -> circleLongPress
+        FeaturePolicy.CIRCLE_SIDE_HOLD -> circleSideHold
+        FeaturePolicy.CIRCLE_DOUBLE_TAP -> circleDoubleTap
+        FeaturePolicy.TIMELINE -> timeline
+        FeaturePolicy.PASSKEY -> passkey
+        FeaturePolicy.PHOTOS_UNLIMITED -> photosUnlimited
+        FeaturePolicy.PHOTOS_DCIM -> photosDcim
+        FeaturePolicy.POWER_KEY -> powerKey
+        FeaturePolicy.LOCATION -> location
+        FeaturePolicy.GOOGLE_TTS -> googleTts
+        else -> key
+    }
 }
 
 private val loaded = java.util.concurrent.ConcurrentHashMap<AppLanguage, Texts>()

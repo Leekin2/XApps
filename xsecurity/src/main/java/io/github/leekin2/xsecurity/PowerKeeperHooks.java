@@ -17,7 +17,7 @@ final class PowerKeeperHooks {
     private static final String FILE_UTIL = "com.miui.powerkeeper.utils.FileUtil";
     private static final String CLOUD_RECEIVER = "com.miui.powerkeeper.cloudcontrol.CloudUpdateReceiver";
     private static final String CLOUD_HIDE_MODE = "com.miui.powerkeeper.cloudcontrol.CloudUpdateHideMode";
-    private static final String CLOUD_INFO = "com.miui.powerkeeper.ui.CloudInfoActivity";
+    static final String CLOUD_INFO = "com.miui.powerkeeper.ui.CloudInfoActivity";
     /** Battery saver writes a CPU frequency cap here; an empty value leaves the CPU uncapped. */
     private static final String LIMIT_BUF = "/sys/powersave/limit_buf";
     private static final String THERMAL_LIMIT = "thermal_limit_refresh_rate";
@@ -37,12 +37,16 @@ final class PowerKeeperHooks {
         // broadcast that points its cloud config download at another server (setTestFunc).
         run("PowerKeeper test hook closed", () -> {
             Method test = Class.forName(CLOUD_HIDE_MODE, false, loader).getDeclaredMethod("setTestFunc", Context.class, Intent.class);
-            hooks.install(test, chain -> null);
+            boolean returnsBool = test.getReturnType() == boolean.class;
+            hooks.install(test, chain -> returnsBool ? Boolean.FALSE : null);
+            hooks.deoptimize(test);
         });
         if (Features.enabled(Features.GAME_LOCK_MAX_FPS)) run("Refresh rate changes blocked", this::noRefreshChanges);
         if (Features.enabled(Features.FPS_THERMAL_OFF)) run("Thermal refresh rate drop off", () -> {
             Method code = Class.forName(THERMAL, false, loader).getDeclaredMethod("getDisplayCtrlCode");
+            if (code.getReturnType() != int.class) throw new NoSuchMethodException("Unexpected getDisplayCtrlCode return type");
             hooks.constant(code, 0);
+            hooks.deoptimize(code);
             // Clear a cap written before the switch was on, once, so other apps reading
             // Settings.System see no cap either. If Application is not yet created on cold start,
             // defer clearing to Application.onCreate().
@@ -67,9 +71,9 @@ final class PowerKeeperHooks {
                 String n = m.getName();
                 Class<?>[] p = m.getParameterTypes();
                 if ((n.equals("getInt") || n.equals("getIntForUser")) && m.getReturnType() == int.class && p.length >= 2 && p[1] == String.class) {
-                    hooks.install(m, chain -> !Boolean.TRUE.equals(CLEARING_THERMAL_LIMIT.get()) && THERMAL_LIMIT.equals(chain.getArg(1)) ? (Object) 0 : chain.proceed());
+                    hooks.install(m, chain -> THERMAL_LIMIT.equals(chain.getArg(1)) && !Boolean.TRUE.equals(CLEARING_THERMAL_LIMIT.get()) ? (Object) 0 : chain.proceed());
                 } else if ((n.equals("putInt") || n.equals("putIntForUser")) && m.getReturnType() == boolean.class && p.length >= 2 && p[1] == String.class) {
-                    hooks.install(m, chain -> !Boolean.TRUE.equals(CLEARING_THERMAL_LIMIT.get()) && THERMAL_LIMIT.equals(chain.getArg(1)) ? (Object) true : chain.proceed());
+                    hooks.install(m, chain -> THERMAL_LIMIT.equals(chain.getArg(1)) && !Boolean.TRUE.equals(CLEARING_THERMAL_LIMIT.get()) ? (Object) true : chain.proceed());
                 }
             }
         });
@@ -90,16 +94,22 @@ final class PowerKeeperHooks {
         if (Features.enabled(Features.POWER_SAVE_NO_CPU_CAP)) run("Battery saver CPU cap off", () -> {
             Class<?> fileUtil = Class.forName(FILE_UTIL, false, loader);
             Method write = fileUtil.getDeclaredMethod("writeToFile", String.class, String.class);
-            hooks.install(write, chain -> LIMIT_BUF.equals(chain.getArg(0)) ? null : chain.proceed());
+            boolean writeReturnsBool = write.getReturnType() == boolean.class;
+            hooks.install(write, chain -> LIMIT_BUF.equals(chain.getArg(0)) ? (writeReturnsBool ? Boolean.TRUE : null) : chain.proceed());
+            hooks.deoptimize(write);
             try {
                 Method read = fileUtil.getDeclaredMethod("readFromFile", String.class);
-                hooks.install(read, chain -> LIMIT_BUF.equals(chain.getArg(0)) ? "" : chain.proceed());
+                if (read.getReturnType() == String.class) {
+                    hooks.install(read, chain -> LIMIT_BUF.equals(chain.getArg(0)) ? "" : chain.proceed());
+                    hooks.deoptimize(read);
+                }
             } catch (NoSuchMethodException ignored) { }
             try {
                 Class<?> psHandler = Class.forName("com.miui.powerkeeper.statemachine.PowerSaveModeHandler", false, loader);
                 for (Method m : psHandler.getDeclaredMethods()) {
                     if ("prepareCpuInfo".equals(m.getName()) && m.getReturnType() == void.class) {
                         hooks.install(m, chain -> null);
+                        hooks.deoptimize(m);
                     }
                 }
             } catch (Throwable ignored) { }
@@ -113,6 +123,24 @@ final class PowerKeeperHooks {
                 hooks.error("game refresh rate unavailable; stock behaviour kept", failure);
             }
         }
+        if (isPerformanceBoostActive()) {
+            try {
+                Method boost = Class.forName(DISPLAY, false, loader).getDeclaredMethod("isDeviceBoostSupport");
+                if (boost.getReturnType() == boolean.class) {
+                    hooks.constant(boost, true);
+                    hooks.deoptimize(boost);
+                    hooks.info("PowerKeeper device boost support enabled");
+                }
+            } catch (Throwable ignored) { }
+        }
+    }
+
+    static boolean isPerformanceBoostActive() {
+        return Features.enabled(Features.GAME_LOCK_MAX_FPS)
+                || Features.enabled(Features.FPS_THERMAL_OFF)
+                || Features.enabled(Features.POWERKEEPER_TASK_BOOST)
+                || Features.enabled(Features.POWER_SAVE_NO_CPU_CAP)
+                || Features.enabled(Features.GAME_FPS);
     }
 
     private static void clearThermalLimit(Context app) {
@@ -145,15 +173,21 @@ final class PowerKeeperHooks {
     private void noRefreshChanges() throws Throwable {
         Class<?> display = Class.forName(DISPLAY, false, loader);
         int hooked = 0;
-        try { hooks.install(display.getDeclaredMethod("setScreenEffect", String.class, int.class, int.class), chain -> null); hooked++; }
-        catch (NoSuchMethodException ignored) { }
-        try { hooks.install(display.getDeclaredMethod("setScreenEffect", int.class, int.class), chain -> null); hooked++; }
-        catch (NoSuchMethodException ignored) { }
-        try { hooks.install(display.getDeclaredMethod("setScreenEffectInternal", int.class, int.class, String.class), chain -> null); hooked++; }
-        catch (NoSuchMethodException ignored) { }
+        for (Method m : display.getDeclaredMethods()) {
+            String name = m.getName();
+            if (("setScreenEffect".equals(name) || "setScreenEffectInternal".equals(name))
+                    && m.getReturnType() == void.class
+                    && !java.lang.reflect.Modifier.isAbstract(m.getModifiers())) {
+                hooks.install(m, chain -> null);
+                hooks.deoptimize(m);
+                hooked++;
+            }
+        }
         try {
             Class<?> foreground = Class.forName("miui.process.ForegroundInfo", false, loader);
-            hooks.install(Class.forName(DFPS, false, loader).getDeclaredMethod("onForegroundChanged", foreground), chain -> null);
+            Method onFg = Class.forName(DFPS, false, loader).getDeclaredMethod("onForegroundChanged", foreground);
+            hooks.install(onFg, chain -> null);
+            hooks.deoptimize(onFg);
             hooked++;
         } catch (ReflectiveOperationException ignored) { }
         if (hooked == 0) throw new NoSuchMethodException("No PowerKeeper refresh rate methods found");
@@ -192,13 +226,26 @@ final class PowerKeeperHooks {
             if (Features.enabled(Features.GAME_LOCK_MAX_FPS)) return null;
             if (!Features.enabled(Features.GAME_FPS)) return chain.proceed();
             Object self = chain.getThisObject();
-            int fps = (int) chain.getArg(1);
-            int cookie = (int) chain.getArg(2);
-            int chosen = userFps.getInt(self);
-            if (cookie != gameCookie.getInt(self) || fps >= chosen) return chain.proceed();
+            if (self == null || !(chain.getArg(1) instanceof Integer fps) || !(chain.getArg(2) instanceof Integer cookie)) {
+                return chain.proceed();
+            }
+            int target;
+            try {
+                target = resolveGameFps(fps, cookie, gameCookie.getInt(self), userFps.getInt(self));
+            } catch (Throwable ignored) {
+                return chain.proceed();
+            }
+            if (target == fps) return chain.proceed();
             Object[] args = chain.getArgs().toArray();
-            args[1] = chosen;
+            args[1] = target;
             return chain.proceed(args);
         });
+        hooks.deoptimize(setScreenEffect);
+    }
+
+    /** Raises positive game FPS caps below the user's chosen refresh rate; leaves resets (<= 0) and non-game cookies untouched. */
+    static int resolveGameFps(int fps, int cookie, int gameCookie, int chosenFps) {
+        if (cookie != gameCookie || fps <= 0 || chosenFps <= 0 || fps >= chosenFps) return fps;
+        return chosenFps;
     }
 }

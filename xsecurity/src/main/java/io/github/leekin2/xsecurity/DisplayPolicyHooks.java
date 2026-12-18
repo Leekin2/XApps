@@ -35,7 +35,9 @@ final class DisplayPolicyHooks {
         Method update = storage.getDeclaredMethod("updateVote", int.class, int.class, vote);
         if (update.getReturnType() != void.class) throw new NoSuchMethodException("Unexpected VotesStorage.updateVote result");
         hooks.install(update, chain -> {
-            if (!lowPowerPriorities.contains((Integer) chain.getArg(1))) return chain.proceed();
+            if (!(chain.getArg(1) instanceof Integer priority) || !lowPowerPriorities.contains(priority)) {
+                return chain.proceed();
+            }
             Object[] args = chain.getArgs().toArray();
             args[2] = null; // The normal storage path removes the previous vote and notifies listeners.
             return chain.proceed(args);
@@ -61,12 +63,18 @@ final class DisplayPolicyHooks {
         Method build = builder.getMethod("build");
         hooks.install(get, chain -> {
             Object original = chain.proceed();
-            if ((Integer) chain.getArg(0) != brightnessType || original == null) return original;
-            Object replacement = constructor.newInstance();
-            enabled.invoke(replacement, false);
-            globallyEnabled.invoke(replacement, global.getBoolean(original));
-            factor.invoke(replacement, 1f);
-            return build.invoke(replacement);
+            if (!(chain.getArg(0) instanceof Integer type) || type != brightnessType || original == null) {
+                return original;
+            }
+            try {
+                Object replacement = constructor.newInstance();
+                enabled.invoke(replacement, false);
+                globallyEnabled.invoke(replacement, global.getBoolean(original));
+                factor.invoke(replacement, 1f);
+                return build.invoke(replacement);
+            } catch (Throwable ignored) {
+                return original;
+            }
         });
     }
 }

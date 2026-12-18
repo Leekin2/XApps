@@ -43,8 +43,9 @@ final class WalletPayment {
         // HyperOS does not copy the wallet role into the NFC setting (or the other way round),
         // so set both: the role for the double press, the setting for the tap at the reader.
         String serviceComponent = paymentService(context.getPackageManager()).replace("'", "'\\''");
-        String setting = "case \"$(settings --user " + user + " get secure " + DEFAULT + ")\" in " + GMS + "/*) ;; "
-                + "*) settings --user " + user + " put secure " + DEFAULT + " '" + serviceComponent + "' || exit 1;; esac";
+        String setting = "cur=$(settings --user " + user + " get secure " + DEFAULT + " 2>/dev/null | head -n 1 | tr -d '\\r'); "
+                + "if [ \"$cur\" != '" + serviceComponent + "' ]; then "
+                + "settings --user " + user + " put secure " + DEFAULT + " '" + serviceComponent + "' || exit 1; fi";
         RootShell.run((roleIsGoogle ? "" : "cmd role add-role-holder --user " + user + " " + ROLE_WALLET + " " + GMS + " 0 || exit 1; "
                 // The role callback may still update the NFC setting itself; give it a moment.
                 + "sleep 0.5; ") + setting, 20);

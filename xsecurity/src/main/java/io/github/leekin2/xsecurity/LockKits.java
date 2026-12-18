@@ -7,6 +7,7 @@ import android.app.KeyguardManager;
 import android.app.NotificationManager;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
+import android.content.BroadcastReceiver;
 import android.content.ContentUris;
 import android.content.Context;
 import android.content.Intent;
@@ -137,10 +138,21 @@ final class LockKits {
     }
     static final List<String> DEFAULT = List.of(DATE, TEMP, ALARM, BATTERY);
 
-    private static final IntentFilter BATTERY_FILTER = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+    private static volatile IntentFilter batteryFilter;
     private static final Pattern NON_DIGITS = Pattern.compile("[^0-9]");
+    private static final Pattern STEP_TOKEN = Pattern.compile("\\d[\\d,\\.]*");
     private static final Pattern FIRST_INT = Pattern.compile("-?\\d+");
     private static final Pattern ONLY_NUM_DASH = Pattern.compile("[0-9-]+");
+    private static final java.util.concurrent.CopyOnWriteArrayList<WeakReference<Runnable>> STEP_LISTENERS =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+    private static final java.util.concurrent.CopyOnWriteArrayList<WeakReference<Kit>> PENDING_STEP_KITS =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    private static IntentFilter batteryFilter() {
+        IntentFilter f = batteryFilter;
+        if (f == null) { f = new IntentFilter(Intent.ACTION_BATTERY_CHANGED); batteryFilter = f; }
+        return f;
+    }
 
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "XAod-LockKits");
@@ -151,7 +163,9 @@ final class LockKits {
     // Cached reflection handles for hot-path kit updates and taps.
     private static volatile Method btIsConnected;
     private static volatile Method btGetBatteryLevel;
+    private static volatile Method btGetMetadata;
     private static volatile boolean btReflectionFailed;
+    private static volatile boolean btMetadataFailed;
     private static volatile Method nmSetZenMode;
     private static volatile Field sysUiDependencyField;
     private static volatile Method sysUiGetDepMethod;
@@ -174,7 +188,12 @@ final class LockKits {
         }
     }
 
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static volatile Handler mainHandler;
+    private static Handler mainHandler() {
+        Handler h = mainHandler;
+        if (h == null) { h = new Handler(Looper.getMainLooper()); mainHandler = h; }
+        return h;
+    }
 
     private LockKits() {
     }
@@ -226,6 +245,43 @@ final class LockKits {
     static boolean known(String id) {
         for (String k : ALL) if (k.equals(id)) return true;
         return false;
+    }
+
+    /** True when the kit is allowed on this device (phones allow all kits; tablets filter missing hardware). */
+    static boolean isKitSupported(Context context, String id) {
+        if (id == null) return false;
+        return isKitSupported(id,
+                Features.allowTelephony(context),
+                Features.allowStepCounter(context),
+                Features.allowCameraFlash(context));
+    }
+
+    static boolean isKitSupported(String id, boolean hasTelephony, boolean hasStepCounter, boolean hasCameraFlash) {
+        if (id == null) return false;
+        if (CALL.equals(id)) return hasTelephony;
+        if (STEPS.equals(id)) return hasStepCounter;
+        if (TORCH.equals(id)) return hasCameraFlash;
+        return known(id);
+    }
+
+    static List<String> availableKits(Context context) {
+        return filterSupported(context, java.util.Arrays.asList(ALL));
+    }
+
+    static List<String> availableEditorKits(Context context) {
+        return filterSupported(context, java.util.Arrays.asList(EDITOR_CATALOG));
+    }
+
+    static List<String> filterSupported(Context context, List<String> ids) {
+        List<String> out = new ArrayList<>();
+        if (ids == null || ids.isEmpty()) return out;
+        boolean tel = Features.allowTelephony(context);
+        boolean step = Features.allowStepCounter(context);
+        boolean flash = Features.allowCameraFlash(context);
+        for (String id : ids) {
+            if (isKitSupported(id, tel, step, flash)) out.add(id);
+        }
+        return out;
     }
 
     /** Splits the kits into rows of four slots; kits that do not fit are left out. */
@@ -281,7 +337,7 @@ final class LockKits {
         float dp = context.getResources().getDisplayMetrics().density;
         int size = Math.round(64 * dp), gap = Math.round(12 * dp);
         List<Kit> kits = new ArrayList<>();
-        for (List<String> ids : rows(order)) {
+        for (List<String> ids : rows(filterSupported(context, order))) {
             LinearLayout row = new LinearLayout(context);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER);
@@ -330,24 +386,40 @@ final class LockKits {
             Intent batteryIntent = null;
             boolean batteryRead = false;
             List<Value> values = new ArrayList<>(ids.size());
-            for (String id : ids) {
+            for (int i = 0; i < ids.size(); i++) {
+                String id = ids.get(i);
                 if (!weatherRead && (TEMP.equals(id) || SUN.equals(id) || UV.equals(id) || AQI.equals(id) || WEATHER.equals(id))) {
                     weather = Weather.read(app);
                     weatherRead = true;
                 }
                 if (!batteryRead && (BATTERY.equals(id) || DEVICE.equals(id))) {
-                    try { batteryIntent = app.registerReceiver(null, BATTERY_FILTER); } catch (Throwable ignored) { }
+                    try { batteryIntent = app.registerReceiver(null, batteryFilter()); } catch (Throwable ignored) { }
                     batteryRead = true;
                 }
                 Value v;
                 try { v = value(app, id, weather, batteryIntent); } catch (Throwable t) { v = null; }
+                if (STEPS.equals(id) && (v == null || (sensorBurstActive && "0".equals(v.value)))) {
+                    // Remember this Kit weakly so when the 1-shot hardware sensor responds (~10ms),
+                    // it redraws immediately without waiting for the next 60s time tick.
+                    Kit pending = refs.get(i).get();
+                    if (pending != null) trackPendingStepKit(pending);
+                }
                 if (v == null && preview) v = sample(id);
                 values.add(v);
             }
-            MAIN.post(() -> {
+            mainHandler().post(() -> {
                 for (int i = 0; i < refs.size(); i++) {
                     Kit k = refs.get(i).get();
-                    if (k != null) k.set(values.get(i));
+                    if (k == null) continue;
+                    Value v = values.get(i);
+                    // Avoid overwriting a step count that arrived from the 1-shot sensor burst while fill() was running.
+                    if (STEPS.equals(k.id) && (v == null || "0".equals(v.value))) {
+                        int cached = STEP_TRACKER.cachedFor(todayDayKey());
+                        if (cached > 0 || (v == null && cached >= 0)) {
+                            v = new Value(cached / 10000f, String.valueOf(cached), "", null);
+                        }
+                    }
+                    k.set(v);
                 }
             });
         });
@@ -414,11 +486,10 @@ final class LockKits {
                 return new Value(p, DateFormat.getTimeFormat(context).format(next), day ? "sunset" : "sunrise", null);
             }
             case STEPS: {
-                String steps = steps(context);
-                if (steps == null) return null;
-                int n = 0;
-                try { n = Integer.parseInt(NON_DIGITS.matcher(steps).replaceAll("")); } catch (NumberFormatException ignored) { }
-                return new Value(n / 10000f, steps, "", null);
+                StepData data = readStepData(context);
+                if (data == null || data.steps < 0) return null;
+                int goal = data.goal > 0 ? data.goal : 10000;
+                return new Value(data.steps / (float) goal, data.display, "", null);
             }
             case BUDS:
                 return buds();
@@ -434,8 +505,7 @@ final class LockKits {
                 watchTorch(context);
                 return new Value(torchOn ? 1f : 0f, "", word(context, torchOn ? 0 : 1), null);
             case DND: {
-                NotificationManager nm = context.getSystemService(NotificationManager.class);
-                boolean on = nm != null && nm.getCurrentInterruptionFilter() > NotificationManager.INTERRUPTION_FILTER_ALL;
+                boolean on = isDndOn(context);
                 return new Value(on ? 1f : 0f, "", word(context, on ? 0 : 1), null);
             }
             default:
@@ -467,7 +537,7 @@ final class LockKits {
                 @Override public void onTorchModeChanged(String cameraId, boolean enabled) {
                     if (cameraId != null && cameraId.equals(torchCamera)) torchOn = enabled;
                 }
-            }, MAIN);
+            }, mainHandler());
             torchWatched = true;
         } catch (Throwable ignored) { }
     }
@@ -526,28 +596,69 @@ final class LockKits {
 
     private static Intent intentFor(Context context, String id) {
         switch (id) {
-            case TIMER: return new Intent(AlarmClock.ACTION_SHOW_TIMERS);
-            case ALARM: return new Intent(AlarmClock.ACTION_SHOW_ALARMS);
+            case TIMER:
+                return new Intent(AlarmClock.ACTION_SHOW_TIMERS).putExtra("from_keyguard_shortcut", true);
+            case ALARM:
+                return new Intent(AlarmClock.ACTION_SHOW_ALARMS).putExtra("from_keyguard_shortcut", true);
             case STOPWATCH: {
-                Intent i = launch(context, "com.android.deskclock");
-                if (i != null) i.putExtra("DeskClockTabActivity.tab", 2).putExtra("tab", 2);
+                Intent i = launchFirst(context, "com.android.deskclock", "com.google.android.deskclock");
+                if (i != null) i.putExtra("DeskClockTabActivity.tab", 2).putExtra("tab", 2).putExtra("from_keyguard_shortcut", true);
                 return i;
             }
-            case CALC: return launch(context, "com.miui.calculator");
-            case NOTES: return launch(context, "com.miui.notes");
-            case RECORDER: return launch(context, "com.android.soundrecorder");
-            case CALL: return new Intent(Intent.ACTION_DIAL);
-            case WEATHER: case TEMP: case UV: case AQI: case SUN: return launch(context, "com.miui.weather2");
-            case EVENT: case DATE: return new Intent(Intent.ACTION_VIEW, CalendarContract.CONTENT_URI.buildUpon()
-                    .appendPath("time").appendPath(String.valueOf(System.currentTimeMillis())).build());
-            case STEPS: return launch(context, "com.mi.health");
-            default: return null;
+            case BATTERY:
+            case DEVICE:
+                return new Intent(Intent.ACTION_POWER_USAGE_SUMMARY);
+            case BUDS:
+                return new Intent(Settings.ACTION_BLUETOOTH_SETTINGS);
+            case CALC:
+                return launchFirst(context, "com.miui.calculator", "com.google.android.calculator");
+            case NOTES:
+                return launchFirst(context, "com.miui.notes", "com.google.android.keep");
+            case RECORDER:
+                return launchFirst(context, "com.android.soundrecorder", "com.miui.soundrecorder", "com.google.android.apps.recorder");
+            case CALL:
+                return new Intent(Intent.ACTION_DIAL);
+            case WEATHER: case TEMP: case UV: case AQI: case SUN:
+                return launchFirst(context, "com.miui.weather2", "com.xiaomi.weather");
+            case EVENT: case DATE: {
+                Intent cal = new Intent(Intent.ACTION_VIEW, CalendarContract.CONTENT_URI.buildUpon()
+                        .appendPath("time").appendPath(String.valueOf(System.currentTimeMillis())).build());
+                if (cal.resolveActivity(context.getPackageManager()) != null) return cal;
+                return launchFirst(context, "com.xiaomi.calendar", "com.android.calendar", "com.google.android.calendar");
+            }
+            case STEPS:
+                return launchFirst(context, "com.mi.health", "com.xiaomi.wearable", "com.google.android.apps.fitness");
+            default:
+                return null;
         }
+    }
+
+    private static Intent launchFirst(Context context, String... pkgs) {
+        for (String pkg : pkgs) {
+            Intent i = launch(context, pkg);
+            if (i != null) return i;
+        }
+        return null;
     }
 
     private static Intent launch(Context context, String pkg) {
         Intent i = context.getPackageManager().getLaunchIntentForPackage(pkg);
         return i == null ? null : i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    }
+
+    private static boolean isDndOn(Context context) {
+        if (context == null) return false;
+        try {
+            NotificationManager nm = context.getSystemService(NotificationManager.class);
+            if (nm != null && nm.getCurrentInterruptionFilter() > NotificationManager.INTERRUPTION_FILTER_ALL) {
+                return true;
+            }
+        } catch (Throwable ignored) { }
+        try {
+            return Settings.Global.getInt(context.getContentResolver(), "zen_mode", 0) != 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static boolean isDndRestricted(Context context) {
@@ -565,18 +676,27 @@ final class LockKits {
         try {
             NotificationManager nm = context.getSystemService(NotificationManager.class);
             if (nm == null) return;
-            boolean on = nm.getCurrentInterruptionFilter() > NotificationManager.INTERRUPTION_FILTER_ALL;
+            boolean on = isDndOn(context);
+            boolean toggled = false;
             // System UI may set the zen mode itself (as its own DND tile does).
-            Method setZen = nmSetZenMode;
-            if (setZen == null) {
-                setZen = NotificationManager.class.getMethod("setZenMode", int.class, Uri.class, String.class);
-                setZen.setAccessible(true);
-                nmSetZenMode = setZen;
+            try {
+                Method setZen = nmSetZenMode;
+                if (setZen == null) {
+                    setZen = NotificationManager.class.getMethod("setZenMode", int.class, Uri.class, String.class);
+                    setZen.setAccessible(true);
+                    nmSetZenMode = setZen;
+                }
+                setZen.invoke(nm, on ? 0 : 1, null, "XApps lock screen kit");
+                toggled = true;
+            } catch (Throwable ignored) { }
+            if (!toggled) {
+                nm.setInterruptionFilter(on
+                        ? NotificationManager.INTERRUPTION_FILTER_ALL
+                        : NotificationManager.INTERRUPTION_FILTER_PRIORITY);
             }
-            setZen.invoke(nm, on ? 0 : 1, null, "XApps lock screen kit");
             if (kit != null) {
                 WeakReference<View> kitRef = new WeakReference<>(kit);
-                MAIN.postDelayed(() -> {
+                mainHandler().postDelayed(() -> {
                     View v = kitRef.get();
                     if (v != null && v.isAttachedToWindow()) refill(v);
                 }, 250);
@@ -734,15 +854,30 @@ final class LockKits {
         }
     }
 
-    private static long todayAt(long msOfDayUtc) {
-        // Handle both epoch milliseconds and milliseconds-since-UTC-midnight.
-        if (msOfDayUtc >= 1_000_000_000_000L) return msOfDayUtc;
+    static long todayAt(long raw) {
+        return todayAt(raw, System.currentTimeMillis());
+    }
+
+    static long todayAt(long raw, long nowMs) {
+        if (raw >= 1_000_000_000L) {
+            long epochMs = raw >= 1_000_000_000_000L ? raw : raw * 1000L;
+            Calendar src = Calendar.getInstance();
+            src.setTimeInMillis(epochMs);
+            Calendar today = Calendar.getInstance();
+            today.setTimeInMillis(nowMs);
+            today.set(Calendar.HOUR_OF_DAY, src.get(Calendar.HOUR_OF_DAY));
+            today.set(Calendar.MINUTE, src.get(Calendar.MINUTE));
+            today.set(Calendar.SECOND, src.get(Calendar.SECOND));
+            today.set(Calendar.MILLISECOND, 0);
+            return today.getTimeInMillis();
+        }
         Calendar c = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+        c.setTimeInMillis(nowMs);
         c.set(Calendar.HOUR_OF_DAY, 0);
         c.set(Calendar.MINUTE, 0);
         c.set(Calendar.SECOND, 0);
         c.set(Calendar.MILLISECOND, 0);
-        return c.getTimeInMillis() + msOfDayUtc;
+        return c.getTimeInMillis() + raw;
     }
 
     private static String deviceName(Context context) {
@@ -753,83 +888,884 @@ final class LockKits {
         return Build.MODEL;
     }
 
-    private static String steps(Context context) {
-        try (Cursor c = context.getContentResolver().query(Uri.parse("content://com.mi.health.provider.main/widget/steps/simple"),
-                new String[] {"content"}, null, null, null)) {
-            if (c == null || !c.moveToFirst()) return null;
-            String value = c.getString(0);
-            return TextUtils.isEmpty(value) ? null : value;
-        } catch (Throwable t) {
+    static final class StepData {
+        final int steps;
+        final int goal;
+        final String display;
+
+        StepData(int steps, int goal, String display) {
+            this.steps = steps;
+            this.goal = goal;
+            this.display = display;
+        }
+    }
+
+    /**
+     * Parses a non-negative step count from raw strings including plain numbers ("4,321",
+     * "4321 steps"), fraction text ("4321/8000"), or JSON payloads ({"steps":4321,"goal":8000});
+     * returns -1 if invalid.
+     */
+    static int parseStepCount(String raw) {
+        if (raw == null) return -1;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return -1;
+        if (trimmed.startsWith("{")) {
+            try {
+                org.json.JSONObject obj = new org.json.JSONObject(trimmed);
+                for (String key : new String[] {"steps", "finished", "step", "count", "total", "todaySteps"}) {
+                    if (obj.has(key) && !obj.isNull(key)) {
+                        int v = obj.optInt(key, -1);
+                        if (v >= 0 && v <= 500_000) return v;
+                        int p = parseStepNumberToken(obj.optString(key, null));
+                        if (p >= 0) return p;
+                    }
+                }
+            } catch (Throwable ignored) { }
+        }
+        int slash = trimmed.indexOf('/');
+        if (slash > 0) {
+            int before = parseStepNumberToken(trimmed.substring(0, slash));
+            if (before >= 0) return before;
+        }
+        return parseStepNumberToken(trimmed);
+    }
+
+    private static int parseStepNumberToken(String raw) {
+        if (raw == null || raw.isEmpty()) return -1;
+        Matcher m = STEP_TOKEN.matcher(raw);
+        if (!m.find()) return -1;
+        String token = m.group();
+        // Distinguish decimal floats like "4321.0" / "1234.5" from thousands grouping like "8.050" / "12,345".
+        int dot = token.indexOf('.');
+        if (dot > 0 && dot == token.lastIndexOf('.') && token.indexOf(',') < 0) {
+            int fracLen = token.length() - dot - 1;
+            if (fracLen == 1 || fracLen == 2) {
+                try {
+                    long rounded = Math.round(Double.parseDouble(token));
+                    return (rounded >= 0 && rounded <= 500_000L) ? (int) rounded : -1;
+                } catch (NumberFormatException ignored) { }
+            }
+        }
+        String digits = NON_DIGITS.matcher(token).replaceAll("");
+        if (digits.isEmpty()) return -1;
+        try {
+            long val = Long.parseLong(digits);
+            if (val < 0 || val > 500_000L) return -1;
+            return (int) val;
+        } catch (NumberFormatException ignored) {
+            return -1;
+        }
+    }
+
+    /** Minimum valid YYYYDDD day key (2020-01-01) used to reject pre-NTP/RTC-reset dates. */
+    static final int MIN_VALID_DAY_KEY = 2020001;
+
+    static boolean isValidDayKey(int dayKey) {
+        return dayKey >= MIN_VALID_DAY_KEY;
+    }
+
+    /** Tracks hardware TYPE_STEP_COUNTER baseline and daily delta cleanly (pure & unit-testable). */
+    static final class StepSensorTracker {
+        int baselineDay = -1;
+        long baselineRaw = -1L;
+        long lastRaw = -1L;
+        int carriedToday = 0;
+        int lastToday = -1;
+        int lastBootCount = -1;
+        long lastSampleAtMs = 0L;
+
+        synchronized boolean restore(int day, long baseRaw, int carried, int last) {
+            return restore(day, baseRaw, baseRaw, carried, last, -1);
+        }
+
+        synchronized boolean restore(int day, long baseRaw, long prevRaw, int carried, int last, int bootCount) {
+            if (baselineDay >= 0 || !isValidDayKey(day) || carried < 0 || last < 0) return false;
+            if (baseRaw < -1L) return false;
+            baselineDay = day;
+            baselineRaw = baseRaw;
+            lastRaw = baseRaw >= 0L ? (prevRaw >= 0L ? prevRaw : baseRaw) : -1L;
+            carriedToday = Math.min(500_000, baseRaw >= 0L ? carried : last);
+            lastToday = Math.min(500_000, last);
+            lastBootCount = bootCount;
+            return true;
+        }
+
+        synchronized long[] snapshot() {
+            return new long[] {baselineDay, baselineRaw, lastRaw, carriedToday, lastToday, lastBootCount};
+        }
+
+        /** Records a verified positive step count from Mi Health / StepProvider as a Direct-Boot (BFU) fallback. */
+        synchronized boolean recordExternal(int steps, int todayKey, int bootCount) {
+            if (steps <= 0 || !isValidDayKey(todayKey)) return false;
+            // Never overwrite today's persisted record when BFU pre-NTP clock lags behind baselineDay.
+            if (baselineDay > 0 && todayKey < baselineDay) return false;
+            int clamped = Math.min(500_000, steps);
+            if (baselineDay == todayKey && lastToday >= clamped) return false;
+            baselineDay = todayKey;
+            baselineRaw = -1L;
+            lastRaw = -1L;
+            carriedToday = clamped;
+            lastToday = clamped;
+            if (bootCount >= 0) lastBootCount = bootCount;
+            return true;
+        }
+
+        synchronized boolean needsDayRollover(int todayKey) {
+            return isValidDayKey(todayKey) && baselineDay > 0 && todayKey > baselineDay;
+        }
+
+        /**
+         * Anchors a midnight (00:00) day transition without losing steps walked before the first
+         * screen wake: reuses lastRaw in the same boot session (or 0 after a reboot), resets today
+         * to 0, and keeps isStale() true so the next sample refreshes immediately.
+         */
+        synchronized boolean rolloverDay(int newDayKey, int bootCount) {
+            if (!isValidDayKey(newDayKey)) return false;
+            if (baselineDay <= 0 || newDayKey <= baselineDay) return false;
+            boolean rebooted = (bootCount >= 0 && lastBootCount >= 0 && bootCount != lastBootCount);
+            baselineDay = newDayKey;
+            carriedToday = 0;
+            if (rebooted) {
+                baselineRaw = 0L;
+                lastRaw = 0L;
+                lastBootCount = bootCount;
+            } else if (lastRaw >= 0L) {
+                baselineRaw = lastRaw;
+                if (bootCount >= 0) lastBootCount = bootCount;
+            } else {
+                baselineRaw = -1L;
+                lastRaw = -1L;
+                if (bootCount >= 0) lastBootCount = bootCount;
+            }
+            lastToday = 0;
+            lastSampleAtMs = 0L;
+            return true;
+        }
+
+        synchronized int record(long rawSteps, int todayKey, long nowMs) {
+            return record(rawSteps, todayKey, -1, -1, nowMs);
+        }
+
+        synchronized int record(long rawSteps, int todayKey, int bootDayKey, int bootCount, long nowMs) {
+            if (rawSteps < 0L || !isValidDayKey(todayKey)) return -1;
+            // BFU pre-NTP backward clock jump: never clobber today's persisted record with an older date.
+            if (baselineDay > 0 && todayKey < baselineDay) return -1;
+            if (baselineDay != todayKey) {
+                // New day or cold start with no persisted baseline for today:
+                // If the device booted today, TYPE_STEP_COUNTER only holds today's steps since boot (baselineRaw=0).
+                baselineDay = todayKey;
+                carriedToday = 0;
+                baselineRaw = (bootDayKey == todayKey) ? 0L : rawSteps;
+                lastRaw = rawSteps;
+                lastBootCount = bootCount;
+            } else {
+                boolean rebooted = (bootCount >= 0 && lastBootCount >= 0 && bootCount != lastBootCount);
+                if (baselineRaw < 0L) {
+                    // Restored from a BFU/provider snapshot (carriedToday == lastToday).
+                    // Only count post-reboot rawSteps from 0 when a real reboot occurred; in the same boot
+                    // session rawSteps already includes carriedToday, so anchor baselineRaw at rawSteps.
+                    baselineRaw = rebooted ? 0L : rawSteps;
+                    lastRaw = rawSteps;
+                    if (bootCount >= 0) lastBootCount = bootCount;
+                } else if (rebooted) {
+                    // Confirmed same-day reboot: preserve pre-reboot steps and count all post-reboot rawSteps from 0.
+                    carriedToday = (int) Math.min(500_000L, Math.max(0L, lastToday));
+                    baselineRaw = 0L;
+                    lastRaw = rawSteps;
+                    lastBootCount = bootCount;
+                } else if (rawSteps < lastRaw || rawSteps < baselineRaw) {
+                    // Same-day sensor hub reset (or reboot without bootCount): preserve today's accumulated steps.
+                    carriedToday = (int) Math.min(500_000L, Math.max(0L, lastToday));
+                    baselineRaw = rawSteps;
+                    lastRaw = rawSteps;
+                    if (bootCount >= 0) lastBootCount = bootCount;
+                } else {
+                    lastRaw = rawSteps;
+                    if (bootCount >= 0 && lastBootCount < 0) lastBootCount = bootCount;
+                }
+            }
+            lastToday = (int) Math.min(500_000L, carriedToday + Math.max(0L, rawSteps - baselineRaw));
+            lastSampleAtMs = nowMs;
+            return lastToday;
+        }
+
+        synchronized int cachedFor(int todayKey) {
+            return (isValidDayKey(todayKey) && baselineDay == todayKey && lastToday >= 0) ? lastToday : -1;
+        }
+
+        synchronized boolean isStale(int todayKey, long nowMs, long minIntervalMs) {
+            return !isValidDayKey(todayKey)
+                    || baselineDay != todayKey
+                    || lastToday < 0
+                    || lastSampleAtMs <= 0L
+                    || nowMs < lastSampleAtMs
+                    || (nowMs - lastSampleAtMs) >= minIntervalMs;
+        }
+    }
+
+    static int dayKeyForMillis(long epochMs) {
+        Calendar cal = Calendar.getInstance();
+        cal.setTimeInMillis(epochMs);
+        return cal.get(Calendar.YEAR) * 1000 + cal.get(Calendar.DAY_OF_YEAR);
+    }
+
+    private static int todayDayKey() {
+        return dayKeyForMillis(System.currentTimeMillis());
+    }
+
+    private static int bootDayKey() {
+        long bootMs = System.currentTimeMillis() - android.os.SystemClock.elapsedRealtime();
+        return dayKeyForMillis(bootMs);
+    }
+
+    private static int currentBootCount(Context context) {
+        if (context == null) return -1;
+        try {
+            return Settings.Global.getInt(context.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static final String STEP_PREFS_NAME = "xaod_step_baseline";
+    private static final long SENSOR_REFRESH_INTERVAL_MS = 15_000L;
+    private static final long SENSOR_BURST_TIMEOUT_MS = 3_000L;
+    private static final StepSensorTracker STEP_TRACKER = new StepSensorTracker();
+    private static volatile boolean sensorBurstActive;
+    private static volatile boolean stepBaselineLoaded;
+    private static volatile boolean dateReceiverRegistered;
+    private static volatile Method atCurrentApp;
+
+    /**
+     * Resolves the current host process's own Application context (e.g. com.android.systemui) so
+     * SharedPreferences and MediaSessionManager never use a foreign PluginContextWrapper (com.miui.aod).
+     */
+    static Context hostApplicationContext(Context fallback) {
+        try {
+            Method m = atCurrentApp;
+            if (m == null) {
+                m = Class.forName("android.app.ActivityThread").getMethod("currentApplication");
+                m.setAccessible(true);
+                atCurrentApp = m;
+            }
+            Object app = m.invoke(null);
+            if (app instanceof Context) return (Context) app;
+        } catch (Throwable ignored) { }
+        if (fallback == null) return null;
+        return fallback.getApplicationContext() != null ? fallback.getApplicationContext() : fallback;
+    }
+
+    private static SharedPreferences stepBaselinePrefs(Context context) {
+        Context host = hostApplicationContext(context);
+        if (host == null) return null;
+        try {
+            Context storage = host.createDeviceProtectedStorageContext();
+            return (storage != null ? storage : host).getSharedPreferences(STEP_PREFS_NAME, Context.MODE_PRIVATE);
+        } catch (Throwable ignored) {
             return null;
         }
     }
 
-    /** Battery of connected earbuds (Android reports it for most Bluetooth headsets). */
-    private static Value buds() {
-        if (!btReflectionFailed) {
+    private static void ensureStepBaselineLoaded(Context context) {
+        if (stepBaselineLoaded || context == null) return;
+        SharedPreferences sp = stepBaselinePrefs(context);
+        if (sp == null) return;
+        stepBaselineLoaded = true;
+        try {
+            int day = sp.getInt("day", -1);
+            long raw = sp.getLong("raw", -1L);
+            long lastRaw = sp.getLong("last_raw", raw);
+            int carried = sp.getInt("carried", 0);
+            int last = sp.getInt("last", -1);
+            int bootCount = sp.getInt("boot_count", -1);
+            STEP_TRACKER.restore(day, raw, lastRaw, carried, last, bootCount);
+        } catch (Throwable ignored) { }
+    }
+
+    private static void saveStepBaseline(Context context) {
+        SharedPreferences sp = stepBaselinePrefs(context);
+        if (sp == null) return;
+        try {
+            long[] snap = STEP_TRACKER.snapshot();
+            if (!isValidDayKey((int) snap[0]) || snap[4] < 0) return;
+            sp.edit()
+                    .putInt("day", (int) snap[0])
+                    .putLong("raw", snap[1])
+                    .putLong("last_raw", snap[2])
+                    .putInt("carried", (int) snap[3])
+                    .putInt("last", (int) snap[4])
+                    .putInt("boot_count", (int) snap[5])
+                    .commit();
+        } catch (Throwable ignored) { }
+    }
+
+    private static void saveStepBaselineOffMain(Context context) {
+        if (context == null) return;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            Context app = hostApplicationContext(context);
+            if (app != null) WORKER.execute(() -> saveStepBaseline(app));
+        } else {
+            saveStepBaseline(context);
+        }
+    }
+
+    private static void ensureDateChangeReceiver(Context context) {
+        if (dateReceiverRegistered || context == null) return;
+        Context host = hostApplicationContext(context);
+        if (host == null) return;
+        synchronized (STEP_TRACKER) {
+            if (dateReceiverRegistered) return;
             try {
-                BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
-                if (adapter == null || !adapter.isEnabled()) return new Value(0f, "--", "", "Buds");
-                Method connected = btIsConnected;
-                Method level = btGetBatteryLevel;
-                if (connected == null || level == null) {
-                    connected = BluetoothDevice.class.getMethod("isConnected");
-                    level = BluetoothDevice.class.getMethod("getBatteryLevel");
-                    connected.setAccessible(true);
-                    level.setAccessible(true);
-                    btIsConnected = connected;
-                    btGetBatteryLevel = level;
+                IntentFilter f = new IntentFilter(Intent.ACTION_DATE_CHANGED);
+                f.addAction(Intent.ACTION_TIMEZONE_CHANGED);
+                host.registerReceiver(new BroadcastReceiver() {
+                    @Override public void onReceive(Context c, Intent intent) {
+                        if (intent != null) onDateChanged(host);
+                    }
+                }, f, Context.RECEIVER_NOT_EXPORTED);
+                dateReceiverRegistered = true;
+            } catch (Throwable ignored) { }
+        }
+    }
+
+    /** Anchors the 00:00 day transition immediately when ACTION_DATE_CHANGED arrives. */
+    static void onDateChanged(Context context) {
+        if (context == null) return;
+        Context app = hostApplicationContext(context);
+        if (app == null) return;
+        WORKER.execute(() -> {
+            ensureStepBaselineLoaded(app);
+            int today = todayDayKey();
+            if (!isValidDayKey(today)) return;
+            if (STEP_TRACKER.needsDayRollover(today)) {
+                requestOneShotStepSample(app, true);
+            }
+        });
+    }
+
+    static boolean hasHardwareStepSensor(Context context) {
+        if (context == null) return false;
+        try {
+            android.hardware.SensorManager sm =
+                    context.getSystemService(android.hardware.SensorManager.class);
+            return sm != null && sm.getDefaultSensor(android.hardware.Sensor.TYPE_STEP_COUNTER) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean hasAnyStepSource(Context context) {
+        if (context == null) return false;
+        if (hasHardwareStepSensor(context)) return true;
+        try (android.content.ContentProviderClient cpc =
+                context.getContentResolver().acquireContentProviderClient("com.miui.providers.steps")) {
+            if (cpc != null) return true;
+        } catch (Throwable ignored) { }
+        return false;
+    }
+
+    /**
+     * Combines HyperOS StepProvider count with hardware TYPE_STEP_COUNTER fallback.
+     * Never lets an empty 0-row com.miui.providers.steps table block positive hardware steps.
+     */
+    static int selectStepCount(int systemSteps, int sensorSteps) {
+        return selectStepCount(systemSteps, sensorSteps, false);
+    }
+
+    /**
+     * Variant aware of an in-flight 1-shot sensor burst: when systemSteps == 0 and no hardware
+     * reading has arrived yet (sensorSteps < 0) while sensorPending is true, returns -1 so callers
+     * register PENDING_STEP_KITS instead of getting stuck at 0.
+     */
+    static int selectStepCount(int systemSteps, int sensorSteps, boolean sensorPending) {
+        if (systemSteps > 0) return systemSteps;
+        if (sensorSteps >= 0) return Math.max(systemSteps, sensorSteps);
+        if (sensorPending) return -1;
+        return systemSteps >= 0 ? systemSteps : -1;
+    }
+
+    static void addStepUpdateListener(Runnable listener) {
+        if (listener == null) return;
+        for (WeakReference<Runnable> ref : STEP_LISTENERS) {
+            Runnable r = ref.get();
+            if (r == null) STEP_LISTENERS.remove(ref);
+            else if (r == listener) return;
+        }
+        STEP_LISTENERS.add(new WeakReference<>(listener));
+    }
+
+    static void removeStepUpdateListener(Runnable listener) {
+        if (listener == null) return;
+        for (WeakReference<Runnable> ref : STEP_LISTENERS) {
+            Runnable r = ref.get();
+            if (r == null || r == listener) STEP_LISTENERS.remove(ref);
+        }
+    }
+
+    private static void trackPendingStepKit(Kit kit) {
+        for (WeakReference<Kit> ref : PENDING_STEP_KITS) {
+            Kit k = ref.get();
+            if (k == null) PENDING_STEP_KITS.remove(ref);
+            else if (k == kit) return;
+        }
+        PENDING_STEP_KITS.add(new WeakReference<>(kit));
+    }
+
+    private static void notifyStepListeners(int steps) {
+        mainHandler().post(() -> {
+            Value v = new Value(steps / 10000f, String.valueOf(steps), "", null);
+            for (WeakReference<Kit> ref : PENDING_STEP_KITS) {
+                Kit k = ref.get();
+                PENDING_STEP_KITS.remove(ref);
+                if (k != null && k.isAttachedToWindow()) k.set(v);
+            }
+            for (WeakReference<Runnable> ref : STEP_LISTENERS) {
+                Runnable r = ref.get();
+                if (r == null) STEP_LISTENERS.remove(ref);
+                else {
+                    try { r.run(); } catch (Throwable ignored) { }
                 }
-                Set<BluetoothDevice> bonded = adapter.getBondedDevices();
-                if (bonded != null) {
-                    for (BluetoothDevice d : bonded) {
-                        if (d == null || !Boolean.TRUE.equals(connected.invoke(d))) continue;
-                        Object batObj = level.invoke(d);
-                        if (batObj instanceof Integer && (Integer) batObj >= 0) {
-                            int battery = (Integer) batObj;
-                            String name = null;
-                            try { name = d.getAlias(); } catch (Throwable ignored) { }
-                            if (TextUtils.isEmpty(name)) name = d.getName();
-                            return new Value(battery / 100f, percent(battery), "", TextUtils.isEmpty(name) ? "Buds" : name);
+            }
+        });
+    }
+
+    static String steps(Context context) {
+        StepData data = readStepData(context);
+        return data == null ? null : data.display;
+    }
+
+    /**
+     * Reads daily steps from Mi Fitness / Mi Health (both CN com.mi.health.provider.main and
+     * Global com.xiaomi.wearable.provider.main), falling back to HyperOS system StepProvider
+     * (com.miui.providers.steps/item) and finally a 1-shot hardware TYPE_STEP_COUNTER burst.
+     */
+    static StepData readStepData(Context context) {
+        if (context == null) return null;
+        String[] uris = {
+                "content://com.mi.health.provider.main/widget/steps/simple",
+                "content://com.mi.health.provider.main/activity/steps/brief",
+                "content://com.xiaomi.wearable.provider.main/widget/steps/simple",
+                "content://com.xiaomi.wearable.provider.main/activity/steps/brief"
+        };
+        StepData fromHealth = null;
+        for (String uri : uris) {
+            fromHealth = queryMiHealthSteps(context, uri);
+            if (fromHealth != null) break;
+        }
+        if (fromHealth != null) {
+            if (fromHealth.steps > 0) {
+                ensureStepBaselineLoaded(context);
+                if (STEP_TRACKER.recordExternal(fromHealth.steps, todayDayKey(), currentBootCount(context))) {
+                    saveStepBaseline(context);
+                }
+            }
+            int goal = fromHealth.goal > 0 ? fromHealth.goal : queryMiHealthGoal(context);
+            return new StepData(fromHealth.steps, goal > 0 ? goal : 10000, fromHealth.display);
+        }
+        int systemSteps = stepsFromSystemProvider(context);
+        if (systemSteps > 0) {
+            ensureStepBaselineLoaded(context);
+            int today = todayDayKey();
+            if (STEP_TRACKER.recordExternal(systemSteps, today, currentBootCount(context))) {
+                saveStepBaseline(context);
+            }
+            int best = Math.max(systemSteps, STEP_TRACKER.cachedFor(today));
+            int goal = queryMiHealthGoal(context);
+            return new StepData(best, goal > 0 ? goal : 10000, String.valueOf(best));
+        }
+        // Even if com.miui.providers.steps exists and returns 0 rows (Global ROM / Global Mi Fitness),
+        // consult the 1-shot hardware TYPE_STEP_COUNTER burst so hardware steps are never shadowed by 0.
+        int sensorSteps = stepsFromHardwareSensor(context);
+        if (sensorSteps < 0) {
+            sensorSteps = STEP_TRACKER.cachedFor(todayDayKey());
+        }
+        int best = selectStepCount(systemSteps, sensorSteps, sensorBurstActive);
+        if (best >= 0) {
+            int goal = queryMiHealthGoal(context);
+            return new StepData(best, goal > 0 ? goal : 10000, String.valueOf(best));
+        }
+        return null;
+    }
+
+    private static StepData queryMiHealthSteps(Context context, String uriString) {
+        try (Cursor c = context.getContentResolver().query(Uri.parse(uriString), null, null, null, null)) {
+            if (c == null || !c.moveToFirst()) return null;
+            int goal = readIntColumn(c, "goal", -1);
+            // Check explicit numeric step columns first (matches KashiKits.steps() for CN & Global schemas).
+            int steps = readIntColumn(c, "steps", -1);
+            if (steps < 0) steps = readIntColumn(c, "finished", -1);
+            if (steps < 0) steps = readIntColumn(c, "step", -1);
+            if (steps >= 0) {
+                return new StepData(steps, goal, String.valueOf(steps));
+            }
+            // Widget schema ("code" + "content"): allow code absent, "0", or "200".
+            int codeIdx = c.getColumnIndex("code");
+            if (codeIdx >= 0) {
+                String code = c.getString(codeIdx);
+                if (code != null) {
+                    String trimmedCode = code.trim();
+                    if (!trimmedCode.isEmpty() && !"0".equals(trimmedCode) && !"200".equals(trimmedCode)) {
+                        return null;
+                    }
+                }
+            }
+            int contentIdx = c.getColumnIndex("content");
+            String raw = contentIdx >= 0 ? c.getString(contentIdx) : null;
+            if (raw != null && raw.trim().startsWith("{") && goal <= 0) {
+                try {
+                    int g = new org.json.JSONObject(raw.trim()).optInt("goal", -1);
+                    if (g > 0) goal = g;
+                } catch (Throwable ignored) { }
+            }
+            int parsed = parseStepCount(raw);
+            if (parsed >= 0) {
+                return new StepData(parsed, goal, String.valueOf(parsed));
+            }
+            if (codeIdx < 0 && c.getColumnCount() > 0) {
+                int firstCol = parseStepCount(c.getString(0));
+                if (firstCol >= 0) {
+                    return new StepData(firstCol, goal, String.valueOf(firstCol));
+                }
+            }
+            return null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static int queryMiHealthGoal(Context context) {
+        String[] goalUris = {
+                "content://com.mi.health.provider.main/widget/steps/goal",
+                "content://com.xiaomi.wearable.provider.main/widget/steps/goal"
+        };
+        for (String uri : goalUris) {
+            try (Cursor c = context.getContentResolver().query(Uri.parse(uri), null, null, null, null)) {
+                if (c == null || !c.moveToFirst()) continue;
+                int g = readIntColumn(c, "goal", -1);
+                if (g > 0) return g;
+                int contentIdx = c.getColumnIndex("content");
+                if (contentIdx >= 0) {
+                    int parsed = parseStepCount(c.getString(contentIdx));
+                    if (parsed > 0) return parsed;
+                }
+            } catch (Throwable ignored) { }
+        }
+        return -1;
+    }
+
+    private static int readIntColumn(Cursor c, String name, int fallback) {
+        int idx = c.getColumnIndex(name);
+        if (idx < 0 || c.isNull(idx)) return fallback;
+        try {
+            return c.getInt(idx);
+        } catch (Throwable ignored) {
+            return parseStepCount(c.getString(idx));
+        }
+    }
+
+    private static int stepsFromSystemProvider(Context context) {
+        Calendar cal = Calendar.getInstance();
+        cal.set(Calendar.HOUR_OF_DAY, 0);
+        cal.set(Calendar.MINUTE, 0);
+        cal.set(Calendar.SECOND, 0);
+        cal.set(Calendar.MILLISECOND, 0);
+        long midnightMs = cal.getTimeInMillis();
+        long midnightSec = midnightMs / 1000L;
+        int msTotal = queryStepProviderSum(context, "_begin_time >= ?", new String[] {String.valueOf(midnightMs)});
+        if (msTotal > 0) return msTotal;
+        int secTotal = queryStepProviderSum(context, "_begin_time >= ? AND _begin_time < 10000000000",
+                new String[] {String.valueOf(midnightSec)});
+        if (secTotal > 0) return secTotal;
+        return msTotal >= 0 ? msTotal : secTotal;
+    }
+
+    private static int queryStepProviderSum(Context context, String selection, String[] selectionArgs) {
+        try (Cursor c = context.getContentResolver().query(
+                Uri.parse("content://com.miui.providers.steps/item"),
+                new String[] {"_steps"},
+                selection,
+                selectionArgs,
+                null)) {
+            if (c == null) return -1;
+            int idx = c.getColumnIndex("_steps");
+            if (idx < 0) idx = 0;
+            long total = 0;
+            while (c.moveToNext()) {
+                int v = c.getInt(idx);
+                if (v > 0) total += v;
+            }
+            return (int) Math.min(Integer.MAX_VALUE, total);
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    /**
+     * One-shot hardware TYPE_STEP_COUNTER burst sampler (zero persistent listener / zero Doze drain).
+     * Registers with 0ms latency so Android immediately delivers the cached hardware counter, updates
+     * the tracker, unregisters immediately (with a 3s timeout failsafe), and notifies waiting kits.
+     */
+    private static int stepsFromHardwareSensor(Context context) {
+        try {
+            ensureStepBaselineLoaded(context);
+            ensureDateChangeReceiver(context);
+            int todayKey = todayDayKey();
+            long nowMs = android.os.SystemClock.elapsedRealtime();
+            int cached = STEP_TRACKER.cachedFor(todayKey);
+            if (isValidDayKey(todayKey) && STEP_TRACKER.isStale(todayKey, nowMs, SENSOR_REFRESH_INTERVAL_MS)) {
+                requestOneShotStepSample(context, false);
+            }
+            return cached;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static void requestOneShotStepSample(Context context, boolean rolloverOnTimeout) {
+        if (sensorBurstActive || context == null) return;
+        final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        synchronized (STEP_TRACKER) {
+            if (sensorBurstActive) return;
+            android.hardware.SensorManager sm =
+                    app.getSystemService(android.hardware.SensorManager.class);
+            android.hardware.Sensor stepSensor = sm == null ? null
+                    : sm.getDefaultSensor(android.hardware.Sensor.TYPE_STEP_COUNTER);
+            if (sm == null || stepSensor == null) {
+                if (rolloverOnTimeout) {
+                    int day = todayDayKey();
+                    if (STEP_TRACKER.rolloverDay(day, currentBootCount(app))) {
+                        saveStepBaselineOffMain(app);
+                        notifyStepListeners(0);
+                    }
+                }
+                return;
+            }
+            sensorBurstActive = true;
+            final java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final Runnable[] timeoutRef = new Runnable[1];
+            final android.hardware.SensorEventListener listener = new android.hardware.SensorEventListener() {
+                @Override
+                public void onSensorChanged(android.hardware.SensorEvent event) {
+                    if (event == null || event.values == null || event.values.length == 0) return;
+                    if (!done.compareAndSet(false, true)) return;
+                    try { sm.unregisterListener(this); } catch (Throwable ignored) { }
+                    if (timeoutRef[0] != null) mainHandler().removeCallbacks(timeoutRef[0]);
+                    sensorBurstActive = false;
+                    float rawFloat = event.values[0];
+                    if (!Float.isFinite(rawFloat) || rawFloat < 0f) return;
+                    long raw = Math.round(rawFloat);
+                    int day = todayDayKey();
+                    if (!isValidDayKey(day)) return;
+                    int prev = STEP_TRACKER.cachedFor(day);
+                    int updated = STEP_TRACKER.record(raw, day, bootDayKey(), currentBootCount(app),
+                            android.os.SystemClock.elapsedRealtime());
+                    if (updated >= 0) {
+                        saveStepBaselineOffMain(app);
+                        if (updated != prev || !PENDING_STEP_KITS.isEmpty()) {
+                            notifyStepListeners(updated);
                         }
                     }
                 }
-            } catch (NoSuchMethodException e) {
-                btReflectionFailed = true;
+
+                @Override
+                public void onAccuracyChanged(android.hardware.Sensor sensor, int accuracy) { }
+            };
+            Runnable timeout = () -> {
+                if (done.compareAndSet(false, true)) {
+                    try { sm.unregisterListener(listener); } catch (Throwable ignored) { }
+                    sensorBurstActive = false;
+                    int day = todayDayKey();
+                    if (rolloverOnTimeout && STEP_TRACKER.rolloverDay(day, currentBootCount(app))) {
+                        saveStepBaselineOffMain(app);
+                        notifyStepListeners(0);
+                    } else if (!PENDING_STEP_KITS.isEmpty() && STEP_TRACKER.cachedFor(day) < 0) {
+                        notifyStepListeners(0);
+                    }
+                }
+            };
+            timeoutRef[0] = timeout;
+            boolean ok = false;
+            try {
+                ok = sm.registerListener(listener, stepSensor,
+                        android.hardware.SensorManager.SENSOR_DELAY_NORMAL, 0, mainHandler());
             } catch (Throwable ignored) { }
+            if (ok) {
+                mainHandler().postDelayed(timeout, SENSOR_BURST_TIMEOUT_MS);
+            } else {
+                done.set(true);
+                sensorBurstActive = false;
+                if (rolloverOnTimeout) {
+                    int day = todayDayKey();
+                    if (STEP_TRACKER.rolloverDay(day, currentBootCount(app))) {
+                        saveStepBaselineOffMain(app);
+                        notifyStepListeners(0);
+                    }
+                }
+            }
         }
-        return new Value(0f, "--", "", "Buds");
     }
 
-    /** Xiaomi Weather's own provider (the AOD reads it too). */
-    private static final class Weather {
+    /** Battery of connected earbuds (reads Fast Pair / Mi Buds L/R/Case metadata first, then HFP level). */
+    private static Value buds() {
+        BudsInfo info = readBudsInfo();
+        if (info == null) return new Value(0f, "--", "", "Buds");
+        return new Value(info.level / 100f, percent(info.level), "", info.name);
+    }
+
+    static int readBudsBattery() {
+        BudsInfo info = readBudsInfo();
+        return info == null ? -1 : info.level;
+    }
+
+    private static final class BudsInfo {
+        final int level;
+        final String name;
+
+        BudsInfo(int level, String name) {
+            this.level = level;
+            this.name = name;
+        }
+    }
+
+    private static BudsInfo readBudsInfo() {
+        if (btReflectionFailed) return null;
+        try {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter == null || !adapter.isEnabled()) return null;
+            Method connected = btIsConnected;
+            Method level = btGetBatteryLevel;
+            if (connected == null || level == null) {
+                connected = BluetoothDevice.class.getMethod("isConnected");
+                level = BluetoothDevice.class.getMethod("getBatteryLevel");
+                connected.setAccessible(true);
+                level.setAccessible(true);
+                btIsConnected = connected;
+                btGetBatteryLevel = level;
+            }
+            Method meta = btGetMetadata;
+            if (meta == null && !btMetadataFailed) {
+                try {
+                    meta = BluetoothDevice.class.getMethod("getMetadata", int.class);
+                    meta.setAccessible(true);
+                    btGetMetadata = meta;
+                } catch (NoSuchMethodException e) {
+                    btMetadataFailed = true;
+                }
+            }
+            Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+            if (bonded != null) {
+                for (BluetoothDevice d : bonded) {
+                    if (d == null || !Boolean.TRUE.equals(connected.invoke(d))) continue;
+                    int battery = readBudsMetadataBattery(d, meta);
+                    if (battery < 0) {
+                        Object batObj = level.invoke(d);
+                        if (batObj instanceof Integer && (Integer) batObj >= 0 && (Integer) batObj <= 100) {
+                            battery = (Integer) batObj;
+                        }
+                    }
+                    if (battery >= 0) {
+                        String name = null;
+                        try { name = d.getAlias(); } catch (Throwable ignored) { }
+                        if (TextUtils.isEmpty(name)) name = d.getName();
+                        return new BudsInfo(battery, TextUtils.isEmpty(name) ? "Buds" : name);
+                    }
+                }
+            }
+        } catch (NoSuchMethodException e) {
+            btReflectionFailed = true;
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
+    private static int readBudsMetadataBattery(BluetoothDevice device, Method getMetadata) {
+        if (getMetadata == null) return -1;
+        // Android BluetoothDevice metadata keys: 10 = untethered left, 11 = untethered right, 12 = case.
+        int left = parseMetadataPercent(device, getMetadata, 10);
+        int right = parseMetadataPercent(device, getMetadata, 11);
+        if (left >= 0 && right >= 0) return Math.min(left, right);
+        if (left >= 0) return left;
+        if (right >= 0) return right;
+        return parseMetadataPercent(device, getMetadata, 12);
+    }
+
+    private static int parseMetadataPercent(BluetoothDevice device, Method getMetadata, int key) {
+        try {
+            Object raw = getMetadata.invoke(device, key);
+            if (!(raw instanceof byte[]) || ((byte[]) raw).length == 0) return -1;
+            int val = Integer.parseInt(new String((byte[]) raw, java.nio.charset.StandardCharsets.UTF_8).trim());
+            return val >= 0 && val <= 100 ? val : -1;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    /** Xiaomi Weather's provider: merges actualWeatherData/1, hourlyData/1, and weather fallback. */
+    static final class Weather {
         String temp, description;
-        int tempValue, low, high, uv = -1, aqi = -1;
+        int tempValue, low = Integer.MIN_VALUE, high = Integer.MIN_VALUE, uv = -1, aqi = -1;
         long sunrise = -1, sunset = -1;
 
         static Weather read(Context context) {
-            try (Cursor c = context.getContentResolver().query(Uri.parse("content://weather/weather"), null, null, null, null)) {
-                if (c == null || !c.moveToFirst()) return null;
-                Weather w = new Weather();
-                String t = col(c, "temperature");
-                if (!TextUtils.isEmpty(t)) {
-                    w.temp = t.replace("℃", "°").replace("℉", "°").trim();
-                    if (!w.temp.contains("°")) w.temp += "°";
-                    w.tempValue = number(t, 0);
+            if (context == null) return null;
+            Weather w = new Weather();
+            boolean any = false;
+            String[] uris = {
+                    "content://weather/actualWeatherData/1",
+                    "content://weather/hourlyData/1",
+                    "content://weather/weather"
+            };
+            for (String u : uris) {
+                if (mergeFromUri(context, Uri.parse(u), w)) any = true;
+                if (w.temp != null && w.low != Integer.MIN_VALUE && w.high != Integer.MIN_VALUE
+                        && w.uv >= 0 && w.aqi >= 0 && w.sunrise >= 0 && w.sunset >= 0
+                        && !TextUtils.isEmpty(w.description)) {
+                    break;
                 }
-                w.low = number(col(c, "tmplows"), w.tempValue);
-                w.high = number(col(c, "tmphighs"), w.tempValue);
-                w.uv = number(col(c, "ultraviolet"), -1);
-                w.aqi = number(col(c, "aqilevel"), -1);
-                w.sunrise = longNumber(col(c, "sunrise"));
-                w.sunset = longNumber(col(c, "sunset"));
-                for (String name : new String[] {"description", "weather_desc", "weathername", "weather"}) {
-                    String d = col(c, name);
-                    if (!TextUtils.isEmpty(d) && !ONLY_NUM_DASH.matcher(d).matches()) { w.description = d; break; }
+            }
+            if (!any) return null;
+            if (w.low == Integer.MIN_VALUE) w.low = w.tempValue;
+            if (w.high == Integer.MIN_VALUE) w.high = w.tempValue;
+            return w;
+        }
+
+        private static boolean mergeFromUri(Context context, Uri uri, Weather w) {
+            try (Cursor c = context.getContentResolver().query(uri, null, null, null, null)) {
+                if (c == null || !c.moveToFirst()) return false;
+                if (w.temp == null) {
+                    String t = col(c, "temperature");
+                    if (!TextUtils.isEmpty(t)) {
+                        String unit = col(c, "temperature_unit");
+                        boolean fahrenheit = t.contains("℉") || t.contains("F")
+                                || (unit != null && (unit.contains("F") || unit.contains("℉")));
+                        w.temp = t.replace("℃", "°").replace("℉", "°F").trim();
+                        if (!w.temp.contains("°")) w.temp += fahrenheit ? "°F" : "°";
+                        w.tempValue = number(t, 0);
+                    }
                 }
-                return w;
-            } catch (Throwable t) {
-                return null;
+                if (w.low == Integer.MIN_VALUE) {
+                    int lo = number(col(c, "tmplows"), Integer.MIN_VALUE);
+                    if (lo != Integer.MIN_VALUE) w.low = lo;
+                }
+                if (w.high == Integer.MIN_VALUE) {
+                    int hi = number(col(c, "tmphighs"), Integer.MIN_VALUE);
+                    if (hi != Integer.MIN_VALUE) w.high = hi;
+                }
+                if (w.uv < 0) w.uv = number(col(c, "ultraviolet"), -1);
+                if (w.aqi < 0) w.aqi = number(col(c, "aqilevel"), -1);
+                if (w.sunrise < 0) w.sunrise = longNumber(col(c, "sunrise"));
+                if (w.sunset < 0) w.sunset = longNumber(col(c, "sunset"));
+                if (TextUtils.isEmpty(w.description)) {
+                    for (String name : new String[] {"description", "weather_desc", "weathername", "weather"}) {
+                        String d = col(c, name);
+                        if (!TextUtils.isEmpty(d) && !ONLY_NUM_DASH.matcher(d).matches()) {
+                            w.description = d.trim();
+                            break;
+                        }
+                    }
+                }
+                return true;
+            } catch (Throwable ignored) {
+                return false;
             }
         }
 

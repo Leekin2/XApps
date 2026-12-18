@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.0.10
+
+### XApps & Module
+- **Built-in FreePPS Fast Charging:** Integrated FreePPS directly into XApps with a quick on/off toggle right next to the XApps title on the home screen (off by default). Unlocks full third-party PPS charging speeds on supported Qualcomm and MediaTek devices, reacts immediately to charger plug/unplug events with zero background polling, safely takes over any standalone FreePPS module, and preserves native Xiaomi charger handshakes.
+- **Automatic Tablet Adaptation:** Automatically detects Xiaomi, Redmi, and POCO tablets during installation and inside the app so features without matching tablet hardware (such as mobile network options, NFC Wallet, or OLED Always-on Display) are cleanly tucked under a collapsible "Unsupported on this device" section instead of showing broken options. Phones continue to receive the full XApps feature set with zero filtering. Also adds a responsive 2-column tablet layout and brings Lock Screen Kits and lock screen blur unlocks to LCD tablets.
+- **HyperOS 4.1 (Android 17) & Global/EEA Compatibility:** Expanded compatibility for HyperOS 4.0 and 4.1, Xiaomi 18 Pro Max (CN and EEA Global), and Xiaomi Pad 9 Pro Max, including dedicated hardware protection for Xiaomi XRING and MediaTek devices. Includes official Google/EEA permissions and configurations (such as Find My Device Network and OEM Google Lens support), prevents duplicate system apps on Global ROMs, waits safely for device unlock before migrating old app settings, and bundles full license and attribution notices inside the release ZIP.
+- **App Experience & Backup:** Added direct GitHub and Telegram links on the home screen, improved light/dark theme contrast, made settings backup and restore cleanly skip unsupported options on tablets, and ensured cross-section features (such as HyperOS Settings entries and Always-on Display step permissions) keep working even if another XApps section is switched off.
+
+### XGoogle
+- **Google Text-to-Speech (TTS):** Added a new toggle to route system text-to-speech through Google Speech Services instead of Xiaomi's built-in engine, while respecting any third-party TTS engine you explicitly select.
+- **Hey Google & Bluetooth Call Stability:** Added call and Bluetooth audio protection so screen-off hardware "Hey Google" cleanly pauses during phone calls and Bluetooth headset use instead of dropping calls or getting stuck offline. Also improved audio patching safety and hardware voice-detection status reporting on Android 17.
+- **Google Wallet, Lens, Assistant & Quick Share:** Fixed opening Google Wallet from the lock screen with a double press of the power button, fixed Lock Screen Google Lens Talk sessions, allowed Camera Lens and Lock Screen Lens shortcuts to work independently of the main Lens toggle, improved Circle to Search and Assistant reliability (including POCO Launcher and Second Space), fixed Quick Share Downloads chooser handling, and improved Google Passkey support on Global ROMs, Dual Apps, and Work Profiles.
+- **Google Photos:** Fixed critical issues in the unified Google Photos module affecting Video Boost routing, cache cleanup, Storage Reclaim scanning and auto-exclusions, Safe Mode protection, and cloud photo metadata loading.
+
+### XSecurity & XAod
+- **Network Acceleration for All Apps + Search:** New toggle unlocking every installed app inside Settings -> Network acceleration with smooth scrolling and a built-in search bar.
+- **Xiaomi Backup Search:** New optional toggle adding a live search bar to Xiaomi Backup & Restore app lists without affecting app selections or backup totals.
+- **Google Search from Home Screen:** New optional toggle redirecting the HyperOS Home screen search gesture to Google Search, including on HyperOS 4's native launcher.
+- **Night Eye Protection:** New optional toggle unlocking HyperOS's ambient-light Night Eye Protection feature.
+- **Game Turbo & Frame Rate Stability:** Separated Super Resolution / Frame Interpolation from GPU Tuner settings, stopped Smart Frame Rate from auto-enabling or halving frame rates at 60 Hz, prevented background service restarts and active game-list resets during gameplay, cleared per-game enhancement state when games are uninstalled, and safely quarantined unsupported XRING and MediaTek hardware.
+- **5G SA VoNR, Calls & Messages:** Fixed **VoNR** status bar icons showing as **HD+** or VoLTE on 5G SA networks (including Global/EEA ROMs and HyperOS 4.1 stacked dual-SIM icons), fixed dual-SIM Backup Calling slot detection, tightened OTP auto-copy matching, fixed Messages Yellow Pages compatibility on HyperOS 4.0 and 4.1, and blocked EU/EEA sound-dose volume reductions when high-volume warning removal is enabled.
+- **Keyboard, Flagship Mode, Themes & Privacy:** Fixed Xiaomi's enhanced bottom keyboard toolbar loading on Global/EEA ROMs and tablets, restored Flagship mode compatibility on Android 17 while keeping your real device frame in Screenshot, added EEA Global Theme verification support, fixed Anti-Peep face enrollment and tablet preview orientation, improved Find Device Google Map tile loading and idle battery usage, fixed 2-column Sidebar padding, and isolated individual features so one error cannot disable others.
+- **Always-on Display & Step Counter:** Bridged HyperOS's built-in AOD step counter directly to the phone's hardware step sensor so it works reliably with the Google Play (Global) version of Mi Fitness without CN Mi Health, preserved daily steps across reboots and midnight rollovers, improved standalone XAod permission handling on Android 17, fixed AOD edge-glow timing and darkness-sensor battery drain, and fixed scrambled Lock Screen PIN layouts on tablets and landscape screens.
+
+### XNotify
+- **Music Island Live Audio Sync Overhaul:** Rebuilt real-time music spectrum sync to follow the active music player directly, stay idle instead of falling back to a generic wave animation when volume is 0 or muted, recover cleanly after silent intros, buffering, or Bluetooth/USB/speaker output switches without freezing, and refresh album-art bar colors in real time.
+- **Charging Island, Cross-Device & Settings:** Reduced UI stutter during live charging animations and fixed remaining-time display glitches, fixed a HyperOS Settings crash when using third-party keyboards, expanded Distributed Files and tablet remote-control support across HyperOS 4.0 and 4.1, fixed Turkish character search in the tablet app picker, and improved local-network icon transfer reliability.
+
 ## 1.0.9
 
 ### XGoogle

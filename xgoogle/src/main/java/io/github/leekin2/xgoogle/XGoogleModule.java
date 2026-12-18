@@ -38,6 +38,8 @@ public final class XGoogleModule extends XposedModule {
             runIsolated("PasskeyHooks.hookSystem", () -> PasskeyHooks.hookSystem(hooks, loader));
         if (FeatureConfig.enabled(FeaturePolicy.LOCATION))
             runIsolated("LocationHooks.hookSystem", () -> LocationHooks.hookSystem(hooks, loader));
+        if (FeatureConfig.enabled(FeaturePolicy.GOOGLE_TTS))
+            runIsolated("GoogleTtsHooks.installSystemServer", () -> GoogleTtsHooks.installSystemServer(hooks, loader));
         hooks.info("SYSTEM native assistant and hotword initialization complete");
     }
 
@@ -57,7 +59,7 @@ public final class XGoogleModule extends XposedModule {
         if (TimelineHooks.handles(packageName) && FeatureConfig.enabled(FeaturePolicy.TIMELINE))
             runIsolated("TimelineHooks", () -> TimelineHooks.install(hooks, loader, packageName));
         if (PasskeyHooks.handles(packageName) && FeatureConfig.enabled(FeaturePolicy.PASSKEY))
-            runIsolated("PasskeyHooks", () -> PasskeyHooks.install(hooks, loader, packageName, sourceDir));
+            runIsolated("PasskeyHooks", () -> PasskeyHooks.install(hooks, loader, packageName, sourceDir, dataDir));
         if (PhotosUnlimitedHooks.PHOTOS.equals(packageName) && FeatureConfig.enabled(FeaturePolicy.PHOTOS_UNLIMITED))
             runIsolated("PhotosEngine", () -> {
                 try {
@@ -71,6 +73,8 @@ public final class XGoogleModule extends XposedModule {
             runIsolated("PhotosFolderHooks", () -> PhotosFolderHooks.install(hooks, loader, processName, sourceDir, dataDir));
         if ("com.android.camera".equals(packageName) && FeatureConfig.enabled(FeaturePolicy.CAMERA_LENS))
             runIsolated("CameraLensHooks", () -> CameraLensHooks.install(hooks, loader, sourceDir, dataDir));
+        if ("com.android.settings".equals(packageName) && FeatureConfig.enabled(FeaturePolicy.GOOGLE_TTS))
+            runIsolated("GoogleTtsHooks.installSettings", () -> GoogleTtsHooks.installSettings(hooks, loader));
         if ("com.android.systemui".equals(packageName) || "com.android.settings".equals(packageName)
                 || "com.google.android.apps.walletnfcrel".equals(packageName)
                 || "com.miui.voiceassist".equals(packageName)
@@ -83,7 +87,9 @@ public final class XGoogleModule extends XposedModule {
             });
             if ("com.google.android.googlequicksearchbox".equals(packageName)) {
                 runIsolated("GoogleAppFeatureHooks", () -> GoogleAppFeatureHooks.install(hooks, loader));
-                if (FeatureConfig.enabled(FeaturePolicy.LENS))
+                if (FeatureConfig.enabled(FeaturePolicy.LENS)
+                        || FeatureConfig.enabled(FeaturePolicy.CAMERA_LENS)
+                        || FeatureConfig.enabled(FeaturePolicy.QUICK_ENTRIES))
                     runIsolated("LensHooks", () -> LensHooks.install(hooks, loader, sourceDir, dataDir));
                 if (FeatureConfig.enabled(FeaturePolicy.LIVE_TRANSLATE))
                     runIsolated("LiveTranslateHooks", () -> LiveTranslateHooks.install(hooks, loader, sourceDir, dataDir));

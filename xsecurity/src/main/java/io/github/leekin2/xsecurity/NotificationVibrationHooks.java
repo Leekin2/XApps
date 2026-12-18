@@ -18,14 +18,24 @@ final class NotificationVibrationHooks {
     }
 
     void install() {
+        if (!Features.allowVibrator(Features.currentApplication())) return;
         try {
             Class<?> helper = Class.forName("com.android.server.notification.VibratorHelper", false, loader);
-            for (String name : new String[]{"createDefaultVibration", "createFallbackVibration"}) {
-                Method method = helper.getDeclaredMethod(name, boolean.class);
+            int hooked = 0;
+            for (Method method : helper.getDeclaredMethods()) {
+                String name = method.getName();
+                if (!"createDefaultVibration".equals(name) && !"createFallbackVibration".equals(name)) continue;
+                Class<?>[] p = method.getParameterTypes();
+                if (p.length < 1 || p[0] != boolean.class) continue;
+                if (!VibrationEffect.class.isAssignableFrom(method.getReturnType())) continue;
+                if (java.lang.reflect.Modifier.isAbstract(method.getModifiers())) continue;
                 hooks.install(method, chain -> Boolean.TRUE.equals(chain.getArg(0)) ? chain.proceed()
                         : VibrationEffect.createOneShot(BUZZ_MS, VibrationEffect.DEFAULT_AMPLITUDE));
+                hooks.deoptimize(method);
+                hooked++;
             }
-            hooks.info("Notification vibration: short buzz set");
+            if (hooked == 0) throw new NoSuchMethodException("VibratorHelper default/fallback methods not found");
+            hooks.info("Notification vibration: short buzz set (" + hooked + " hooks)");
         } catch (Throwable failure) {
             hooks.error("Notification vibration unavailable", failure);
         }
