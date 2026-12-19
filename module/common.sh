@@ -7,6 +7,7 @@ LEGACY_APK_HASH_FILE=/data/adb/xapps_apk.sha256
 # Current XApps signing certificate SHA-256 fingerprint (used when no prior cert is pinned on /data/adb).
 PINNED_CERT_SHA256=a5d715476898370bac43e4ea4d9954eadeaf5d512410b8e73be1fd03a9db797b
 SCOPE_VC_FILE=/data/adb/xapps_scope_vc
+GPP_OPT_IN_FILE=${XAPPS_GPP_OPT_IN:-/data/adb/xapps_gpp_on}
 # The separate modules XApps replaces; XReply was merged into XNotify 4.0.
 OLD_APPS="io.github.leekin2.xgoogle io.github.leekin2.xsecurity io.github.leekin2.xnotify io.github.leekin2.xreply io.github.leekin2.xaod"
 
@@ -89,6 +90,109 @@ is_quick_entries_enabled() {
     grep -Eq '<boolean[[:space:]]+value="true"[[:space:]]+name="feature_quick_entries"[[:space:]]*/>' "$_xapps_qp" 2>/dev/null && return 0
     return 1
   done
+  return 1
+}
+
+# Removes generated Qualcomm GPP whitelist overlays and empty overlay-only parent dirs
+# without touching any other XMLs under product/etc (permissions, sysconfig, etc.).
+cleanup_gpp_overlays() {
+  _xapps_gpp_dir="$1"
+  [ -n "$_xapps_gpp_dir" ] || return 0
+  rm -f "$_xapps_gpp_dir/system/product/etc/displayconfig/gpp_app_list" \
+        "$_xapps_gpp_dir/system/product/etc/displayconfig/gpp_app_list."*.tmp \
+        "$_xapps_gpp_dir/system/system_ext/etc/gpp_app_list" \
+        "$_xapps_gpp_dir/system/system_ext/etc/gpp_app_list."*.tmp 2>/dev/null || true
+  rmdir "$_xapps_gpp_dir/system/product/etc/displayconfig" 2>/dev/null || true
+  rmdir "$_xapps_gpp_dir/system/system_ext/etc" 2>/dev/null || true
+  rmdir "$_xapps_gpp_dir/system/system_ext" 2>/dev/null || true
+}
+
+# Returns 0 only on non-XRING, non-MediaTek devices with Qualcomm gppservice hardware.
+has_qualcomm_gpp_service() {
+  for _xapps_gp in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.product.board; do
+    _xapps_gv=$(getprop "$_xapps_gp" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    case "$_xapps_gv" in
+      *xring*|*o1_asic*|*o3_asic*) return 1 ;;
+    esac
+  done
+  _xapps_gm=$(getprop ro.soc.manufacturer 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+  _xapps_gmod=$(getprop ro.soc.model 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+  case "$_xapps_gm:$_xapps_gmod" in
+    xiaomi:o1|xiaomi:o1*|xiaomi:o3|xiaomi:o3*) return 1 ;;
+  esac
+  for _xapps_gd in ro.product.device ro.product.vendor.device ro.product.odm.device ro.product.system.device; do
+    _xapps_gdv=$(getprop "$_xapps_gd" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    case "$_xapps_gdv" in
+      dijun|jinghu|violin|yingtian|lhasa) return 1 ;;
+    esac
+  done
+  for _xapps_mp in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.mediatek.platform; do
+    _xapps_mv=$(getprop "$_xapps_mp" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    case "$_xapps_mv" in
+      mt[0-9]*|mtk|mtk_*|mtk-*|*mediatek*|*dimensity*) return 1 ;;
+    esac
+  done
+  [ -x "${XAPPS_GPP_BIN_SYSEXT:-/system_ext/bin/gppservice}" ] && return 0
+  [ -x "${XAPPS_GPP_BIN_VENDOR:-/vendor/bin/gppservice}" ] && return 0
+  [ "$(getprop ro.vendor.display.gppservice.support 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')" = "true" ] && return 0
+  return 1
+}
+
+# Fail-closed check for whether an existing XApps install explicitly opted into GPP (GT_SUPER_RES /
+# KASHI_GAME_ALL) with the XSecurity part enabled. Optional args ($1 hub_xml, $2 sec_xml, $3 state_xml)
+# allow deterministic unit testing without touching /data.
+is_gpp_opt_in_enabled_in_prefs() {
+  _xapps_st=""
+  _xapps_hp=""
+  _xapps_sp=""
+  if [ "$#" -gt 0 ]; then
+    [ -n "$1" ] && [ -r "$1" ] && [ ! -L "$1" ] && _xapps_hp="$1"
+    [ -n "${2:-}" ] && [ -r "$2" ] && [ ! -L "$2" ] && _xapps_sp="$2"
+    [ -n "${3:-}" ] && [ -r "$3" ] && [ ! -L "$3" ] && _xapps_st="$3"
+  else
+    for _cand in "/data/user/0/$XAPPS_PKG/shared_prefs/xapps_gpp_opt_in_state.xml" \
+                 "/data/data/$XAPPS_PKG/shared_prefs/xapps_gpp_opt_in_state.xml"; do
+      [ -r "$_cand" ] && [ ! -L "$_cand" ] && { _xapps_st="$_cand"; break; }
+    done
+    for _cand in "/data/user/0/$XAPPS_PKG/shared_prefs/xapps_hub_switches.xml" \
+                 "/data/data/$XAPPS_PKG/shared_prefs/xapps_hub_switches.xml"; do
+      [ -r "$_cand" ] && [ ! -L "$_cand" ] && { _xapps_hp="$_cand"; break; }
+    done
+    for _cand in "/data/user/0/$XAPPS_PKG/shared_prefs/xsecurity_switches.xml" \
+                 "/data/data/$XAPPS_PKG/shared_prefs/xsecurity_switches.xml"; do
+      [ -r "$_cand" ] && [ ! -L "$_cand" ] && { _xapps_sp="$_cand"; break; }
+    done
+  fi
+  if [ -n "$_xapps_st" ]; then
+    if grep -Eq '<boolean[[:space:]]+name="effective_opt_in"[[:space:]]+value="true"[[:space:]]*/>' "$_xapps_st" 2>/dev/null ||
+       grep -Eq '<boolean[[:space:]]+value="true"[[:space:]]+name="effective_opt_in"[[:space:]]*/>' "$_xapps_st" 2>/dev/null; then
+      return 0
+    fi
+    if grep -Eq '<boolean[[:space:]]+name="effective_opt_in"[[:space:]]+value="false"[[:space:]]*/>' "$_xapps_st" 2>/dev/null ||
+       grep -Eq '<boolean[[:space:]]+value="false"[[:space:]]+name="effective_opt_in"[[:space:]]*/>' "$_xapps_st" 2>/dev/null; then
+      return 1
+    fi
+  fi
+  if [ -n "$_xapps_hp" ]; then
+    if grep -Eq '<boolean[[:space:]]+name="security"[[:space:]]+value="false"[[:space:]]*/>' "$_xapps_hp" 2>/dev/null ||
+       grep -Eq '<boolean[[:space:]]+value="false"[[:space:]]+name="security"[[:space:]]*/>' "$_xapps_hp" 2>/dev/null; then
+      return 1
+    fi
+  fi
+  if [ -n "$_xapps_sp" ]; then
+    if grep -Eq '<boolean[[:space:]]+[^>]*name="kashi_game_all"[^>]*/>' "$_xapps_sp" 2>/dev/null; then
+      if grep -Eq '<boolean[[:space:]]+name="kashi_game_all"[[:space:]]+value="true"[[:space:]]*/>' "$_xapps_sp" 2>/dev/null ||
+         grep -Eq '<boolean[[:space:]]+value="true"[[:space:]]+name="kashi_game_all"[[:space:]]*/>' "$_xapps_sp" 2>/dev/null; then
+        return 0
+      fi
+      return 1
+    fi
+    if grep -Eq '<boolean[[:space:]]+name="gt_super_res"[[:space:]]+value="true"[[:space:]]*/>' "$_xapps_sp" 2>/dev/null ||
+       grep -Eq '<boolean[[:space:]]+value="true"[[:space:]]+name="gt_super_res"[[:space:]]*/>' "$_xapps_sp" 2>/dev/null; then
+      return 0
+    fi
+    return 1
+  fi
   return 1
 }
 

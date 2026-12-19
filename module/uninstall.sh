@@ -68,7 +68,7 @@ for target in /product/etc/displayconfig/gpp_app_list /system_ext/etc/gpp_app_li
         umount "$target" 2>/dev/null || umount -l "$target" 2>/dev/null
     fi
 done
-rm -rf /data/adb/xapps_gpp_sync.lock /data/adb/xapps_gpp_sync.lock.stale.* /data/adb/.xapps_gpp_sync.lock /data/adb/.xapps-setup.* /data/xapps_fw /data/adb/xapps_freepps.lock.ctl /data/adb/xapps_freepps.lock.ctl.stale.*
+rm -rf /data/adb/xapps_gpp_sync.lock /data/adb/xapps_gpp_sync.lock.stale.* /data/adb/.xapps_gpp_sync.lock /data/adb/xapps_gpp_gb.*.tmp /data/adb/.xapps-setup.* /data/xapps_fw /data/adb/xapps_freepps.lock.ctl /data/adb/xapps_freepps.lock.ctl.stale.*
 rm -f /data/adb/xapps_google_mount_off \
     /data/adb/xapps_dsp_off \
     /data/adb/xapps_freepps /data/adb/xapps_freepps.* \
@@ -76,11 +76,12 @@ rm -f /data/adb/xapps_google_mount_off \
     /data/adb/xapps_apk.cert \
     /data/adb/xapps_apk.sha256 \
     /data/adb/xapps_scope_vc /data/adb/xapps_scope_vc.* \
+    /data/adb/xapps_gpp_on /data/adb/xapps_gpp_on.* \
     /data/adb/xapps_gpp_app_list /data/adb/xapps_gpp_app_list.* \
     /data/adb/xapps_gpp_stock_list /data/adb/xapps_gpp_stock_list.* \
     /data/adb/xapps_gpp_stock_fp \
     /data/adb/xapps_gpp_extra_pkgs /data/adb/xapps_gpp_extra_pkgs.* \
-    /data/adb/xapps_gpp_pm3.* \
+    /data/adb/xapps_gpp_pm3.* /data/adb/xapps_gpp_games.* \
     /data/adb/xgoogle_granted.dump.* /data/adb/xgoogle_granted.tmp.* /data/adb/xgoogle_granted.wl.* \
     /data/adb/xgoogle_keys_backup.tmp.*
 

@@ -6,6 +6,6 @@ plugins {
 
 // One version for the app and every module's "version" texts.
 ext {
-    xappsVersionCode = 150
+    xappsVersionCode = 151
     xappsVersionName = '1.0.10'
 }

@@ -8,6 +8,7 @@ import android.os.SystemClock;
 import android.util.Log;
 import io.github.leekin2.xapps.common.DeviceCapabilities;
 import io.github.leekin2.xapps.common.RootShell;
+import io.github.leekin2.xsecurity.GppOptInSync;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -31,7 +32,8 @@ public final class GameInstallReceiver extends BroadcastReceiver {
     private static final String TAG = "XApps";
     public static final String ACTION_SYNC_GPP = "io.github.leekin2.xapps.SYNC_GPP_GAMES";
     public static final String EXTRA_PACKAGE = "pkg";
-    private static final String SCRIPT_PATH = "/data/adb/modules/xapps/sync-gpp-games.sh";
+    public static final String OPT_IN_FLAG = GppOptInSync.OPT_IN_FLAG;
+    private static final String SCRIPT_PATH = GppOptInSync.SYNC_SCRIPT;
     private static final String JOYOSE_PACKAGE = "com.xiaomi.joyose";
     private static final int PER_USER_RANGE = 100_000;
     private static final Pattern VALID_PKG = Pattern.compile("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$");
@@ -88,6 +90,9 @@ public final class GameInstallReceiver extends BroadcastReceiver {
         }
         if (pkg != null && !isValidPackageName(pkg)) {
             Log.w(TAG, "Ignoring GPP sync request for invalid package name: " + pkg);
+            return;
+        }
+        if (!isOptInEnabled(appContext)) {
             return;
         }
 
@@ -163,6 +168,10 @@ public final class GameInstallReceiver extends BroadcastReceiver {
 
     static boolean isValidPackageName(String pkg) {
         return pkg != null && pkg.length() <= MAX_PKG_LENGTH && VALID_PKG.matcher(pkg).matches();
+    }
+
+    static boolean isOptInEnabled(Context context) {
+        return GppOptInSync.isOptInEnabledLocally(context);
     }
 
     private static void pruneRecentLocked(long now) {
@@ -271,8 +280,9 @@ public final class GameInstallReceiver extends BroadcastReceiver {
 
     /**
      * Builds the root command for {@code sync-gpp-games.sh} with {@code --no-kill} (never kills
-     * gppservice during live gameplay) and a POSIX watchdog so timeouts terminate the child script
-     * cleanly via SIGTERM/SIGKILL instead of leaving an orphaned process holding the lock.
+     * gppservice during live gameplay), an explicit opt-in flag guard ({@code /data/adb/xapps_gpp_on}),
+     * and a POSIX watchdog so timeouts terminate the child script cleanly via SIGTERM/SIGKILL instead
+     * of leaving an orphaned process holding the lock.
      */
     static String buildSyncCommand(List<String> pkgs, long shellTimeoutSeconds) {
         long watchdogSec = Math.max(2L, shellTimeoutSeconds);
@@ -284,14 +294,14 @@ public final class GameInstallReceiver extends BroadcastReceiver {
                 }
             }
         }
-        return "if [ -r " + SCRIPT_PATH + " ]; then "
+        return "if [ -f " + OPT_IN_FLAG + " ] && [ ! -L " + OPT_IN_FLAG + " ] && [ -r " + SCRIPT_PATH + " ]; then "
                 + scriptCall + " & cpid=$!; "
                 + "( sleep " + watchdogSec + "; kill -TERM \"$cpid\" 2>/dev/null; sleep 1; kill -KILL \"$cpid\" 2>/dev/null ) >/dev/null 2>&1 </dev/null & wpid=$!; "
                 + "wait \"$cpid\"; rc=$?; kill \"$wpid\" 2>/dev/null || true; exit \"$rc\"; fi";
     }
 
     private static void sync(List<String> pkgs, long timeoutSeconds) {
-        if (!DeviceCapabilities.hasGpp()) return;
+        if (!DeviceCapabilities.hasGpp() || !isOptInEnabled(appContext)) return;
         int rootTimeoutSec = (int) Math.max(3L, timeoutSeconds);
         long shellTimeoutSec = Math.max(2L, rootTimeoutSec - 1L);
         String cmd = buildSyncCommand(pkgs, shellTimeoutSec);

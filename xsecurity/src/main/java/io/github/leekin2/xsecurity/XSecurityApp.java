@@ -1,6 +1,7 @@
 package io.github.leekin2.xsecurity;
 
 import android.app.Application;
+import android.content.Context;
 import android.util.Log;
 import io.github.libxposed.service.XposedService;
 import io.github.libxposed.service.XposedServiceHelper;
@@ -23,13 +24,17 @@ public final class XSecurityApp {
     /** Called once from XApps' Application. */
     public static void start(Application app) {
         if (!started.compareAndSet(false, true)) return;
+        Context appContext = app == null ? null : app.getApplicationContext();
+        final Context ctx = appContext != null ? appContext : app;
         io.github.leekin2.xapps.common.ServiceHub.register(new XposedServiceHelper.OnServiceListener() {
             @Override public void onServiceBind(XposedService value) {
                 Log.i(Hooks.TAG, "LSPosed service bound: API " + safeApi(value));
+                GppOptInSync.attachService(ctx, value);
                 update(value);
             }
             @Override public void onServiceDied(XposedService value) {
                 Log.w(Hooks.TAG, "LSPosed service died");
+                GppOptInSync.detachService(value);
                 if (service == value) update(null);
             }
         });

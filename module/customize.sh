@@ -359,8 +359,28 @@ if [ "$stock_hotword_lib" != "1" ] && [ -f "$MODPATH/hotword-util/com.android.ho
     fi
 fi
 /system/bin/sh "$MODPATH/prepare-audio.sh"
-# Stage Qualcomm GPP game whitelist inside the module tree now so KSU/Magisk mounts it natively on the first boot.
-XAPPS_MODDIR="$MODPATH" /system/bin/sh "$MODPATH/sync-gpp-games.sh" > /dev/null 2>&1 || true
+# Qualcomm GPP whitelist overlay is strictly opt-in via /data/adb/xapps_gpp_on.
+# On upgrades from earlier builds, preserve opt-in ONLY when readable XApps preferences explicitly
+# have GT_SUPER_RES / KASHI_GAME_ALL enabled with XSecurity active on Qualcomm GPP hardware.
+GPP_OPT_IN=${XAPPS_GPP_OPT_IN:-/data/adb/xapps_gpp_on}
+if [ ! -f "$GPP_OPT_IN" ] && [ ! -L "$GPP_OPT_IN" ]; then
+    if has_qualcomm_gpp_service && is_gpp_opt_in_enabled_in_prefs; then
+        _gpp_tmp="$GPP_OPT_IN.$$.tmp"
+        if { printf '1\n' 2>/dev/null > "$_gpp_tmp"; } 2>/dev/null &&
+           chmod 0600 "$_gpp_tmp" 2>/dev/null &&
+           mv -f "$_gpp_tmp" "$GPP_OPT_IN" 2>/dev/null; then
+            :
+        else
+            rm -f "$_gpp_tmp" 2>/dev/null || true
+        fi
+    fi
+fi
+if [ -f "$GPP_OPT_IN" ] && [ ! -L "$GPP_OPT_IN" ]; then
+    XAPPS_MODDIR="$MODPATH" /system/bin/sh "$MODPATH/sync-gpp-games.sh" --no-kill > /dev/null 2>&1 || true
+else
+    XAPPS_MODDIR="$MODPATH" /system/bin/sh "$MODPATH/sync-gpp-games.sh" --cleanup --no-kill > /dev/null 2>&1 || true
+    [ -d /data/adb/modules/xapps ] && cleanup_gpp_overlays /data/adb/modules/xapps
+fi
 
 # Magic-Mount-RS does not mount /product on some versions; XGoogle's system parts live there.
 meta=$(readlink -f /data/adb/metamodule 2>/dev/null)

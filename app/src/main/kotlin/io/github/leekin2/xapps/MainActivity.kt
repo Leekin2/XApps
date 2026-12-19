@@ -22,7 +22,6 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,10 +29,8 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -582,13 +579,12 @@ class MainActivity : ComponentActivity() {
         val screenWidthDp = LocalConfiguration.current.screenWidthDp
         val isWide = screenWidthDp >= 600
         val isTwoColumn = screenWidthDp >= 720
-        val listModifier = if (isWide) {
+        val contentModifier = if (isWide) {
             Modifier
                 .widthIn(max = if (isTwoColumn) 840.dp else 720.dp)
                 .fillMaxWidth()
-                .fillMaxHeight()
         } else {
-            Modifier.fillMaxWidth().fillMaxHeight()
+            Modifier.fillMaxWidth()
         }
         val dark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
         val githubTileColor = if (dark) Color(0xFF5E6A78) else Color(0xFF2B3137)
@@ -603,14 +599,18 @@ class MainActivity : ComponentActivity() {
                 )
             }
         ) { padding ->
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                LazyColumn(
-                    listModifier.overScrollVertical(),
-                    contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 32.dp),
-                    overscrollEffect = null
-                ) {
-                    item { Status(connected, PARTS.count { switches[it.key] ?: Parts.defaultEnabled(it.key) }) }
-                    if (oldInstalled.isNotEmpty()) item {
+            LazyColumn(
+                Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                    .overScrollVertical(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 32.dp),
+                overscrollEffect = null
+            ) {
+                item { Status(connected, PARTS.count { switches[it.key] ?: Parts.defaultEnabled(it.key) }, contentModifier) }
+                if (oldInstalled.isNotEmpty()) item {
+                    Column(contentModifier) {
                         SmallTitle(stringResource(R.string.group_old), Modifier.padding(top = 6.dp))
                         Card(Modifier.padding(horizontal = 12.dp).padding(bottom = 6.dp)) {
                             oldInstalled.forEachIndexed { index, part ->
@@ -621,38 +621,45 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                    item { SmallTitle(stringResource(R.string.group_parts), Modifier.padding(top = 6.dp)) }
-                    if (isTwoColumn) {
-                        val rows = PARTS.chunked(2)
-                        rows.forEachIndexed { rowIndex, rowParts ->
-                            item(key = "parts_row_$rowIndex") {
-                                Row(
-                                    Modifier.fillMaxWidth().height(IntrinsicSize.Max).padding(horizontal = 12.dp, vertical = 6.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    rowParts.forEach { part ->
-                                        PartCard(
-                                            part, connected, isTablet, hasAodHardware, hasNfcHce, hasTelephony,
-                                            Modifier.weight(1f).fillMaxHeight(),
-                                        )
-                                    }
-                                    if (rowParts.size == 1) {
-                                        Spacer(Modifier.weight(1f))
-                                    }
+                }
+                item {
+                    Box(contentModifier) {
+                        SmallTitle(stringResource(R.string.group_parts), Modifier.padding(top = 6.dp))
+                    }
+                }
+                if (isTwoColumn) {
+                    val rows = PARTS.chunked(2)
+                    rows.forEachIndexed { rowIndex, rowParts ->
+                        item(key = "parts_row_$rowIndex") {
+                            Row(
+                                contentModifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                rowParts.forEach { part ->
+                                    PartCard(
+                                        part, connected, isTablet, hasAodHardware, hasNfcHce, hasTelephony,
+                                        Modifier.weight(1f),
+                                    )
+                                }
+                                if (rowParts.size == 1) {
+                                    Spacer(Modifier.weight(1f))
                                 }
                             }
                         }
-                    } else {
-                        PARTS.forEach { part ->
-                            item(key = part.key) {
-                                PartCard(
-                                    part, connected, isTablet, hasAodHardware, hasNfcHce, hasTelephony,
-                                    Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                )
-                            }
+                    }
+                } else {
+                    PARTS.forEach { part ->
+                        item(key = part.key) {
+                            PartCard(
+                                part, connected, isTablet, hasAodHardware, hasNfcHce, hasTelephony,
+                                contentModifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
                         }
                     }
-                    item(key = "backup") {
+                }
+                item(key = "backup") {
+                    Column(contentModifier) {
                         SmallTitle(stringResource(R.string.group_backup), Modifier.padding(top = 6.dp))
                         Card(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
                             ArrowPreference(title = stringResource(R.string.backup_export),
@@ -668,14 +675,16 @@ class MainActivity : ComponentActivity() {
                                 onClick = ::launchImport)
                         }
                     }
-                    item(key = "icon") {
-                        Card(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                            SwitchPreference(checked = iconHidden, onCheckedChange = ::changeIconHidden,
-                                title = stringResource(R.string.xapps_hide_icon), summary = stringResource(R.string.xapps_hide_icon_summary),
-                                startAction = { Tile(Icons.Rounded.VisibilityOff, null) })
-                        }
+                }
+                item(key = "icon") {
+                    Card(contentModifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                        SwitchPreference(checked = iconHidden, onCheckedChange = ::changeIconHidden,
+                            title = stringResource(R.string.xapps_hide_icon), summary = stringResource(R.string.xapps_hide_icon_summary),
+                            startAction = { Tile(Icons.Rounded.VisibilityOff, null) })
                     }
-                    item(key = "links") {
+                }
+                item(key = "links") {
+                    Column(contentModifier) {
                         SmallTitle(stringResource(R.string.group_links), Modifier.padding(top = 6.dp))
                         Card(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
                             ArrowPreference(
@@ -693,11 +702,11 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
-                    item {
-                        Text(stringResource(R.string.xapps_restart_hint) + "\n" + stringResource(R.string.xapps_version, BuildConfig.VERSION_NAME),
-                            Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary, fontSize = 12.sp)
-                    }
+                }
+                item {
+                    Text(stringResource(R.string.xapps_restart_hint) + "\n" + stringResource(R.string.xapps_version, BuildConfig.VERSION_NAME),
+                        contentModifier.padding(horizontal = 24.dp, vertical = 12.dp),
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary, fontSize = 12.sp)
                 }
             }
         }
@@ -738,7 +747,7 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun Status(connected: Boolean, activeParts: Int) {
+    private fun Status(connected: Boolean, activeParts: Int, modifier: Modifier = Modifier) {
         val colors = MiuixTheme.colorScheme
         val dark = colors.surface.luminance() < 0.5f
         val accent = if (connected) {
@@ -746,7 +755,7 @@ class MainActivity : ComponentActivity() {
         } else {
             if (dark) Color(0xFFFF6B6B) else Color(0xFFD32F2F)
         }
-        Card(Modifier.padding(horizontal = 12.dp).padding(top = 12.dp, bottom = 8.dp)) {
+        Card(modifier.padding(horizontal = 12.dp).padding(top = 12.dp, bottom = 8.dp)) {
             Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(56.dp).squircleBackground(accent.copy(alpha = 0.16f), 18.dp),
                     contentAlignment = Alignment.Center) {

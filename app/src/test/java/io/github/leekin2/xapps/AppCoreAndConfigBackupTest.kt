@@ -944,4 +944,86 @@ class AppCoreAndConfigBackupTest {
             }
         }
     }
+
+    @Test
+    fun uiSourcesAvoidIntrinsicSizeAndCardFillMaxHeightBug() {
+        val repoRoot = listOf(File("."), File("..")).firstOrNull {
+            File(it, "app/src/main/kotlin/io/github/leekin2/xapps/MainActivity.kt").isFile
+        }
+        assertNotNull("Could not locate XApps repository root", repoRoot)
+
+        val criticalUiFiles = listOf(
+            "app/src/main/kotlin/io/github/leekin2/xapps/MainActivity.kt",
+            "xgoogle/src/main/kotlin/io/github/leekin2/xgoogle/ui/MiuixScreen.kt",
+            "xgoogle/src/main/kotlin/io/github/leekin2/xgoogle/ui/MaterialScreen.kt",
+            "xsecurity/src/main/kotlin/io/github/leekin2/xsecurity/ui/MiuixScreen.kt",
+            "xsecurity/src/main/kotlin/io/github/leekin2/xsecurity/ui/MaterialScreen.kt",
+            "xnotify/src/main/kotlin/io/github/leekin2/xnotify/SettingsActivity.kt",
+        )
+        for (rel in criticalUiFiles) {
+            assertTrue("Missing expected UI source $rel", File(repoRoot, rel).isFile)
+        }
+
+        val allKotlinSources = listOf("app", "xgoogle", "xsecurity", "xnotify").flatMap { module ->
+            val srcDir = File(repoRoot, "$module/src/main/kotlin")
+            if (srcDir.isDirectory) {
+                srcDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
+            } else {
+                emptyList()
+            }
+        }
+        assertTrue("Expected Kotlin UI sources across modules", allKotlinSources.size >= criticalUiFiles.size)
+
+        val intrinsicPattern = Regex("""\bIntrinsicSize\b""")
+        val cardFillHeightPattern = Regex(
+            """\b(?:PartCard|ElevatedCard|Card)\s*\([^){]*\bfillMaxHeight\b""",
+            setOf(RegexOption.DOT_MATCHES_ALL),
+        )
+        for (file in allKotlinSources) {
+            val content = file.readText(StandardCharsets.UTF_8)
+            val relPath = file.relativeTo(repoRoot!!).path.replace('\\', '/')
+            assertFalse(
+                "IntrinsicSize must not be used in $relPath (breaks Miuix Card measurement on tablets)",
+                intrinsicPattern.containsMatchIn(content),
+            )
+            assertFalse(
+                "Card/PartCard must not combine with fillMaxHeight in $relPath",
+                cardFillHeightPattern.containsMatchIn(content),
+            )
+        }
+
+        val mainActivity = File(repoRoot, "app/src/main/kotlin/io/github/leekin2/xapps/MainActivity.kt")
+            .readText(StandardCharsets.UTF_8)
+        assertFalse(
+            "MainActivity.kt must not use fillMaxHeight (avoid stretching hub cards on wide screens)",
+            Regex("""\bfillMaxHeight\b""").containsMatchIn(mainActivity),
+        )
+        assertTrue(
+            "MainActivity.kt two-column tablet layout must align cards to Alignment.Top",
+            mainActivity.contains("isTwoColumn") && mainActivity.contains("verticalAlignment = Alignment.Top"),
+        )
+
+        val kitsActivity = File(repoRoot, "xsecurity/src/main/java/io/github/leekin2/xsecurity/KitsActivity.java")
+            .readText(StandardCharsets.UTF_8)
+        assertTrue(
+            "KitsActivity must apply top inset to non-scrolling viewport so scrolled content never slides under status bar",
+            kitsActivity.contains("v.setPadding(bars.left, bars.top, bars.right, 0)")
+                && kitsActivity.contains("container.setPadding(0, 0, 0, bars.bottom)"),
+        )
+        assertTrue(
+            "KitsActivity must inspect viewport width for split-screen/freeform sizing",
+            kitsActivity.contains("v.getWidth() > 0"),
+        )
+
+        val xsecMaterial = File(repoRoot, "xsecurity/src/main/kotlin/io/github/leekin2/xsecurity/ui/MaterialScreen.kt")
+            .readText(StandardCharsets.UTF_8)
+        assertTrue(
+            "XSecurity MaterialScreen must respect WindowInsets.safeDrawing",
+            xsecMaterial.contains("WindowInsets.safeDrawing"),
+        )
+        assertFalse(
+            "XSecurity MaterialScreen DropdownMenu must not pad menu interior by 56.dp",
+            Regex("""DropdownMenu\s*\([^)]*padding\s*\(\s*start\s*=\s*56\.dp""").containsMatchIn(xsecMaterial),
+        )
+    }
 }

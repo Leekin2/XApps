@@ -228,7 +228,7 @@ if [ -n "$MI_OS" ]; then
             # and never downgrade stock v37+ / HEXAGON_WIDEBAND system enrollment APKs.
             if [ -n "$sdk" ] && [ "$sdk" -ge 36 ] && [ -r "$apk" ] && ! has_stock_hotword_v37 "$package" && ! pm path "$package" 2>/dev/null | grep -Fq '/data/app/'; then
                 # Stream through cat: system_server receives a pipefs FD instead of an adb_data_file FD.
-                size=$(wc -c < "$apk" 2>/dev/null | tr -d '[:space:]')
+                size=$(wc -c 2>/dev/null < "$apk" | tr -d '[:space:]')
                 case "$size" in ""|*[!0-9]*) size=0 ;; esac
                 if [ "$size" -gt 0 ]; then
                     if cat "$apk" 2>/dev/null | pm install -r -S "$size" > /dev/null 2>&1; then
@@ -272,8 +272,14 @@ elif pm path com.google.android.projection.gearhead > /dev/null 2>&1; then
 fi
 # Google's permissions, and HyperOS's own permission prompts for Google apps.
 /system/bin/sh "$MODDIR/grant-google.sh" > /dev/null 2>&1
-# Sync installed games into Qualcomm GPP whitelist so hardware SR / Frame Insertion work on all games.
-/system/bin/sh "$MODDIR/sync-gpp-games.sh" > /dev/null 2>&1
+# Sync installed games into Qualcomm GPP whitelist only when explicitly opted in;
+# otherwise run cleanup so no stale gpp_app_list overlay or legacy bind-mount remains.
+GPP_OPT_IN=${XAPPS_GPP_OPT_IN:-/data/adb/xapps_gpp_on}
+if [ -f "$GPP_OPT_IN" ] && [ ! -L "$GPP_OPT_IN" ]; then
+    /system/bin/sh "$MODDIR/sync-gpp-games.sh" --boot > /dev/null 2>&1
+else
+    /system/bin/sh "$MODDIR/sync-gpp-games.sh" --cleanup --no-kill > /dev/null 2>&1
+fi
 # Run delayed setup, status update, cold-boot DSP refresh, and voice-interaction reconnect in the
 # background so root managers running boot-completed.sh sequentially are not stalled.
 (
@@ -371,7 +377,7 @@ fi
                                 p=${entry%%:*}
                                 apk=${entry#*:}
                                 if [ -r "$apk" ] && ! has_stock_hotword_v37 "$p" && ! pm path "$p" 2>/dev/null | grep -Fq '/data/app/'; then
-                                    size=$(wc -c < "$apk" 2>/dev/null | tr -d '[:space:]')
+                                    size=$(wc -c 2>/dev/null < "$apk" | tr -d '[:space:]')
                                     case "$size" in ""|*[!0-9]*) size=0 ;; esac
                                     [ "$size" -gt 0 ] && cat "$apk" 2>/dev/null | pm install -r -S "$size" > /dev/null 2>&1
                                     pm enable --user 0 "$p" > /dev/null 2>&1 || pm enable "$p" > /dev/null 2>&1

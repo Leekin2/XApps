@@ -3,17 +3,22 @@
 # into Qualcomm's GPP whitelist (/product/etc/displayconfig/gpp_app_list and /system_ext/etc/gpp_app_list)
 # via the module's native system/ overlay tree (mounted cleanly by KernelSU/Magisk/metamodule with
 # full SUS_MOUNT / umount hiding — zero runtime bind-mounts in /proc/self/mountinfo).
-# Optional flags: --no-kill (never restart gppservice live), --boot (boot-time sync).
+# Optional flags: --no-kill (never restart gppservice live), --boot (boot-time sync),
+# --cleanup (remove generated GPP overlays/legacy bind-mounts without touching props).
 # Remaining arguments: additional package names to persist and include immediately.
 
 MODDIR=${XAPPS_MODDIR:-${0%/*}}
 [ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/xapps
+ADB_DIR=${XAPPS_ADB_DIR:-/data/adb}
+OPT_IN_FLAG=${XAPPS_GPP_OPT_IN:-$ADB_DIR/xapps_gpp_on}
 
 ALLOW_KILL=1
+CLEANUP_ONLY=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-kill) ALLOW_KILL=0; shift ;;
         --boot) shift ;;
+        --cleanup) CLEANUP_ONLY=1; shift ;;
         --) shift; break ;;
         -*) shift ;;
         *) break ;;
@@ -23,122 +28,29 @@ case "$MODDIR" in
     */modules_update/*) ALLOW_KILL=0 ;;
 esac
 
-PROD_LIST=/product/etc/displayconfig/gpp_app_list
-SYSEXT_LIST=/system_ext/etc/gpp_app_list
+PROD_LIST=${XAPPS_GPP_PROD_LIST:-/product/etc/displayconfig/gpp_app_list}
+SYSEXT_LIST=${XAPPS_GPP_SYSEXT_LIST:-/system_ext/etc/gpp_app_list}
+GB_DB=${XAPPS_GPP_GB_DB:-/data/data/com.miui.securitycenter/databases/gamebooster.db}
+GPP_BIN_SYSEXT=${XAPPS_GPP_BIN_SYSEXT:-/system_ext/bin/gppservice}
+GPP_BIN_VENDOR=${XAPPS_GPP_BIN_VENDOR:-/vendor/bin/gppservice}
 
-LEGACY_LIVE_LIST=/data/adb/xapps_gpp_app_list
-STOCK_BACKUP=/data/adb/xapps_gpp_stock_list
-STOCK_FP=/data/adb/xapps_gpp_stock_fp
-EXTRA_PKGS=/data/adb/xapps_gpp_extra_pkgs
-LOCK_DIR=/data/adb/xapps_gpp_sync.lock
+LEGACY_LIVE_LIST="$ADB_DIR/xapps_gpp_app_list"
+STOCK_BACKUP="$ADB_DIR/xapps_gpp_stock_list"
+STOCK_FP="$ADB_DIR/xapps_gpp_stock_fp"
+EXTRA_PKGS="$ADB_DIR/xapps_gpp_extra_pkgs"
+LOCK_DIR="$ADB_DIR/xapps_gpp_sync.lock"
 
-# Quarantine Xiaomi XRING SoCs (O1/O3 set ro.vendor.gpp.frc.support=true for FISR without Qualcomm GPP)
-# and MediaTek platforms before touching any Qualcomm GPP props or overlay files.
-IS_XRING=0
-for prop in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.product.board; do
-    pval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    case "$pval" in
-        *xring*|*o1_asic*|*o3_asic*) IS_XRING=1; break ;;
-    esac
-done
-if [ "$IS_XRING" != "1" ]; then
-    soc_mfg=$(getprop ro.soc.manufacturer 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    soc_model=$(getprop ro.soc.model 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    case "$soc_mfg:$soc_model" in
-        xiaomi:o1|xiaomi:o1*|xiaomi:o3|xiaomi:o3*) IS_XRING=1 ;;
-    esac
-fi
-if [ "$IS_XRING" != "1" ]; then
-    for prop in ro.product.device ro.product.vendor.device ro.product.odm.device ro.product.system.device; do
-        dval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-        case "$dval" in
-            dijun|jinghu|violin|yingtian|lhasa) IS_XRING=1; break ;;
-        esac
-    done
-fi
-IS_MTK=0
-for prop in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.mediatek.platform; do
-    pval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    case "$pval" in
-        mt[0-9]*|mtk|mtk_*|mtk-*|*mediatek*|*dimensity*) IS_MTK=1; break ;;
-    esac
-done
-if [ "$IS_XRING" = "1" ] || [ "$IS_MTK" = "1" ]; then
-    exit 0
-fi
-
-# Require real Qualcomm gppservice binary or ro.vendor.display.gppservice.support=true;
-# never rely on standalone ro.vendor.gpp.frc.support=true.
-if [ ! -x /system_ext/bin/gppservice ] && [ ! -x /vendor/bin/gppservice ] &&
-   [ "$(getprop ro.vendor.display.gppservice.support 2>/dev/null | tr -d '\r')" != "true" ]; then
-    exit 0
-fi
-
-find_busybox() {
-    for bb in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
-        [ -x "$bb" ] && { printf '%s\n' "$bb"; return 0; }
-    done
-    command -v busybox 2>/dev/null || true
-}
-BB=$(find_busybox)
-
-apply_chcon() {
-    ctx="$1"
-    path="$2"
-    chcon "$ctx" "$path" 2>/dev/null && return 0
-    [ -n "$BB" ] && "$BB" chcon "$ctx" "$path" 2>/dev/null && return 0
-    return 1
-}
-
-same_file() {
-    if command -v cmp >/dev/null 2>&1; then
-        cmp -s "$1" "$2" 2>/dev/null
-        return $?
-    elif [ -n "$BB" ]; then
-        "$BB" cmp -s "$1" "$2" 2>/dev/null
-        return $?
-    fi
-    return 1
-}
-
-is_excluded_gpp_pkg() {
-    case "$1" in
-        # Dual-process Vulkan child renderer (:UnityKillsMe) stalls under forced Qualcomm GPP VPP.
-        com.mobile.legends) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
-TMP_LIST="/data/adb/xapps_gpp_app_list.$$.tmp"
-TMP_PKGS="/data/adb/xapps_gpp_app_list.$$.pkgs"
-TMP_PM3="/data/adb/xapps_gpp_pm3.$$.tmp"
-EXTRA_TMP="/data/adb/xapps_gpp_extra_pkgs.$$.tmp"
-STOCK_TMP="/data/adb/xapps_gpp_stock_list.$$.tmp"
-TMP_GB_DIR="/data/adb/xapps_gpp_gb.$$.tmp"
-
-set_prop() {
-    for rp in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop /data/adb/magisk/resetprop /sbin/resetprop /debug_ramdisk/resetprop; do
-        if [ -x "$rp" ]; then
-            "$rp" "$1" "$2" > /dev/null 2>&1
-            return $?
-        fi
-    done
-    if command -v resetprop > /dev/null 2>&1; then
-        resetprop "$1" "$2" > /dev/null 2>&1
-        return $?
-    fi
-    for mg in /data/adb/magisk/magisk /sbin/magisk /system/bin/magisk; do
-        if [ -x "$mg" ]; then
-            "$mg" resetprop "$1" "$2" > /dev/null 2>&1
-            return $?
-        fi
-    done
-    return 1
-}
+TMP_LIST="$ADB_DIR/xapps_gpp_app_list.$$.tmp"
+TMP_PKGS="$ADB_DIR/xapps_gpp_app_list.$$.pkgs"
+TMP_PM3="$ADB_DIR/xapps_gpp_pm3.$$.tmp"
+TMP_GAME_PKGS="$ADB_DIR/xapps_gpp_games.$$.tmp"
+EXTRA_TMP="$ADB_DIR/xapps_gpp_extra_pkgs.$$.tmp"
+STOCK_TMP="$ADB_DIR/xapps_gpp_stock_list.$$.tmp"
+TMP_GB_DIR="$ADB_DIR/xapps_gpp_gb.$$.tmp"
 
 LOCK_OWNED=0
 cleanup() {
-    rm -f "$TMP_LIST" "$TMP_PKGS" "$TMP_PM3" "$EXTRA_TMP" "$STOCK_TMP"
+    rm -f "$TMP_LIST" "$TMP_PKGS" "$TMP_PM3" "$TMP_GAME_PKGS" "$EXTRA_TMP" "$STOCK_TMP"
     rm -rf "$TMP_GB_DIR" 2>/dev/null || true
     if [ "$LOCK_OWNED" = "1" ] && [ -d "$LOCK_DIR" ]; then
         owner_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
@@ -157,7 +69,7 @@ acquire_lock() {
     i=0
     while [ "$i" -lt 6 ]; do
         if mkdir "$LOCK_DIR" 2>/dev/null; then
-            if printf '%s\n' "$$" > "$LOCK_DIR/pid.tmp.$$" 2>/dev/null &&
+            if printf '%s\n' "$$" 2>/dev/null > "$LOCK_DIR/pid.tmp.$$" &&
                mv -f "$LOCK_DIR/pid.tmp.$$" "$LOCK_DIR/pid" 2>/dev/null; then
                 LOCK_OWNED=1
                 return 0
@@ -197,6 +109,177 @@ acquire_lock() {
     return 1
 }
 
+cleanup_gpp_state() {
+    for legacy_tgt in "$PROD_LIST" "$SYSEXT_LIST"; do
+        if grep -Fq " $legacy_tgt " /proc/self/mountinfo 2>/dev/null &&
+           grep -F " $legacy_tgt " /proc/self/mountinfo 2>/dev/null | grep -Fq "xapps_gpp_app_list"; then
+            umount -l "$legacy_tgt" 2>/dev/null || true
+        fi
+    done
+    rm -f "$LEGACY_LIVE_LIST" 2>/dev/null || true
+    rm -f "$MODDIR/system/product/etc/displayconfig/gpp_app_list" \
+          "$MODDIR/system/product/etc/displayconfig/gpp_app_list."*.tmp \
+          "$MODDIR/system/system_ext/etc/gpp_app_list" \
+          "$MODDIR/system/system_ext/etc/gpp_app_list."*.tmp 2>/dev/null || true
+    rmdir "$MODDIR/system/product/etc/displayconfig" 2>/dev/null || true
+    rmdir "$MODDIR/system/system_ext/etc" 2>/dev/null || true
+    rmdir "$MODDIR/system/system_ext" 2>/dev/null || true
+}
+
+# Explicit opt-in gate (/data/adb/xapps_gpp_on): when disabled or when --cleanup is requested,
+# never touch vendor.gpp.* props and never generate gpp_app_list overlays; only clean up.
+if [ "$CLEANUP_ONLY" = "1" ] || [ ! -f "$OPT_IN_FLAG" ] || [ -L "$OPT_IN_FLAG" ]; then
+    acquire_lock || exit 75
+    cleanup_gpp_state
+    rm -f "$EXTRA_PKGS" 2>/dev/null || true
+    exit 0
+fi
+
+# Quarantine Xiaomi XRING SoCs (O1/O3 set ro.vendor.gpp.frc.support=true for FISR without Qualcomm GPP)
+# and MediaTek platforms before touching any Qualcomm GPP props or overlay files.
+IS_XRING=0
+for prop in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.product.board; do
+    pval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    case "$pval" in
+        *xring*|*o1_asic*|*o3_asic*) IS_XRING=1; break ;;
+    esac
+done
+if [ "$IS_XRING" != "1" ]; then
+    soc_mfg=$(getprop ro.soc.manufacturer 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    soc_model=$(getprop ro.soc.model 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    case "$soc_mfg:$soc_model" in
+        xiaomi:o1|xiaomi:o1*|xiaomi:o3|xiaomi:o3*) IS_XRING=1 ;;
+    esac
+fi
+if [ "$IS_XRING" != "1" ]; then
+    for prop in ro.product.device ro.product.vendor.device ro.product.odm.device ro.product.system.device; do
+        dval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+        case "$dval" in
+            dijun|jinghu|violin|yingtian|lhasa) IS_XRING=1; break ;;
+        esac
+    done
+fi
+IS_MTK=0
+for prop in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.mediatek.platform; do
+    pval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    case "$pval" in
+        mt[0-9]*|mtk|mtk_*|mtk-*|*mediatek*|*dimensity*) IS_MTK=1; break ;;
+    esac
+done
+if [ "$IS_XRING" = "1" ] || [ "$IS_MTK" = "1" ]; then
+    acquire_lock && cleanup_gpp_state || true
+    exit 0
+fi
+
+# Require real Qualcomm gppservice binary or ro.vendor.display.gppservice.support=true;
+# never rely on standalone ro.vendor.gpp.frc.support=true.
+if [ ! -x "$GPP_BIN_SYSEXT" ] && [ ! -x "$GPP_BIN_VENDOR" ] &&
+   [ "$(getprop ro.vendor.display.gppservice.support 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')" != "true" ]; then
+    acquire_lock && cleanup_gpp_state || true
+    exit 0
+fi
+
+find_busybox() {
+    for bb in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
+        [ -x "$bb" ] && { printf '%s\n' "$bb"; return 0; }
+    done
+    command -v busybox 2>/dev/null || true
+}
+BB=$(find_busybox)
+
+apply_chcon() {
+    ctx="$1"
+    path="$2"
+    chcon "$ctx" "$path" 2>/dev/null && return 0
+    [ -n "$BB" ] && "$BB" chcon "$ctx" "$path" 2>/dev/null && return 0
+    return 1
+}
+
+same_file() {
+    if command -v cmp >/dev/null 2>&1; then
+        cmp -s "$1" "$2" 2>/dev/null
+        return $?
+    elif [ -n "$BB" ]; then
+        "$BB" cmp -s "$1" "$2" 2>/dev/null
+        return $?
+    fi
+    return 1
+}
+
+# Reject incompatible games plus all browsers, WebViews, git/dev tools, and system/companion apps
+# so non-game packages can never leak into gpp_app_list from any source.
+is_excluded_gpp_pkg() {
+    _pkg_lc=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    case "$_pkg_lc" in
+        ""|android) return 0 ;;
+        # Dual-process Vulkan child renderer (:UnityKillsMe) stalls under forced Qualcomm GPP VPP.
+        com.mobile.legends) return 0 ;;
+        # Platform, OEM, GMS, Microsoft, and WebView packages.
+        com.android.*|com.google.android.*|com.miui.*|com.xiaomi.*|com.microsoft.*|cn.nubia.*|*webview*) return 0 ;;
+        # Browsers and Chromium/Gecko forks.
+        com.chrome.*|org.chromium.*|org.mozilla.*|com.brave.*|com.opera.*|com.vivaldi.*|com.kiwibrowser.*) return 0 ;;
+        com.ucmobile|com.ucmobile.*|mark.via|mark.via.*|com.quark.*|com.baidu.*) return 0 ;;
+        com.yandex.browser*|com.duckduckgo.*|com.sec.android.app.sbrowser*|com.samsung.android.sbrowser*) return 0 ;;
+        org.adblockplus.browser*|com.hsv.freeadblockerbrowser*|org.cromite.*|org.bromite.*|app.vanadium.*) return 0 ;;
+        org.torproject.*|net.waterfox.*|com.ecosia.*|com.alohamobile.*|com.cloudmosa.*|com.mx.browser*) return 0 ;;
+        com.naver.whale*|com.huawei.browser*|com.heytap.browser*|com.vivo.browser*|com.coloros.browser*) return 0 ;;
+        com.tencent.mtt*|com.sogou.mobile.explorer*|com.qihoo.browser*|com.ksmobile.cb*|com.soul.browser*) return 0 ;;
+        com.mmbox.xbrowser*|com.xbrowser.*|com.stoutner.privacybrowser*|info.plateaukao.einkbro*) return 0 ;;
+        *.browser|*.browser.*) return 0 ;;
+        # Developer, git, root/module, messaging, social, and quick-reply companion apps.
+        com.github.*|com.gitlab.*|io.github.leekin2.*|io.github.forkmaintainers.*|io.github.vvb2060.*) return 0 ;;
+        com.termux|com.termux.*|com.whatsapp|com.whatsapp.*|com.tencent.mm|com.tencent.mobileqq|com.tencent.tim|com.tencent.wework) return 0 ;;
+        org.telegram.*|org.thunderdog.challegram*|com.facebook.*|com.instagram.*|com.twitter.*) return 0 ;;
+        com.discord|com.discord.*|com.reddit.*|com.slack|com.slack.*|com.coolapk.*) return 0 ;;
+        *.smartglass|*.leagueconnect|*.auto.*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_verified_game_pkg() {
+    _v_pkg="$1"
+    [ -n "$_v_pkg" ] || return 1
+    if [ -s "$TMP_GAME_PKGS" ] && grep -Fqx "$_v_pkg" "$TMP_GAME_PKGS" 2>/dev/null; then
+        return 0
+    fi
+    _v_dump=$(dumpsys -t 2 package "$_v_pkg" 2>/dev/null | tr -d '\r')
+    if [ -z "$_v_dump" ]; then
+        _v_dump=$(pm dump "$_v_pkg" 2>/dev/null | tr -d '\r')
+    fi
+    [ -n "$_v_dump" ] || return 1
+    if printf '%s\n' "$_v_dump" | grep -E '^[[:space:]]+(pkgF|f)lags=\[' | head -n 1 | grep -Eq '(^|[[:space:]]|\[)IS_GAME([[:space:]]|\]|$)'; then
+        return 0
+    fi
+    if printf '%s\n' "$_v_dump" | grep -Eq '(^|[[:space:]])(appCategory|category)=0([[:space:]]|$)'; then
+        return 0
+    fi
+    return 1
+}
+
+set_prop() {
+    if [ -n "${XAPPS_RESETPROP:-}" ] && [ -x "$XAPPS_RESETPROP" ]; then
+        "$XAPPS_RESETPROP" "$1" "$2" > /dev/null 2>&1
+        return $?
+    fi
+    for rp in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop /data/adb/magisk/resetprop /sbin/resetprop /debug_ramdisk/resetprop; do
+        if [ -x "$rp" ]; then
+            "$rp" "$1" "$2" > /dev/null 2>&1
+            return $?
+        fi
+    done
+    if command -v resetprop > /dev/null 2>&1; then
+        resetprop "$1" "$2" > /dev/null 2>&1
+        return $?
+    fi
+    for mg in /data/adb/magisk/magisk /sbin/magisk /system/bin/magisk; do
+        if [ -x "$mg" ]; then
+            "$mg" resetprop "$1" "$2" > /dev/null 2>&1
+            return $?
+        fi
+    done
+    return 1
+}
+
 is_xapps_list() {
     [ -f "$1" ] && grep -Fq "Auto-synced by XApps" "$1" 2>/dev/null
 }
@@ -212,9 +295,16 @@ for legacy_tgt in "$PROD_LIST" "$SYSEXT_LIST"; do
 done
 rm -f "$LEGACY_LIVE_LIST" 2>/dev/null || true
 
-# Enable Qualcomm GPP Surface extension props immediately on GPP devices.
-[ "$(getprop vendor.gpp.create_frc_extension 2>/dev/null | tr -d '\r')" = "1" ] || set_prop vendor.gpp.create_frc_extension 1
-[ "$(getprop vendor.gpp.dynamic.settings.enable 2>/dev/null | tr -d '\r')" = "1" ] || set_prop vendor.gpp.dynamic.settings.enable 1
+# Enable Qualcomm GPP FRC Surface extension props ONLY when the user opted in AND the stock ROM
+# already declares Qualcomm FRC/G-FRC support (e.g. SM8750/SM8850 xuanyuan/piano/canoe).
+# Never force create_frc_extension=1 on non-FRC SoCs (e.g. SM8635 / Redmi Turbo 3) where libgui.so
+# crashes Chromium/WebView surfaces.
+gpp_frc_sup=$(getprop ro.vendor.gpp.frc.support 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+gpp_gfrc_sup=$(getprop ro.vendor.gpp.gfrc.support 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+if [ "$gpp_frc_sup" = "true" ] || [ "$gpp_gfrc_sup" = "true" ]; then
+    [ "$(getprop vendor.gpp.create_frc_extension 2>/dev/null | tr -d '\r')" = "1" ] || set_prop vendor.gpp.create_frc_extension 1
+    [ "$(getprop vendor.gpp.dynamic.settings.enable 2>/dev/null | tr -d '\r')" = "1" ] || set_prop vendor.gpp.dynamic.settings.enable 1
+fi
 
 # Save stock list before overlay replaces it; refresh after ROM OTA when unpatched.
 cur_fp=$(getprop ro.build.fingerprint 2>/dev/null | tr -d '\r')
@@ -238,8 +328,9 @@ if [ ! -f "$STOCK_BACKUP" ] || { [ -n "$cur_fp" ] && [ "$cur_fp" != "$prev_fp" ]
     fi
 fi
 
-# Fetch installed third-party packages once for validation and Game Turbo DB matching.
+# Fetch installed third-party packages and Android GameManager games once for validation.
 pm list packages -3 2>/dev/null | sed -n 's/^package://p' | tr -d '\r' | sort -u > "$TMP_PM3"
+dumpsys -t 5 game 2>/dev/null | tr -d '\r' | sed -n 's/.*package \([A-Za-z][A-Za-z0-9_.]*\).*/\1/p' | sort -u > "$TMP_GAME_PKGS"
 
 # Persist any newly passed package names only if valid, installed as a third-party app, and not excluded.
 # Also prune excluded dual-process render games from legacy EXTRA_PKGS files.
@@ -289,21 +380,28 @@ fi
     # 2-4. Non-stock games (filtered to exclude incompatible dual-process render games)
     {
         # 2. All Android CATEGORY_GAME / FLAG_IS_GAME packages from GameManagerService
-        dumpsys -t 5 game 2>/dev/null | tr -d '\r' | sed -n 's/.*package \([A-Za-z][A-Za-z0-9_.]*\).*/\1/p'
+        if [ -s "$TMP_GAME_PKGS" ]; then
+            cat "$TMP_GAME_PKGS"
+        fi
 
         # 3. Third-party apps registered in HyperOS Game Turbo.
         # Prefer sqlite3 with (is_del IS NULL OR is_del = 0) on a snapshot copy so deleted rows,
         # freelist pages, and quickreply_table companion apps never leak into gpp_app_list.
-        GB_DB=/data/data/com.miui.securitycenter/databases/gamebooster.db
         if [ -f "$GB_DB" ] && [ -s "$TMP_PM3" ]; then
             SQLITE_BIN=""
-            for sb in /system/bin/sqlite3 /vendor/bin/sqlite3 /data/adb/ksu/bin/sqlite3 /data/adb/ap/bin/sqlite3; do
-                if [ -x "$sb" ]; then
-                    SQLITE_BIN="$sb"
-                    break
+            if [ "${XAPPS_NO_SQLITE3:-0}" != "1" ]; then
+                if [ -n "${XAPPS_SQLITE3_BIN:-}" ] && [ -x "$XAPPS_SQLITE3_BIN" ]; then
+                    SQLITE_BIN="$XAPPS_SQLITE3_BIN"
+                else
+                    for sb in /system/bin/sqlite3 /vendor/bin/sqlite3 /data/adb/ksu/bin/sqlite3 /data/adb/ap/bin/sqlite3; do
+                        if [ -x "$sb" ]; then
+                            SQLITE_BIN="$sb"
+                            break
+                        fi
+                    done
+                    [ -n "$SQLITE_BIN" ] || SQLITE_BIN=$(command -v sqlite3 2>/dev/null || true)
                 fi
-            done
-            [ -n "$SQLITE_BIN" ] || SQLITE_BIN=$(command -v sqlite3 2>/dev/null || true)
+            fi
             SQLITE_OK=0
             if [ -n "$SQLITE_BIN" ] && mkdir -p "$TMP_GB_DIR" 2>/dev/null &&
                cp -f "$GB_DB" "$TMP_GB_DIR/gamebooster.db" 2>/dev/null; then
@@ -318,13 +416,16 @@ fi
                 rm -rf "$TMP_GB_DIR" 2>/dev/null || true
             fi
             if [ "$SQLITE_OK" != "1" ]; then
-                # Raw binary fallback when sqlite3 is absent: scan main DB file only (skip WAL churn)
-                # and filter out known non-game / companion / quick-reply package patterns.
+                # Safe raw binary fallback when sqlite3 is absent: scan main DB file only (skip WAL churn),
+                # reject every excluded browser/WebView/tool/companion package, and require Android game
+                # category/flag verification (dumpsys game or IS_GAME / category=0) so non-game apps in
+                # quickreply_table or freelist pages can never leak into gpp_app_list.
                 AWK_BIN=""
                 if [ -n "$BB" ] && "$BB" awk 'BEGIN { exit 0 }' > /dev/null 2>&1; then
                     AWK_BIN="$BB awk"
                 fi
                 [ -n "$AWK_BIN" ] || AWK_BIN=$(command -v awk 2>/dev/null || true)
+                probe_count=0
                 {
                     if [ -n "$AWK_BIN" ]; then
                         cat "$GB_DB" 2>/dev/null | tr -cs 'A-Za-z0-9._' '\n' | tr -d '\r' | grep -F '.' | $AWK_BIN '
@@ -350,10 +451,18 @@ fi
                         cat "$GB_DB" 2>/dev/null | tr -cs 'A-Za-z0-9._' '\n' | tr -d '\r' | grep -F '.' | grep -Fof "$TMP_PM3" | sort -u
                     fi
                 } | while IFS= read -r raw_pkg; do
-                    case "$raw_pkg" in
-                        ""|com.android.*|com.google.android.*|com.miui.*|com.xiaomi.*|com.microsoft.*|cn.nubia.*|com.whatsapp*|com.tencent.mm|org.telegram.*|com.facebook.*|com.instagram.*|com.twitter.*|com.discord|*.smartglass|*.leagueconnect|*.auto.*) continue ;;
-                        *) printf '%s\n' "$raw_pkg" ;;
-                    esac
+                    [ -n "$raw_pkg" ] || continue
+                    is_excluded_gpp_pkg "$raw_pkg" && continue
+                    if [ -s "$TMP_GAME_PKGS" ] && grep -Fqx "$raw_pkg" "$TMP_GAME_PKGS" 2>/dev/null; then
+                        printf '%s\n' "$raw_pkg"
+                        continue
+                    fi
+                    if [ "$probe_count" -lt 24 ]; then
+                        probe_count=$((probe_count + 1))
+                        if is_verified_game_pkg "$raw_pkg"; then
+                            printf '%s\n' "$raw_pkg"
+                        fi
+                    fi
                 done
             fi
         fi
@@ -446,8 +555,8 @@ $created_dirs}"
 
 sync_overlay_copy() {
     target="$1"
+    rel="$2"
     [ -f "$target" ] || return 0
-    rel=${target#/}
     ov="$MODDIR/system/$rel"
     rel_dir=${rel%/*}
     ensure_overlay_parents "$rel_dir" || return 0
@@ -471,8 +580,8 @@ sync_overlay_copy() {
         fi
     fi
 }
-sync_overlay_copy "$PROD_LIST"
-sync_overlay_copy "$SYSEXT_LIST"
+sync_overlay_copy "$PROD_LIST" "product/etc/displayconfig/gpp_app_list"
+sync_overlay_copy "$SYSEXT_LIST" "system_ext/etc/gpp_app_list"
 rm -f "$TMP_LIST"
 
 is_game_active() {

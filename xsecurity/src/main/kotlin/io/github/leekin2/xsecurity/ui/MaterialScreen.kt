@@ -15,10 +15,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -87,6 +93,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.github.leekin2.xsecurity.BuildConfig
@@ -103,6 +110,7 @@ fun MaterialScreen(state: UiState, actions: Actions) {
     BackHandler(state.settingsOpen) { actions.onSettings(false) }
     Scaffold(
         modifier = Modifier.fillMaxSize().nestedScroll(scroll.nestedScrollConnection),
+        contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             LargeTopAppBar(
                 title = { Text(if (state.settingsOpen) t.tabSettings else if (state.aodOnly) "XAod" else "XSecurity") },
@@ -114,6 +122,7 @@ fun MaterialScreen(state: UiState, actions: Actions) {
                 actions = {
                     if (!state.settingsOpen) IconButton(onClick = { actions.onSettings(true) }) { Icon(Icons.Rounded.Tune, t.tabSettings) }
                 },
+                windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                 scrollBehavior = scroll
             )
         }
@@ -122,12 +131,18 @@ fun MaterialScreen(state: UiState, actions: Actions) {
         val visibleSections = remember(visibleAllSections, state.unsupportedReasons) { visibleSupportedSections(state) }
         val unsupportedList = remember(visibleAllSections, state.unsupportedReasons) { unsupportedItems(visibleAllSections, state) }
         val wide = LocalConfiguration.current.screenWidthDp >= 600
+        val layoutDirection = LocalLayoutDirection.current
         val contentMod = if (wide) Modifier.widthIn(max = 720.dp).fillMaxWidth() else Modifier.fillMaxWidth()
         key(state.settingsOpen) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 32.dp)
+                contentPadding = PaddingValues(
+                    start = padding.calculateStartPadding(layoutDirection),
+                    top = padding.calculateTopPadding(),
+                    end = padding.calculateEndPadding(layoutDirection),
+                    bottom = padding.calculateBottomPadding() + 32.dp,
+                )
             ) {
                 if (state.settingsOpen) {
                     item { SettingsPage(state, t, actions, contentMod) }
@@ -473,7 +488,7 @@ private fun MenuRow(icon: ImageVector, title: String, value: String, options: Li
             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
             content = { Text(title) }
         )
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }, modifier = Modifier.padding(start = 56.dp)) {
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             options.forEachIndexed { index, option ->
                 DropdownMenuItem(text = { Text(option) }, onClick = { open = false; onSelect(index) })
             }

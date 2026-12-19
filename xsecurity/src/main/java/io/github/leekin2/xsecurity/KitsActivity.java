@@ -166,8 +166,9 @@ public final class KitsActivity extends Activity {
         note.setPadding(0, px(14), 0, 0);
         root.addView(note);
 
+        FrameLayout viewport = new FrameLayout(this);
+        viewport.setBackgroundColor(BG_COLOR);
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(BG_COLOR);
         scroll.setClipToPadding(false);
         scroll.setFillViewport(true);
         int screenWidthDp = getResources().getConfiguration().screenWidthDp;
@@ -179,11 +180,18 @@ public final class KitsActivity extends Activity {
                 contentWidth, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
         scroll.addView(container, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        scroll.setOnApplyWindowInsetsListener((v, insets) -> {
+        viewport.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        viewport.setOnApplyWindowInsetsListener((v, insets) -> {
             Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            container.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            // Keep top/horizontal system bar and cutout padding on the non-scrolling viewport so
+            // scrolled content never slides under the status bar or tablet window handle; keep
+            // bottom inset inside the scroll container for edge-to-edge scrolling.
+            v.setPadding(bars.left, bars.top, bars.right, 0);
+            container.setPadding(0, 0, 0, bars.bottom);
             if (effectiveDp > 0 && root.getLayoutParams() instanceof FrameLayout.LayoutParams lp) {
-                int avail = getResources().getDisplayMetrics().widthPixels - bars.left - bars.right;
+                int hostWidth = v.getWidth() > 0 ? v.getWidth() : getResources().getDisplayMetrics().widthPixels;
+                int avail = hostWidth - bars.left - bars.right;
                 int target = (avail > 0 && avail > px(effectiveDp))
                         ? px(effectiveDp) : ViewGroup.LayoutParams.MATCH_PARENT;
                 if (lp.width != target) {
@@ -193,9 +201,22 @@ public final class KitsActivity extends Activity {
             }
             return insets;
         });
+        if (effectiveDp > 0) {
+            viewport.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+                int avail = (right - left) - v.getPaddingLeft() - v.getPaddingRight();
+                if (avail > 0 && root.getLayoutParams() instanceof FrameLayout.LayoutParams lp) {
+                    int target = avail > px(effectiveDp)
+                            ? px(effectiveDp) : ViewGroup.LayoutParams.MATCH_PARENT;
+                    if (lp.width != target) {
+                        lp.width = target;
+                        root.setLayoutParams(lp);
+                    }
+                }
+            });
+        }
         Window window = getWindow();
         window.setDecorFitsSystemWindows(false);
-        setContentView(scroll);
+        setContentView(viewport);
         WindowInsetsController controller = window.getInsetsController();
         if (controller != null) {
             // Keep status/navigation icons light on this fixed dark surface regardless of device theme.
