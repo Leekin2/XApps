@@ -46,6 +46,9 @@ internal object FreePpsController {
         val errorReason: String? = null,
     ) {
         val isActive: Boolean get() = status == Status.ACTIVE
+        /** False when the real on/off state could not be read, so the UI must not claim "Off". */
+        val stateKnown: Boolean
+            get() = status != Status.LOADING && status != Status.ERROR && status != Status.NO_ROOT
         val pdUnverified: Boolean get() = status == Status.ACTIVE && pdValue == "0"
     }
 
@@ -64,6 +67,10 @@ internal object FreePpsController {
     fun readStatus(): Snapshot = execute("status")
 
     fun setEnabled(enabled: Boolean): Snapshot = execute(if (enabled) "enable" else "disable")
+
+    /** After a failed toggle, the daemon may still be in either state: show what is really running. */
+    internal fun resolveAfterToggle(result: Snapshot, readActual: () -> Snapshot): Snapshot =
+        if (result.status == Status.ERROR) readActual() else result
 
     private fun execute(action: String): Snapshot {
         return try {

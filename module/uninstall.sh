@@ -34,7 +34,7 @@ done
 _fp_live=""
 for _fp_pid in $_fp_cands; do
     [ -r "/proc/$_fp_pid/cmdline" ] || continue
-    _fp_arg0=$({ tr '\0' '\n' 2>/dev/null < "/proc/$_fp_pid/cmdline"; } 2>/dev/null | head -n 1)
+    _fp_arg0=$(cat "/proc/$_fp_pid/cmdline" 2>/dev/null | tr '\0' '\n' 2>/dev/null | head -n 1)
     case "$_fp_arg0" in
         xapps-freepps|*/xapps-freepps)
             kill -TERM "$_fp_pid" 2>/dev/null || kill -15 "$_fp_pid" 2>/dev/null || true
@@ -46,7 +46,7 @@ if [ -n "$_fp_live" ]; then
     sleep 1
     for _fp_pid in $_fp_live; do
         [ -r "/proc/$_fp_pid/cmdline" ] || continue
-        _fp_arg0=$({ tr '\0' '\n' 2>/dev/null < "/proc/$_fp_pid/cmdline"; } 2>/dev/null | head -n 1)
+        _fp_arg0=$(cat "/proc/$_fp_pid/cmdline" 2>/dev/null | tr '\0' '\n' 2>/dev/null | head -n 1)
         case "$_fp_arg0" in
             xapps-freepps|*/xapps-freepps)
                 kill -KILL "$_fp_pid" 2>/dev/null || kill -9 "$_fp_pid" 2>/dev/null || true
@@ -54,7 +54,7 @@ if [ -n "$_fp_live" ]; then
         esac
     done
 fi
-if [ "$({ tr -d '\r\n[:space:]' 2>/dev/null < /sys/class/power_supply/battery/status; } 2>/dev/null)" = "Discharging" ]; then
+if [ "$(cat /sys/class/power_supply/battery/status 2>/dev/null | tr -d '\r\n[:space:]')" = "Discharging" ]; then
     [ -e /sys/class/qcom-battery/pd_verifed ] && [ ! -L /sys/class/qcom-battery/pd_verifed ] &&
         { printf '0' 2>/dev/null > /sys/class/qcom-battery/pd_verifed; } 2>/dev/null || true
     [ -e /sys/class/Charging_Adapter/pd_adapter/usbpd_verifed ] && [ ! -L /sys/class/Charging_Adapter/pd_adapter/usbpd_verifed ] &&

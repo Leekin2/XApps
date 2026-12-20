@@ -107,9 +107,10 @@ ps_list_pids() {
     printf '%s\n' "$_ps_out" | sed -n "/$pat/s/^[[:space:]]*\([0-9][0-9]*\).*/\1/p"
 }
 
+# toybox tr spins forever when read() fails (process gone, sysfs error); cat stops, so it does the reading.
 read_trimmed() {
     [ -n "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] || return 1
-    { tr -d '\r\n[:space:]' 2>/dev/null < "$1"; } 2>/dev/null
+    cat "$1" 2>/dev/null | tr -d '\r\n[:space:]' 2>/dev/null
 }
 
 read_state_flag() {
@@ -232,7 +233,7 @@ read_pd_value() {
 proc_argv0() {
     p="$1"
     [ -r "$PROC_ROOT/$p/cmdline" ] || return 1
-    { tr '\0' '\n' 2>/dev/null < "$PROC_ROOT/$p/cmdline"; } 2>/dev/null | head -n 1
+    cat "$PROC_ROOT/$p/cmdline" 2>/dev/null | tr '\0' '\n' 2>/dev/null | head -n 1
 }
 
 pid_alive() {

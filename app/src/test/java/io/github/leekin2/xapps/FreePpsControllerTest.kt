@@ -18,6 +18,20 @@ import java.nio.file.Path
 class FreePpsControllerTest {
 
     @Test
+    fun failedToggleShowsTheRealStateInsteadOfOff() {
+        val running = FreePpsController.Snapshot(FreePpsController.Status.ACTIVE)
+        val timeout = FreePpsController.Snapshot(FreePpsController.Status.ERROR, errorReason = "timeout")
+        assertTrue(FreePpsController.resolveAfterToggle(timeout) { running }.isActive)
+        assertFalse(FreePpsController.resolveAfterToggle(timeout) { timeout }.stateKnown)
+
+        val off = FreePpsController.Snapshot(FreePpsController.Status.INACTIVE)
+        assertEquals(off, FreePpsController.resolveAfterToggle(off) { throw AssertionError("must not re-read") })
+        assertTrue(off.stateKnown)
+        assertFalse(FreePpsController.Snapshot(FreePpsController.Status.LOADING).stateKnown)
+        assertFalse(FreePpsController.Snapshot(FreePpsController.Status.NO_ROOT).stateKnown)
+    }
+
+    @Test
     fun parseOutputHandlesAllStatusesAndFlags() {
         val active = FreePpsController.parseOutput(
             "ACTIVE node=qcom pid=4128 pd=1 flag=1 standalone=0 took_over=1 replug=1\n"
@@ -333,6 +347,24 @@ class FreePpsControllerTest {
         val status = Files.readString(resolveModuleFile("status.sh"), StandardCharsets.UTF_8)
         assertTrue(status.contains("INFO: FreePPS active"))
         assertFalse("status.sh must not pass filename argument to Toybox sync", status.contains("sync \"\$tmp\""))
+    }
+
+    /** Toybox tr loops at 100% CPU when read() fails, so it must never read procfs/sysfs directly. */
+    @Test
+    fun moduleScriptsNeverLetTrReadProcOrSysfsDirectly() {
+        val direct = Regex("""\btr\s[^|]*<\s*"?(/proc/|/sys/|\$\{?PROC_ROOT|\$\{?[A-Z]+_NODE|\$\{?BAT_STATUS|\$1)""")
+        // The pattern must still recognise the original bug.
+        assertTrue(direct.containsMatchIn("{ tr '\\0' '\\n' 2>/dev/null < \"/proc/\$p/cmdline\"; }"))
+        assertTrue(direct.containsMatchIn("{ tr -d '\\r' 2>/dev/null < \"\$1\"; }"))
+        val scripts = resolveModuleFile("freepps-ctl.sh").parent.toFile()
+            .listFiles { f -> f.name.endsWith(".sh") }.orEmpty()
+        assertTrue(scripts.size > 5)
+        val bad = scripts.flatMap { f ->
+            f.readLines().mapIndexedNotNull { i, line ->
+                if (direct.containsMatchIn(line)) "${f.name}:${i + 1}: ${line.trim()}" else null
+            }
+        }
+        assertTrue("tr must read through cat: $bad", bad.isEmpty())
     }
 
     private fun resolveModuleFile(vararg segments: String): Path {

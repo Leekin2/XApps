@@ -37,8 +37,8 @@
     <string name="link_telegram">Telegram grubu</string>
     <string name="link_telegram_summary">Güncellemeler, destek ve geri bildirim (t.me/Xgooogle)</string>
     <string name="link_open_failed">Bağlantı açılamadı: %1$s</string>
-    <string name="freepps_state_on">Etkin</string>
-    <string name="freepps_state_off">Değil</string>
+    <string name="freepps_state_on">Açık</string>
+    <string name="freepps_state_off">Kapalı</string>
     <string name="freepps_toast_enabled">FreePPS etkinleştirildi</string>
     <string name="freepps_toast_enabled_replug">FreePPS etkinleştirildi. Tam PPS hızı için kabloyu çıkarıp takın.</string>
     <string name="freepps_toast_disabled">FreePPS devre dışı bırakıldı</string>

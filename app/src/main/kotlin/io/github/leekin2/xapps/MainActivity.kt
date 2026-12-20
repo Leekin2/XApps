@@ -507,7 +507,7 @@ class MainActivity : ComponentActivity() {
             } finally {
                 freePpsRefreshInFlight.set(false)
             }
-            val checkedAt = SystemClock.elapsedRealtime()
+            val checkedAt = if (loaded.stateKnown) SystemClock.elapsedRealtime() else 0L
             mainHandler.post {
                 if (gen == freePpsGeneration && !freePpsBusy) {
                     freePpsSnapshot = loaded
@@ -539,13 +539,15 @@ class MainActivity : ComponentActivity() {
             }
         ) {
             val result = FreePpsController.setEnabled(targetEnable)
-            val checkedAt = SystemClock.elapsedRealtime()
+            val shown = FreePpsController.resolveAfterToggle(result, FreePpsController::readStatus)
+            // An unreadable state must be re-checked on the next resume instead of being cached.
+            val checkedAt = if (shown.stateKnown) SystemClock.elapsedRealtime() else 0L
             mainHandler.post {
                 if (gen == freePpsGeneration) {
                     freePpsBusy = false
-                    freePpsSnapshot = result
+                    freePpsSnapshot = shown
                     freePpsLastCheckedAtMs = checkedAt
-                    freePpsRootDenied = result.status == FreePpsController.Status.NO_ROOT
+                    freePpsRootDenied = shown.status == FreePpsController.Status.NO_ROOT
                 }
                 val toastRes = when (result.status) {
                     FreePpsController.Status.ACTIVE -> when {
@@ -553,7 +555,7 @@ class MainActivity : ComponentActivity() {
                         result.replugHint -> R.string.freepps_toast_enabled_replug
                         result.pdUnverified -> {
                             Log.w(TAG, "FreePPS active but pd node reads 0 (node=${result.node})")
-                            R.string.freepps_toast_failed
+                            R.string.freepps_toast_enabled_replug
                         }
                         else -> R.string.freepps_toast_enabled
                     }
@@ -856,7 +858,7 @@ class MainActivity : ComponentActivity() {
             else -> 1f
         }
         val label = stringResource(R.string.freepps_label)
-        val pillText = if (loading) {
+        val pillText = if (!snapshot.stateKnown) {
             label
         } else {
             val stateText = stringResource(if (active) R.string.freepps_state_on else R.string.freepps_state_off)

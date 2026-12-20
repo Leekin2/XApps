@@ -90,7 +90,7 @@ acquire_lock() {
                 ;;
             *)
                 if ! kill -0 "$old_pid" 2>/dev/null ||
-                   ! tr '\0' ' ' 2>/dev/null < "/proc/$old_pid/cmdline" | grep -Fq 'sync-gpp-games.sh'; then
+                   ! cat "/proc/$old_pid/cmdline" 2>/dev/null | tr '\0' ' ' | grep -Fq 'sync-gpp-games.sh'; then
                     stale=1
                 fi
                 ;;
