@@ -1,6 +1,7 @@
 // Derived from MiToverG422/ONextBox, commit 1ce6ad3559c9c6ba33f8d8179b1ede55198961e2. GPL-3.0. See LICENSE and NOTICE.txt.
 package io.github.leekin2.xgoogle.migration
 
+import android.content.ContentResolver
 import android.content.Context
 import android.provider.Settings
 import io.github.leekin2.xgoogle.FeaturePolicy
@@ -93,17 +94,28 @@ internal object AssistantSettingsHooks {
                 if (assistant) 0 else 1,
             )
         }.onFailure { log("Failed to write $SECURE_DISABLE_GOOGLE_ASSIST_POWER_WAKEUP", it) }
-        runCatching {
-            Settings.Global.putInt(
-                resolver,
-                "power_button_long_press",
-                if (assistant) 5 else 1,
-            )
-        }.onFailure { log("Failed to write power_button_long_press", it) }
-        if (assistant) {
-            runCatching {
-                Settings.Global.putInt(resolver, "key_chord_power_volume_up", 2)
-            }.onFailure { log("Failed to write key_chord_power_volume_up", it) }
-        }
+        putGlobalKeepingOriginal(resolver, "power_button_long_press", if (assistant) 5 else 1, setOf("5", "1"))
+        if (assistant) putGlobalKeepingOriginal(resolver, "key_chord_power_volume_up", 2, setOf("2"))
     }
+
+    /** Remembers the phone's own value before the first change; module/uninstall.sh puts it back. */
+    private fun putGlobalKeepingOriginal(resolver: ContentResolver, key: String, value: Int, ours: Set<String>) {
+        runCatching {
+            val savedKey = SAVED_GLOBAL_PREFIX + key
+            if (Settings.Global.getString(resolver, savedKey) == null) {
+                Settings.Global.putString(resolver, savedKey, originalToSave(Settings.Global.getString(resolver, key), ours))
+            }
+            Settings.Global.putInt(resolver, key, value)
+        }.onFailure { log("Failed to write $key", it) }
+    }
+
+    /**
+     * Up to build 152 [ours] were written without saving anything, so finding one of them unsaved says
+     * nothing about the phone's own value; HyperOS ships these keys unset.
+     */
+    internal fun originalToSave(current: String?, ours: Set<String>): String =
+        if (current == null || current in ours) SAVED_UNSET else current
+
+    internal const val SAVED_GLOBAL_PREFIX = "xgoogle_saved_"
+    internal const val SAVED_UNSET = "unset"
 }

@@ -86,6 +86,16 @@ class Texts internal constructor(private val resources: Resources) {
     val locationSummary = resources.getString(R.string.location_summary)
     val googleTts = resources.getString(R.string.google_tts)
     val googleTtsSummary = resources.getString(R.string.google_tts_summary)
+    val liveCaption = resources.getString(R.string.live_caption)
+    val liveCaptionSummary = resources.getString(R.string.live_caption_summary)
+    val liveCaptionSettings = resources.getString(R.string.live_caption_settings)
+    val liveCaptionSettingsSummary = resources.getString(R.string.live_caption_settings_summary)
+    val captionInstallTitle = resources.getString(R.string.caption_install_title)
+    val captionInstallMessage = resources.getString(R.string.caption_install_message)
+    val errLiveCaptionSettings = resources.getString(R.string.err_live_caption_settings)
+    val errLiveCaptionDisableReinstall = resources.getString(R.string.err_live_caption_disable_reinstall)
+    val errLiveCaptionStore = resources.getString(R.string.err_live_caption_store)
+    val errLiveCaptionPrepare = resources.getString(R.string.err_live_caption_prepare)
     val groupOther = resources.getString(R.string.group_other)
     val hideIcon = resources.getString(R.string.hide_icon)
     val hideIconSummary = resources.getString(R.string.hide_icon_summary)
@@ -247,6 +257,7 @@ class Texts internal constructor(private val resources: Resources) {
         FeaturePolicy.POWER_KEY -> powerKey
         FeaturePolicy.LOCATION -> location
         FeaturePolicy.GOOGLE_TTS -> googleTts
+        FeaturePolicy.LIVE_CAPTION -> liveCaption
         else -> key
     }
 }

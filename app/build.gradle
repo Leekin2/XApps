@@ -67,6 +67,7 @@ dependencies {
     implementation 'top.yukonga.miuix.kmp:miuix-ui:0.9.5-rc06'
     implementation 'top.yukonga.miuix.kmp:miuix-preference:0.9.5-rc06'
     implementation 'top.yukonga.miuix.kmp:miuix-blur:0.9.5-rc06'
+    implementation 'top.yukonga.miuix.kmp:miuix-icons-symbol:0.9.5-rc06'
     implementation 'androidx.compose.material:material-icons-extended:1.7.8'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'

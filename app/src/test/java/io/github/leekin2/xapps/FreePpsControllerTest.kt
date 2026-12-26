@@ -3,6 +3,8 @@ package io.github.leekin2.xapps
 import io.github.leekin2.xapps.common.RootShell
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -13,6 +15,7 @@ import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import javax.xml.parsers.DocumentBuilderFactory
 
 /** Unit tests for FreePpsController, shared RootShell, bundled ELF64 binary, and module shell wiring. */
 class FreePpsControllerTest {
@@ -365,6 +368,91 @@ class FreePpsControllerTest {
             }
         }
         assertTrue("tr must read through cat: $bad", bad.isEmpty())
+    }
+
+    @Test
+    fun shouldExplainFreePpsCoversAllFourCombinations() {
+        assertTrue(MainActivity.shouldExplainFreePps(isActive = false, hidden = false))
+        assertFalse(MainActivity.shouldExplainFreePps(isActive = false, hidden = true))
+        assertFalse(MainActivity.shouldExplainFreePps(isActive = true, hidden = false))
+        assertFalse(MainActivity.shouldExplainFreePps(isActive = true, hidden = true))
+    }
+
+    @Test
+    fun freePpsIntroStringsPresentTranslatedAndPlaceholderFree() {
+        val locales = listOf("values", "values-es", "values-ru", "values-tr", "values-zh")
+        val keys = listOf(
+            "freepps_intro_title",
+            "freepps_intro_message",
+            "freepps_intro_yes",
+            "freepps_intro_no",
+            "freepps_intro_hide",
+        )
+        val parsed = locales.associateWith { locale ->
+            val file = resolveAppFile("src", "main", "res", locale, "strings.xml")
+            assertTrue("Missing strings.xml for $locale", Files.isRegularFile(file))
+            parseStringResources(file)
+        }
+        val tr = parsed.getValue("values-tr")
+        for (locale in locales) {
+            val map = parsed.getValue(locale)
+            for (key in keys) {
+                val value = map[key]
+                assertNotNull("$locale missing $key", value)
+                val trimmed = value!!.trim()
+                assertTrue("$locale $key must not be blank", trimmed.isNotEmpty())
+                assertFalse("$locale $key must not contain % placeholder", trimmed.contains('%'))
+                if (locale != "values-tr") {
+                    assertNotEquals("$locale $key must not match Turkish copy", tr[key], value)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun freePpsIntroConfirmAlwaysEnablesExplicitly() {
+        val source = Files.readString(
+            resolveAppFile("src", "main", "kotlin", "io", "github", "leekin2", "xapps", "MainActivity.kt"),
+            StandardCharsets.UTF_8,
+        )
+        val dialogCall = Regex("""FreePpsIntroDialog\([\s\S]*?onConfirm\s*=\s*\{([\s\S]*?)\},\s*\)""")
+            .find(source)
+        assertNotNull("MainActivity must wire FreePpsIntroDialog onConfirm", dialogCall)
+        val confirmBody = dialogCall!!.groupValues[1]
+        assertTrue(
+            "FreePpsIntroDialog onConfirm must explicitly pass true to setFreePps",
+            confirmBody.contains("setFreePps(true)"),
+        )
+        assertFalse(
+            "FreePpsIntroDialog onConfirm must not toggle based on stale state",
+            confirmBody.contains("toggleFreePps("),
+        )
+        assertTrue(
+            "setFreePps must ignore enable requests when already active",
+            source.contains("if (enable && freePpsSnapshot.isActive) return"),
+        )
+    }
+
+    private fun parseStringResources(path: Path): Map<String, String> {
+        val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(path.toFile())
+        val nodes = doc.getElementsByTagName("string")
+        val result = LinkedHashMap<String, String>()
+        for (i in 0 until nodes.length) {
+            val item = nodes.item(i)
+            val name = item.attributes?.getNamedItem("name")?.nodeValue ?: continue
+            result[name] = item.textContent ?: ""
+        }
+        return result
+    }
+
+    private fun resolveAppFile(vararg segments: String): Path {
+        var direct = Path.of("")
+        var fromRoot = Path.of("app")
+        for (seg in segments) {
+            direct = direct.resolve(seg)
+            fromRoot = fromRoot.resolve(seg)
+        }
+        return if (Files.isRegularFile(direct)) direct else fromRoot
     }
 
     private fun resolveModuleFile(vararg segments: String): Path {

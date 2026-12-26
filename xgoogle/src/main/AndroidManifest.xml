@@ -28,6 +28,9 @@
         <package android:name="com.xiaomi.scanner" />
         <!-- Android Switch: restores the Google backup that China ROMs never offer at setup. -->
         <package android:name="com.google.android.apps.restore" />
+        <!-- Live Caption: both must be installed before its switch turns on. -->
+        <package android:name="com.google.android.as" />
+        <package android:name="com.google.android.as.oss" />
         <intent><action android:name="android.nfc.cardemulation.action.HOST_APDU_SERVICE" /></intent>
     </queries>
     <application>

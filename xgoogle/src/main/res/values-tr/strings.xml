@@ -14,7 +14,7 @@
     <string name="assistant_current">Geçerli dijital asistan: %1$s</string>
     <string name="hey_google">Hey Google\'ı aç</string>
     <string name="hey_google_dsp">Ekran kapalı Hey Google (Donanım DSP)</string>
-    <string name="hey_google_dsp_summary">Ekran kapalıyken Qualcomm ADSP ile dinler. Cihazınız tetiklemiyorsa kapatıp yazılımsal (ekran açık) moda geçebilirsiniz</string>
+    <string name="hey_google_dsp_summary">Ekran kapalıyken Qualcomm ADSP ile dinler. Cihazınız tetiklemiyorsa kapatıp yazılımsal moda geçebilirsiniz; o mod yalnızca ekran açıkken çalışır, mikrofonu sürekli açık tutar ve ek pil harcar</string>
     <string name="lens">Google Lens</string>
     <string name="lens_summary">Lens\'in Çin ROM\'unda eksik kalan özelliklerini açar</string>
     <string name="live_translate">Canlı çeviri</string>
@@ -180,8 +180,18 @@
     <string name="unsupported_section_title">Bu cihazda desteklenmeyenler (%1$d)</string>
     <string name="unsupported_reason_no_nfc">Bu cihazda NFC donanımı yok</string>
     <string name="unsupported_reason_no_vibrator">Bu cihazda titreşim motoru yok</string>
-    <string name="unsupported_reason_no_adsp">Bu cihazda donanım DSP ses algılama (ADSP) yok</string>
+    <string name="unsupported_reason_no_adsp">Donanım DSP (ADSP) yok; Hey Google yazılımla dinler, ekran açıkken mikrofon sürekli çalışır ve ek pil harcar</string>
     <string name="unsupported_reason_no_telephony">Bu cihazda hücresel modem yok</string>
     <string name="unsupported_reason_no_aod">Bu ekranda Her Zaman Açık Ekran desteklenmiyor</string>
     <string name="unsupported_reason_generic">Bu cihazın donanımı tarafından desteklenmiyor</string>
+    <string name="live_caption">Canlı Altyazı</string>
+    <string name="live_caption_summary">Telefonda çalan konuşmayı yazıya çevirir. Önce Android System Intelligence ve Private Compute Services\'i kur. Diller altyazı ayarlarından indirilir, Türkçe de var. Yaklaşık 150 MB yer kaplar</string>
+    <string name="live_caption_settings">Canlı Altyazı ayarları</string>
+    <string name="live_caption_settings_summary">Dil indirin ve altyazı tercihlerini açın; hızlı ayarlar karosunu da ekleyebilirsiniz</string>
+    <string name="caption_install_title">Gerekli uygulamalar eksik</string>
+    <string name="caption_install_message">Canlı Altyazı için Android System Intelligence ve Private Compute Services kurulu olmalıdır. Eksik uygulama Play Store\'da açılsın mı?\n\nİkisini de kurduktan sonra bu anahtarı yeniden açın.</string>
+    <string name="err_live_caption_settings">Canlı Altyazı ayarları henüz hazır değil. Telefonu yeniden başlatın, sonra tekrar deneyin.</string>
+    <string name="err_live_caption_disable_reinstall">Canlı Altyazı kapatıldı ancak ek modül yeniden kurulamadı. Ek modülü yeniden kurup cihazı yeniden başlatın.</string>
+    <string name="err_live_caption_store">Play Store sayfası açılamadı. Android System Intelligence ve Private Compute Services uygulamalarını kurup tekrar deneyin.</string>
+    <string name="err_live_caption_prepare">Canlı Altyazı hazırlanamadı. Depolamada yer açın, Android System Intelligence ve Private Compute Services uygulamalarının kurulu olduğunu kontrol edip anahtarı yeniden açın.</string>
 </resources>

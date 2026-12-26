@@ -46,6 +46,7 @@ public final class XGoogleAuditTest {
         assertFalse(FeaturePolicy.defaultValue(FeaturePolicy.WALLET));
         assertFalse(FeaturePolicy.defaultValue(FeaturePolicy.TIMELINE));
         assertFalse(FeaturePolicy.defaultValue(FeaturePolicy.GOOGLE_TTS));
+        assertFalse(FeaturePolicy.defaultValue(FeaturePolicy.LIVE_CAPTION));
 
         // Hey Google requires companionReady even when requested.
         assertFalse(FeaturePolicy.effective(FeaturePolicy.HEY_GOOGLE, true, false));
@@ -69,7 +70,7 @@ public final class XGoogleAuditTest {
         for (String other : List.of(
                 FeaturePolicy.NAVIGATION, FeaturePolicy.HEY_GOOGLE, FeaturePolicy.WALLET,
                 FeaturePolicy.PASSKEY, FeaturePolicy.LENS, FeaturePolicy.LIVE_TRANSLATE,
-                FeaturePolicy.LOCATION, FeaturePolicy.GOOGLE_TTS, FeaturePolicy.PHOTOS_UNLIMITED)) {
+                FeaturePolicy.LOCATION, FeaturePolicy.GOOGLE_TTS, FeaturePolicy.LIVE_CAPTION, FeaturePolicy.PHOTOS_UNLIMITED)) {
             List<String> scopes = FeatureScopes.required(other);
             assertFalse(other + " must not request GMS", scopes.contains(TimelineHooks.GMS));
             assertFalse(other + " must not request GSF", scopes.contains(TimelineHooks.GSF));
@@ -81,6 +82,18 @@ public final class XGoogleAuditTest {
         assertTrue(FeatureScopes.required(FeaturePolicy.NAVIGATION).contains("com.android.settings"));
         assertEquals(List.of(FeatureScopes.SYSTEM, "com.android.settings"),
                 FeatureScopes.required(FeaturePolicy.GOOGLE_TTS));
+        assertEquals(List.of(FeatureScopes.SYSTEM),
+                FeatureScopes.required(FeaturePolicy.LIVE_CAPTION));
+    }
+
+    @Test
+    public void doubleTapScopesRequestHookableLauncherOnlyWithoutXiaoAi() {
+        assertTrue(FeatureScopes.doubleTapScopes(true, pkg -> true).isEmpty());
+        assertEquals(List.of("com.miui.home"),
+                FeatureScopes.doubleTapScopes(false, pkg -> true));
+        assertTrue(FeatureScopes.doubleTapScopes(false, pkg -> false).isEmpty());
+        assertEquals(List.of("com.mi.android.globallauncher"),
+                FeatureScopes.doubleTapScopes(false, "com.mi.android.globallauncher"::equals));
     }
 
     @Test
@@ -180,6 +193,159 @@ public final class XGoogleAuditTest {
     }
 
     @Test
+    public void updateCheckerParsesManifestAndComparesBuildNumbers() throws Exception {
+        UpdateChecker.Release good = UpdateChecker.parseManifest(
+                "{\"version\":\"1.0.11\",\"versionCode\":153,\"zipUrl\":\"https://evil.example/a.zip\",\"changelog\":\"notes\"}");
+        assertEquals("1.0.11", good.version());
+        assertEquals(153L, good.versionCode());
+        assertEquals(UpdateChecker.RELEASES, good.url());
+        assertEquals("1.0.11 (153)", UpdateChecker.displayVersion(good.version(), good.versionCode()));
+        assertEquals("1.0.11", UpdateChecker.displayVersion("1.0.11", 0L));
+
+        for (String bad : List.of(
+                "{\"version\":\"1.0.11\"}",
+                "{\"version\":\"1.0.11\",\"versionCode\":0}",
+                "{\"version\":\"1.0.11\",\"versionCode\":-5}",
+                "{\"version\":\"1.0.11\",\"versionCode\":\"153\"}",
+                "{\"version\":\"1.0.11\",\"versionCode\":153.5}",
+                "{\"version\":\"\",\"versionCode\":153}",
+                "{\"version\":\"   \",\"versionCode\":153}",
+                "{\"versionCode\":153}",
+                "not json at all",
+                "")) {
+            try {
+                UpdateChecker.parseManifest(bad);
+                fail("Expected IOException for manifest: " + bad);
+            } catch (IOException expected) { }
+        }
+        try {
+            UpdateChecker.parseManifest(null);
+            fail("Expected IOException for null manifest");
+        } catch (IOException expected) { }
+
+        // Build number comparison wins when versionCode > 0.
+        assertTrue(UpdateChecker.isNewer(new UpdateChecker.Release("1.0.10", 153L, UpdateChecker.RELEASES), "1.0.10", 152L));
+        assertFalse(UpdateChecker.isNewer(new UpdateChecker.Release("1.0.10", 152L, UpdateChecker.RELEASES), "1.0.10", 152L));
+        assertFalse(UpdateChecker.isNewer(new UpdateChecker.Release("1.0.11", 152L, UpdateChecker.RELEASES), "1.0.10", 152L));
+        assertFalse(UpdateChecker.isNewer(new UpdateChecker.Release("2.0.0", 151L, UpdateChecker.RELEASES), "1.0.10", 152L));
+        // Unknown build number (0) falls back to SemVer name comparison.
+        assertTrue(UpdateChecker.isNewer(new UpdateChecker.Release("1.0.11", 0L, UpdateChecker.RELEASES), "1.0.10", 152L));
+        assertFalse(UpdateChecker.isNewer(new UpdateChecker.Release("1.0.10", 0L, UpdateChecker.RELEASES), "1.0.10", 152L));
+        assertFalse(UpdateChecker.isNewer(new UpdateChecker.Release("1.0.9", 0L, UpdateChecker.RELEASES), "1.0.10", 152L));
+        assertFalse(UpdateChecker.isNewer((UpdateChecker.Release) null, "1.0.10", 152L));
+    }
+
+    @Test
+    public void appDexTargetsMissFreshnessAndNeverStoresEmptyMainKey() throws Exception {
+        long now = 1_750_000_000_000L;
+        long dayMs = 24L * 60L * 60L * 1000L;
+        assertTrue(AppDexTargets.missIsFresh(Long.toString(now), now));
+        assertTrue(AppDexTargets.missIsFresh(Long.toString(now - dayMs + 1L), now));
+        assertFalse(AppDexTargets.missIsFresh(Long.toString(now - dayMs), now));
+        assertFalse(AppDexTargets.missIsFresh(Long.toString(now - dayMs - 1000L), now));
+        assertFalse(AppDexTargets.missIsFresh(Long.toString(now + 1L), now));
+        assertFalse(AppDexTargets.missIsFresh("0", now));
+        assertFalse(AppDexTargets.missIsFresh("-100", now));
+        assertFalse(AppDexTargets.missIsFresh("garbage", now));
+        assertFalse(AppDexTargets.missIsFresh("", now));
+        assertFalse(AppDexTargets.missIsFresh(null, now));
+
+        Path tmp = Files.createTempDirectory("xapps-dex-miss-");
+        try {
+            Path fakeApk = tmp.resolve("base.apk");
+            Files.write(fakeApk, new byte[]{1, 2, 3, 4});
+            String mainKey = FeaturePolicy.LENS + ".controllers-v8";
+            String missKey = mainKey + ".miss";
+            long freshTime = System.currentTimeMillis();
+
+            // Incomplete scan (e.g. unloaded split) writes neither main key nor .miss.
+            Path incompleteDir = Files.createDirectory(tmp.resolve("incomplete"));
+            try (AppDexTargets targets = new AppDexTargets(getClass().getClassLoader(), fakeApk.toString(), incompleteDir.toString())) {
+                assertTrue(targets.recordScanResult(FeaturePolicy.LENS, mainKey, List.of(), false, freshTime).isEmpty());
+            }
+            assertFalse(Files.exists(incompleteDir.resolve("xgoogle_app_targets_v1.cache")));
+
+            // Complete miss writes .miss and never stores an empty value under mainKey.
+            Path completeDir = Files.createDirectory(tmp.resolve("complete"));
+            try (AppDexTargets targets = new AppDexTargets(getClass().getClassLoader(), fakeApk.toString(), completeDir.toString())) {
+                assertTrue(targets.recordScanResult(FeaturePolicy.LENS, mainKey, List.of(), true, freshTime).isEmpty());
+            }
+            Path cacheFile = completeDir.resolve("xgoogle_app_targets_v1.cache");
+            assertTrue(Files.isRegularFile(cacheFile));
+            java.util.Properties props = new java.util.Properties();
+            try (var in = Files.newInputStream(cacheFile)) { props.load(in); }
+            assertNull("Main key must never hold an empty negative cache", props.getProperty(mainKey));
+            assertEquals(Long.toString(freshTime), props.getProperty(missKey));
+
+            // Subsequent resolve() honors the fresh .miss and returns empty without opening DexKit.
+            try (AppDexTargets targets = new AppDexTargets(getClass().getClassLoader(), fakeApk.toString(), completeDir.toString())) {
+                assertTrue(targets.resolve(FeaturePolicy.LENS).isEmpty());
+            }
+
+            // A poisoned empty mainKey on disk is stripped while a fresh .miss still resolves cleanly.
+            props.setProperty(mainKey, "");
+            try (var out = Files.newOutputStream(cacheFile)) { props.store(out, "poisoned"); }
+            try (AppDexTargets targets = new AppDexTargets(getClass().getClassLoader(), fakeApk.toString(), completeDir.toString())) {
+                assertTrue(targets.resolve(FeaturePolicy.LENS).isEmpty());
+            }
+            java.util.Properties cleaned = new java.util.Properties();
+            try (var in = Files.newInputStream(cacheFile)) { cleaned.load(in); }
+            assertNull("Poisoned empty mainKey must be removed", cleaned.getProperty(mainKey));
+            assertEquals(Long.toString(freshTime), cleaned.getProperty(missKey));
+        } finally {
+            try (var walk = Files.walk(tmp)) {
+                walk.sorted((a, b) -> b.compareTo(a)).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (IOException ignored) { }
+                });
+            }
+        }
+    }
+
+    @Test
+    public void walletPaymentBuildsSafeRestoreCommandsAndRefusesHostileStrings() {
+        assertEquals(
+                "cmd role add-role-holder --user 0 android.app.role.WALLET 'com.xiaomi.wallet' 0; "
+                        + "settings --user 0 put secure nfc_payment_default_component 'com.xiaomi.wallet/.Pay$Service'",
+                WalletPayment.restoreCommand(
+                        new WalletPayment.Previous("com.xiaomi.wallet", "com.xiaomi.wallet/.Pay$Service", true, true), 0));
+
+        assertEquals(
+                "cmd role remove-role-holder --user 10 android.app.role.WALLET 'com.google.android.gms' 0; "
+                        + "settings --user 10 delete secure nfc_payment_default_component",
+                WalletPayment.restoreCommand(
+                        new WalletPayment.Previous(null, null, true, true), 10));
+
+        assertEquals(
+                "settings --user 0 put secure nfc_payment_default_component 'com.bank.app/com.bank.app.HceService'",
+                WalletPayment.restoreCommand(
+                        new WalletPayment.Previous("com.xiaomi.wallet", "com.bank.app/com.bank.app.HceService", false, true), 0));
+
+        assertNull(WalletPayment.restoreCommand(new WalletPayment.Previous("com.xiaomi.wallet", "com.xiaomi.wallet/.Svc", false, false), 0));
+        assertNull(WalletPayment.restoreCommand(null, 0));
+        assertNull(WalletPayment.restoreCommand(new WalletPayment.Previous("com.xiaomi.wallet", "com.xiaomi.wallet/.Svc", true, true), -1));
+
+        // Hostile package and component values must be refused and never interpolated.
+        assertNull(WalletPayment.restoreCommand(
+                new WalletPayment.Previous("com.evil; rm -rf /", "com.evil/.Svc; id", true, true), 0));
+        assertNull(WalletPayment.restoreCommand(
+                new WalletPayment.Previous("com.evil'$(id)", "com.evil/$(reboot)", true, true), 0));
+        assertNull(WalletPayment.restoreCommand(
+                new WalletPayment.Previous("com.evil/slash", "no_slash_component", true, true), 0));
+        assertNull(WalletPayment.restoreCommand(
+                new WalletPayment.Previous("com.evil$pkg", "com.evil/a/b", true, true), 0));
+        assertNull(WalletPayment.restoreCommand(
+                new WalletPayment.Previous("com.evil\nid", "/only.Class", true, true), 0));
+        assertNull(WalletPayment.restoreCommand(
+                new WalletPayment.Previous("com.evil space", "pkg/", true, true), 0));
+
+        // Valid component still restores when only the role holder is hostile.
+        assertEquals(
+                "settings --user 0 put secure nfc_payment_default_component 'com.xiaomi.wallet/.Svc'",
+                WalletPayment.restoreCommand(
+                        new WalletPayment.Previous("com.evil;id", "com.xiaomi.wallet/.Svc", true, true), 0));
+    }
+
+    @Test
     public void walletPowerPolicyAndGoogleRestoreAccessEnforceBoundaries() throws Exception {
         assertTrue(WalletPowerPolicy.isQuickDrawPreview(
                 WalletPowerPolicy.QUICKDRAW_ACTIVITY, WalletPowerPolicy.QUICKDRAW_ACTION));
@@ -271,6 +437,28 @@ public final class XGoogleAuditTest {
         assertTrue(commonScript.contains("pm list packages 2>/dev/null | cat > \"$tmp/packages.txt\""));
         assertTrue(commonScript.contains("cmd package list packages 2>/dev/null | cat > \"$tmp/packages.txt\""));
         assertFalse(commonScript.contains("pm list packages > \"$tmp/packages.txt\""));
+    }
+
+    /** Android's grep rejects a pattern with an unknown escape such as \x27, so DSP looked missing on every phone. */
+    @Test
+    public void hotwordDspCheckUsesAPatternAndroidGrepAccepts() throws Exception {
+        Path source = Path.of("src", "main", "java", "io", "github", "leekin2", "xgoogle", "CompanionInstaller.java");
+        if (!Files.isRegularFile(source)) source = Path.of("xgoogle").resolve(source);
+        assertTrue("CompanionInstaller.java must exist", Files.isRegularFile(source));
+        String line = Files.readAllLines(source, StandardCharsets.UTF_8).stream()
+                .filter(l -> l.contains("real_sthal=1")).findFirst().orElseThrow();
+        Matcher m = Pattern.compile("grep -E '([^']+)' \\| grep -Eviq '([^']+)'").matcher(line);
+        assertTrue("Expected the two-step grep", m.find());
+        for (int i = 1; i <= 2; i++) assertFalse("No backslash escapes in the ERE", m.group(i).contains("\\x"));
+        Pattern model = Pattern.compile(m.group(1).replace("[:space:]", "\\s"));
+        Pattern stub = Pattern.compile(m.group(2).replace("\\\"", "\"").replace("[:space:]", "\\s"), Pattern.CASE_INSENSITIVE);
+        String real = "uuid: 68ab2d40, supportedModelArch: 750457514, 892cd3c8-f513-35c4-8397-b5d21fccb491, maxSoundModels: 8}";
+        assertTrue(model.matcher(real).find());
+        assertFalse(stub.matcher(real).find());
+        for (String fake : List.of("supportedModelArch: injection, maxSoundModels: 8", "supportedModelArch: null, maxUsers: 1",
+                "supportedModelArch: \"\", maxUsers: 1", "supportedModelArch: 12345678-1234-1234-1234-123456789012, maxUsers: 1")) {
+            assertTrue(fake, !model.matcher(fake).find() || stub.matcher(fake).find());
+        }
     }
 
     @Test
@@ -444,10 +632,32 @@ public final class XGoogleAuditTest {
         assertEquals(List.of(create1770, talk1784), pair1770);
         assertEquals(2, LensBinding.predicateCount(pair1770));
 
+        // Talk layouts Google may move to: three to six references, two or more flags, one trailing reference.
+        assertTrue(LensBinding.isTalkConstructor(talkLayout(3, 2, Object.class)));
+        assertTrue(LensBinding.isTalkConstructor(talkLayout(4, 7, Object.class)));
+        assertTrue(LensBinding.isTalkConstructor(talkLayout(5, 11, Object.class)));
+        assertTrue(LensBinding.isTalkConstructor(talkLayout(6, 25, Object.class)));
+        assertFalse(LensBinding.isTalkConstructor(talkLayout(2, 6, Object.class)));
+        assertFalse(LensBinding.isTalkConstructor(talkLayout(7, 6, Object.class)));
+        assertFalse(LensBinding.isTalkConstructor(talkLayout(5, 1, Object.class)));
+        assertFalse(LensBinding.isTalkConstructor(talkLayout(4, 7, Boolean.class)));
+        assertFalse(LensBinding.isTalkConstructor(talkLayout(4, 7, long.class)));
+        Class<?>[] mixed = talkLayout(4, 7, Object.class);
+        mixed[6] = int.class;
+        assertFalse(LensBinding.isTalkConstructor(mixed));
+
         // Reject invalid/single-target lists.
         assertEquals(0, LensBinding.predicateCount(List.of(create1784)));
         assertEquals(0, LensBinding.predicateCount(List.of(talk1784, create1784)));
         assertTrue(LensBinding.selectTargets(List.of(talk1784), FakeGateNoSync.class).isEmpty());
+    }
+
+    private static Class<?>[] talkLayout(int references, int flags, Class<?> last) {
+        Class<?>[] layout = new Class<?>[references + flags + 1];
+        java.util.Arrays.fill(layout, 0, references, Object.class);
+        java.util.Arrays.fill(layout, references, references + flags, boolean.class);
+        layout[references + flags] = last;
+        return layout;
     }
 
     @Test
@@ -560,7 +770,11 @@ public final class XGoogleAuditTest {
         assertTrue(propText.contains("ro.opa.eligible_device=true"));
         assertTrue(propText.contains("ro.com.google.lens.oem_camera_package=com.android.camera"));
         assertTrue(propText.contains("ro.com.google.lens.oem_image_package=com.miui.gallery"));
-        assertTrue(propText.contains("persist.bluetooth.finder.supported=true"));
+        // Declared by post-fs-data.sh, and only where the vendor ships the Bluetooth finder HAL.
+        assertFalse(propText.contains("persist.bluetooth.finder.supported"));
+        String postFsText = Files.readString(moduleDir.resolve("post-fs-data.sh"), StandardCharsets.UTF_8);
+        assertTrue(postFsText.contains("grep_bin_q android.hardware.bluetooth.finder"));
+        assertTrue(postFsText.contains("set_prop -n persist.bluetooth.finder.supported true"));
         assertFalse(propText.contains("ro.com.google.gmsversion"));
         assertFalse(propText.contains("ro.miui."));
 

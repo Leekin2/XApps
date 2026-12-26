@@ -1,6 +1,7 @@
 package io.github.leekin2.xgoogle.migration
 
 import android.content.Intent
+import io.github.leekin2.xapps.common.PluginLoaders
 import io.github.leekin2.xgoogle.FeaturePolicy
 import io.github.leekin2.xgoogle.migration.compat.ModernHookBridge as XposedBridge
 import io.github.leekin2.xgoogle.migration.compat.ModernMethodHook as XC_MethodHook
@@ -55,28 +56,42 @@ internal object QuickShareTileHooks {
 
     /** SystemUI loads the control center plugin with a class loader of its own, unseen by LSPosed. */
     private fun hookPluginLoader(loader: ClassLoader) {
-        val factory = XposedHelpers.findClass("com.android.systemui.shared.plugins.PluginInstance\$PluginFactory", loader)
+        val factory = XposedHelpers.findClass(PluginLoaders.FACTORY, loader)
         val appInfo = runCatching { XposedHelpers.findField(factory, "pluginAppInfo") }.getOrNull()
             ?: runCatching { XposedHelpers.findField(factory, "mAppInfo") }.getOrNull()
-        val createLoader = XposedHelpers.findMethodExact(factory, "createClassLoader", emptyArray())
-        XposedBridge.hookMethod(createLoader, object : XC_MethodHook() {
-            override fun afterHookedMethod(param: MethodHookParam) {
-                if (param.throwable != null) return
-                val plugin = param.result as? ClassLoader ?: return
-                val target = param.thisObject ?: return
-                val pkg = if (appInfo != null) {
-                    (appInfo.get(target) as? android.content.pm.ApplicationInfo)?.packageName
-                } else {
-                    null
-                }
-                if (pkg == PLUGIN || (pkg == null && XposedHelpers.findClassIfExists(TILE_QUERY_COMPANION, plugin) != null)) {
-                    installPlugin(plugin)
-                }
+        fun maybeInstall(plugin: ClassLoader?, target: Any?) {
+            if (plugin == null || target == null) return
+            val pkg = if (appInfo != null) {
+                (appInfo.get(target) as? android.content.pm.ApplicationInfo)?.packageName
+            } else {
+                null
             }
-        })
-        // Android 16/17 ART can inline final createClassLoader() into createPlugin / createPluginContext.
-        deoptimizePluginFactoryTargets(factory).forEach { XposedBridge.deoptimize(it) }
-        // Catch plugins MiuiSystemUI already loaded into PluginInstanceInjector.sClassLoaders before this hook attached.
+            if (pkg == PLUGIN || (pkg == null && XposedHelpers.findClassIfExists(TILE_QUERY_COMPANION, plugin) != null)) {
+                installPlugin(plugin)
+            }
+        }
+        val createLoader = PluginLoaders.createClassLoader(factory)
+        if (createLoader != null) {
+            XposedBridge.hookMethod(createLoader, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (param.throwable != null) return
+                    maybeInstall(param.result as? ClassLoader, param.thisObject)
+                }
+            })
+            // Android 16/17 ART can inline final createClassLoader() into createPlugin / createPluginContext.
+            deoptimizePluginFactoryTargets(factory).forEach { XposedBridge.deoptimize(it) }
+        } else {
+            val users = PluginLoaders.users(factory)
+            check(users.isNotEmpty()) { "PluginFactory createClassLoader/createPlugin not found" }
+            users.forEach { user ->
+                XposedBridge.hookMethod(user, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        maybeInstall(PluginLoaders.ofFactory(param.thisObject), param.thisObject)
+                    }
+                })
+            }
+        }
+        // Catch plugins MiuiSystemUI already loaded into sClassLoaders before this hook attached.
         for (cached in collectCachedPluginLoaders(loader)) {
             if (XposedHelpers.findClassIfExists(TILE_QUERY_COMPANION, cached) != null) {
                 installPlugin(cached)
@@ -88,8 +103,12 @@ internal object QuickShareTileHooks {
         factoryClass.declaredMethods.filter { it.name in PLUGIN_FACTORY_DEOPT_CALLERS }
 
     internal fun collectCachedPluginLoaders(systemUi: ClassLoader): List<ClassLoader> {
-        val injector = XposedHelpers.findClassIfExists(PLUGIN_INJECTOR, systemUi) ?: return emptyList()
-        return extractCachedPluginLoaders(injector, systemUi)
+        val found = LinkedHashSet<ClassLoader>()
+        for (name in arrayOf(PLUGIN_INJECTOR, PluginLoaders.INSTANCE)) {
+            val holder = XposedHelpers.findClassIfExists(name, systemUi) ?: continue
+            found.addAll(extractCachedPluginLoaders(holder, systemUi))
+        }
+        return found.toList()
     }
 
     internal fun extractCachedPluginLoaders(injectorClass: Class<*>, systemUi: ClassLoader?): List<ClassLoader> {

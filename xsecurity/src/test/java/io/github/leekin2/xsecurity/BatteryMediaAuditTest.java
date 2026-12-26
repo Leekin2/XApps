@@ -178,6 +178,19 @@ public final class BatteryMediaAuditTest {
     }
 
     @Test
+    public void videoSleepTimerIsShownAgainOnlyWhileItStillRuns() {
+        // The toolbox process restarted while the timer runs.
+        assertTrue(VideoTools.isPending(900_000L, 7, 300_000L, 7));
+        // Its time has passed, or it was switched off (saved as 0).
+        assertFalse(VideoTools.isPending(900_000L, 7, 900_000L, 7));
+        assertFalse(VideoTools.isPending(0L, 7, 300_000L, 7));
+        // The phone restarted since: uptime began again, so the saved time is meaningless.
+        assertFalse(VideoTools.isPending(900_000L, 7, 60_000L, 8));
+        // Nothing was ever saved.
+        assertFalse(VideoTools.isPending(0L, -1, 60_000L, 8));
+    }
+
+    @Test
     public void toolboxCategoryMappingAndFallbackTitles() {
         assertEquals(0, ToolboxHooks.cachedCategoryLabel("Tools"));
         assertEquals(0, ToolboxHooks.cachedCategoryLabel("Araçlar"));

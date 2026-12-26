@@ -111,7 +111,8 @@ class AppCoreAndConfigBackupTest {
         assertEquals(partKeys, ConfigBackup.schemaKeys(Parts.GROUP))
 
         val xgoogleKeys = publicStaticStringConstants(FeaturePolicy::class.java)
-        assertEquals(xgoogleKeys, ConfigBackup.schemaKeys("xgoogle"))
+        // Live Caption depends on app copies staged on this device, so backups leave its switch alone.
+        assertEquals(xgoogleKeys - FeaturePolicy.LIVE_CAPTION, ConfigBackup.schemaKeys("xgoogle"))
 
         val xsecurityConstants = publicStaticStringConstants(Features::class.java, exclude = setOf("GROUP"))
         val xsecuritySchema = ConfigBackup.schemaKeys("xsecurity")
@@ -123,6 +124,8 @@ class AppCoreAndConfigBackupTest {
         assertTrue(Features.AOD_KITS_Y in xsecuritySchema)
         assertTrue(Features.AOD_CHARGING_POS in xsecuritySchema)
         assertTrue(Features.AOD_KITS_GRID in xsecuritySchema)
+        assertTrue(Features.AOD_KITS_CELLS in xsecuritySchema)
+        assertTrue(Features.AOD_KITS_STYLES in xsecuritySchema)
         assertTrue(Features.AOD_KIT_LIST in xsecuritySchema)
         assertTrue(Features.CLIPBOARD_APPS in xsecuritySchema)
         assertTrue("enhanced_keyboard_compact" in xsecuritySchema)
@@ -152,6 +155,7 @@ class AppCoreAndConfigBackupTest {
             "xgoogle" to FakeSharedPreferences(mapOf(
                 FeaturePolicy.NAVIGATION to true,
                 FeaturePolicy.WALLET to true,
+                FeaturePolicy.LIVE_CAPTION to true,
                 "companion_ready" to true,
             )),
             "xsecurity" to FakeSharedPreferences(mapOf(
@@ -163,6 +167,8 @@ class AppCoreAndConfigBackupTest {
                 Features.AOD_KITS_Y to 340,
                 Features.AOD_CHARGING_POS to 160,
                 Features.AOD_KITS_GRID to "WIDE",
+                Features.AOD_KITS_CELLS to "steps@0,battery@2",
+                Features.AOD_KITS_STYLES to "classic_1|COMPACT|320|steps@0,battery@3",
                 Features.AOD_KIT_LIST to setOf("0:steps", "1:battery"),
                 Features.CLIPBOARD_APPS to setOf("com.whatsapp", "org.telegram.messenger"),
                 Features.CHARGE_LIMIT_PERCENT to 85,
@@ -178,10 +184,11 @@ class AppCoreAndConfigBackupTest {
         val (json, exportResult) = ConfigBackup.exportJson { source[it] }
         assertEquals(4, exportResult.groups)
         assertFalse("companion_ready must never be exported", json.contains("companion_ready"))
+        assertFalse("live_caption must never be exported", json.contains(FeaturePolicy.LIVE_CAPTION))
 
         val target = mapOf(
             Parts.GROUP to FakeSharedPreferences(),
-            "xgoogle" to FakeSharedPreferences(mapOf("companion_ready" to false)),
+            "xgoogle" to FakeSharedPreferences(mapOf("companion_ready" to false, FeaturePolicy.LIVE_CAPTION to true)),
             "xsecurity" to FakeSharedPreferences(),
             "settings" to FakeSharedPreferences(),
         )
@@ -193,12 +200,16 @@ class AppCoreAndConfigBackupTest {
         assertEquals(false, target[Parts.GROUP]!!.getBoolean(Parts.NOTIFY, true))
         assertEquals(true, target["xgoogle"]!!.getBoolean(FeaturePolicy.WALLET, false))
         assertEquals(false, target["xgoogle"]!!.getBoolean("companion_ready", true))
+        assertEquals("This device's own Live Caption choice must survive a restore",
+            true, target["xgoogle"]!!.getBoolean(FeaturePolicy.LIVE_CAPTION, false))
         assertEquals(true, target["xsecurity"]!!.getBoolean(Features.BACKUP_CALLING, false))
         assertEquals(true, target["xsecurity"]!!.getBoolean(Features.NET_ACCEL_ALL_APPS, false))
         assertEquals(true, target["xsecurity"]!!.getBoolean(Features.HOME_SEARCH_GOOGLE, false))
         assertEquals(340, target["xsecurity"]!!.getInt(Features.AOD_KITS_Y, 0))
         assertEquals(160, target["xsecurity"]!!.getInt(Features.AOD_CHARGING_POS, 0))
         assertEquals("WIDE", target["xsecurity"]!!.getString(Features.AOD_KITS_GRID, null))
+        assertEquals("steps@0,battery@2", target["xsecurity"]!!.getString(Features.AOD_KITS_CELLS, null))
+        assertEquals("classic_1|COMPACT|320|steps@0,battery@3", target["xsecurity"]!!.getString(Features.AOD_KITS_STYLES, null))
         assertEquals(setOf("0:steps", "1:battery"), target["xsecurity"]!!.getStringSet(Features.AOD_KIT_LIST, null))
         assertEquals(85, target["xsecurity"]!!.getInt(Features.CHARGE_LIMIT_PERCENT, 0))
         assertEquals("HyperOS", target["settings"]!!.getString(SettingsActivity.CARRIER_TEXT, null))
@@ -386,6 +397,19 @@ class AppCoreAndConfigBackupTest {
     fun xsecurityFiveLocaleTextsCoverEveryUiModelItemWithoutEmojis() {
         val modelKeys = SECTIONS.flatMap { it.items }.map { it.key }
         assertEquals("Duplicate keys in XSecurity Model.SECTIONS", modelKeys.size, modelKeys.toSet().size)
+        val recorderKeys = listOf(
+            Features.REC_PAUSE,
+            Features.REC_FPS_120,
+            Features.REC_DRAW,
+            Features.REC_HIDE_STATUS_BAR,
+            Features.REC_HIDE_NOTIFICATIONS,
+        )
+        val recorderSection = SECTIONS.first { it.id == "recorder" }
+        assertEquals(recorderKeys, recorderSection.items.map { it.key })
+        for (key in recorderKeys) {
+            assertFalse("Recorder switch $key must default to off", Features.defaultValue(key))
+            assertFalse("Recorder switch $key must read false on fresh prefs", Features.read(FakeSharedPreferences(), key))
+        }
         for (lang in AppLanguage.entries) {
             val t = textsFor(lang)
             for (sec in SECTIONS) {

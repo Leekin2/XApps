@@ -6,10 +6,15 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.usage.NetworkStats;
 import android.app.usage.NetworkStatsManager;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.database.ContentObserver;
 import android.net.ConnectivityManager;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
@@ -18,61 +23,107 @@ import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.Toast;
+import java.io.File;
 import java.lang.reflect.Method;
 import java.util.Calendar;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /**
  * Per-app daily mobile data limit and enhanced daily data usage (from kashi's Security Center V8,
- * written anew as clean hooks): lets the user pick a daily MB quota per app in App Info (Block,
- * Notify, or Block + Notify), checks today's mobile usage via NetworkStatsManager, notifies and/or
- * blocks mobile data until midnight, and restores automatically the next day.
+ * written anew as clean hooks).
+ *
+ * <p>Cross-process ownership (each prefs file has a single writer):
+ * <ul>
+ *   <li>Main process ({@code com.miui.securitycenter}) owns {@link #PREFS} ({@code mb_}/{@code mode_})
+ *       for the App Info UI and notifies {@link #CHANGE_URI} after {@code commit()}.</li>
+ *   <li>Persistent {@code .remote} process reads {@link #PREFS} with {@code MODE_MULTI_PROCESS},
+ *       owns {@link #STATE} ({@code blocked_}/{@code bg_}/{@code told_}/{@code imported}), checks
+ *       today's mobile usage, and enforces limits via MIUI's temp mobile firewall provider (falling
+ *       back to {@code netpolicy} background restriction when unavailable).</li>
+ * </ul>
  */
 final class DailyDataLimit {
     private static final String PREFS = "xsecurity_data_limits";
+    private static final String STATE = "xsecurity_data_limit_state";
     private static final String CHANNEL = "xsecurity_data_limit";
-    private static final int MODE_BLOCK = 0, MODE_NOTIFY = 1, MODE_BOTH = 2;
+    private static final String CHANGE_URI = "content://com.miui.networkassistant.provider/xapps_data_limit";
+    private static final String FIREWALL_URI_PREFIX = "content://com.miui.networkassistant.provider/temp_mobile_firewall/";
+    private static final String SOURCE_PKG = "com.miui.securitycenter";
+
+    static final int MODE_BLOCK = 0, MODE_NOTIFY = 1, MODE_BOTH = 2;
+    static final int BLOCK = 1, LIFT = 2, TELL = 4;
+
     private static final long CHECK_INTERVAL_MS = 5 * 60_000L;
+    private static final long CLOSE_INTERVAL_MS = 60_000L;
+    private static final long INITIAL_DELAY_MS = 15_000L;
+    private static final long CHANGE_DEBOUNCE_MS = 300L;
+    private static final int MAX_LIMIT_MB = 1_000_000;
+
     private static volatile Handler mainHandler;
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
-    private static final AtomicBoolean CHECKING = new AtomicBoolean();
-    private static final Object LIMIT_LOCK = new Object();
-    private static final int MAX_LIMIT_MB = 1_000_000;
-    private static volatile boolean monitoring;
+    private static final AtomicBoolean WATCHING = new AtomicBoolean();
+    private static final Object SCHED_LOCK = new Object();
+    private static Runnable pendingCheck;
+    private static int queuedRuns;
     private static volatile Method cachedGetUidPolicy;
     private static volatile Method cachedSetUidPolicy;
 
     private DailyDataLimit() { }
 
     static void hookEnhancedDailyData(Hooks hooks, ClassLoader loader, boolean runMonitor) {
-        if (!Features.allowTelephony()) return;
-        // Disable MiSIM virtual-SIM override so daily data-limit & plan controls stay visible on non-CN SIMs.
         try {
-            Class<?> miSim = Class.forName("com.miui.networkassistant.utils.MiSimUtil", false, loader);
-            for (Method m : miSim.getDeclaredMethods()) {
-                if ("isMiSimEnable".equals(m.getName()) && m.getReturnType() == boolean.class) {
-                    hooks.constant(m, false);
-                    hooks.deoptimize(m);
+            if (!Features.allowTelephony()) return;
+            // Disable MiSIM virtual-SIM override so daily data-limit & plan controls stay visible on non-CN SIMs.
+            try {
+                Class<?> miSim = Class.forName("com.miui.networkassistant.utils.MiSimUtil", false, loader);
+                for (Method m : miSim.getDeclaredMethods()) {
+                    if ("isMiSimEnable".equals(m.getName()) && m.getReturnType() == boolean.class) {
+                        hooks.constant(m, false);
+                        hooks.deoptimize(m);
+                    }
                 }
+            } catch (Throwable ignored) { }
+            hookHourlyBuckets(hooks, loader);
+            if (runMonitor) {
+                whenAppReady(hooks, DailyDataLimit::watch);
             }
         } catch (Throwable ignored) { }
-        hookHourlyBuckets(hooks, loader);
-        if (!runMonitor) return;
+    }
+
+    /** The switch is off in XApps: the .remote process undoes at its start what is still restricted. */
+    static void releaseWhenOff(Hooks hooks, String dataDir) {
         try {
-            Context app = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
-            if (app != null) {
-                if (hasAnyLimit(app)) startMonitor(app);
+            if (dataDir == null || dataDir.isEmpty()) return;
+            File prefsDir = new File(dataDir, "shared_prefs");
+            if (!new File(prefsDir, STATE + ".xml").exists() && !new File(prefsDir, PREFS + ".xml").exists()) {
                 return;
             }
-            final java.util.concurrent.atomic.AtomicBoolean started = new java.util.concurrent.atomic.AtomicBoolean(false);
+            whenAppReady(hooks, app -> WORKER.execute(() -> releaseAll(app)));
+        } catch (Throwable ignored) { }
+    }
+
+    static void whenAppReady(Hooks hooks, Consumer<Context> action) {
+        try {
+            Context app = Features.currentApplication();
+            if (app != null) {
+                action.accept(appContext(app));
+                return;
+            }
+            AtomicBoolean ran = new AtomicBoolean(false);
             hooks.install(android.app.Application.class.getDeclaredMethod("onCreate"), chain -> {
                 Object res = chain.proceed();
-                if (started.compareAndSet(false, true) && chain.getThisObject() instanceof Context ctx) {
-                    if (hasAnyLimit(ctx)) startMonitor(ctx);
+                if (ran.compareAndSet(false, true) && chain.getThisObject() instanceof Context ctx) {
+                    try {
+                        action.accept(appContext(ctx));
+                    } catch (Throwable ignored) { }
                 }
                 return res;
             });
@@ -80,132 +131,89 @@ final class DailyDataLimit {
     }
 
     static String summary(Context context, String pkg, boolean tr) {
-        if (context == null || pkg == null) return tr ? "Kapalı" : "Off";
-        SharedPreferences p = prefs(context);
-        int mb = p.getInt("mb_" + pkg, 0);
-        if (mb <= 0) return tr ? "Kapalı" : "Off";
-        int mode = p.getInt("mode_" + pkg, MODE_BOTH);
-        String m = modeLabel(mode, tr);
-        return mb + " MB · " + m;
+        try {
+            if (context == null || pkg == null) return tr ? "Kapalı" : "Off";
+            SharedPreferences p = config(context);
+            int mb = p.getInt("mb_" + pkg, 0);
+            if (mb <= 0) return tr ? "Kapalı" : "Off";
+            int mode = p.getInt("mode_" + pkg, MODE_BOTH);
+            return mb + " MB · " + modeLabel(mode, tr);
+        } catch (Throwable ignored) {
+            return tr ? "Kapalı" : "Off";
+        }
     }
 
     static void showDialog(Context context, PackageInfo pkg, boolean tr, Runnable onChanged) {
-        if (context == null || pkg == null || pkg.packageName == null) return;
-        if (!Features.allowTelephony(context)) return;
-        if (context instanceof android.app.Activity act && (act.isFinishing() || act.isDestroyed())) return;
-        SharedPreferences p = prefs(context);
-        String name = pkg.packageName;
-        int curMb = p.getInt("mb_" + name, 0);
-        int curMode = p.getInt("mode_" + name, MODE_BOTH);
+        try {
+            if (context == null || pkg == null || pkg.packageName == null) return;
+            if (!Features.allowTelephony(context)) return;
+            if (context instanceof android.app.Activity act && (act.isFinishing() || act.isDestroyed())) return;
+            SharedPreferences p = config(context);
+            String name = pkg.packageName;
+            int curMb = p.getInt("mb_" + name, 0);
+            int curMode = p.getInt("mode_" + name, MODE_BOTH);
 
-        float dp = context.getResources().getDisplayMetrics().density;
-        int pad = Math.round(20 * dp);
-        LinearLayout box = new LinearLayout(context);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(pad, Math.round(12 * dp), pad, Math.round(4 * dp));
+            float dp = context.getResources().getDisplayMetrics().density;
+            int pad = Math.round(20 * dp);
+            LinearLayout box = new LinearLayout(context);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(pad, Math.round(12 * dp), pad, Math.round(4 * dp));
 
-        EditText input = new EditText(context);
-        input.setInputType(InputType.TYPE_CLASS_NUMBER);
-        input.setHint(tr ? "Günlük sınır (MB)" : "Limit in MB");
-        if (curMb > 0) input.setText(String.valueOf(curMb));
-        box.addView(input);
+            EditText input = new EditText(context);
+            input.setInputType(InputType.TYPE_CLASS_NUMBER);
+            input.setHint(tr ? "Günlük sınır (MB)" : "Limit in MB");
+            if (curMb > 0) input.setText(String.valueOf(curMb));
+            box.addView(input);
 
-        RadioGroup group = new RadioGroup(context);
-        String[] labels = tr
-                ? new String[] {"Mobil veriyi kapat", "Yalnızca bildir", "Kapat ve bildir"}
-                : new String[] {"Turn off mobile data", "Notify only", "Turn off data and notify"};
-        for (int i = 0; i < labels.length; i++) {
-            RadioButton rb = new RadioButton(context);
-            rb.setId(i);
-            rb.setText(labels[i]);
-            group.addView(rb);
-        }
-        group.check(clampMode(curMode));
-        box.addView(group);
+            RadioGroup group = new RadioGroup(context);
+            String[] labels = tr
+                    ? new String[] {"Mobil veriyi kapat", "Yalnızca bildir", "Kapat ve bildir"}
+                    : new String[] {"Turn off mobile data", "Notify only", "Turn off data and notify"};
+            for (int i = 0; i < labels.length; i++) {
+                RadioButton rb = new RadioButton(context);
+                rb.setId(i);
+                rb.setText(labels[i]);
+                group.addView(rb);
+            }
+            group.check(clampMode(curMode));
+            box.addView(group);
 
-        AlertDialog.Builder b = new AlertDialog.Builder(context)
-                .setTitle(tr ? "Günlük mobil veri sınırı" : "Daily mobile data limit")
-                .setMessage(tr
-                        ? "Uygulama bir günde bu kadar mobil veri kullandığında ne olacağını seçin. Wi-Fi etkilenmez."
-                        : "Pick what happens when this app uses this much mobile data in a day. Wi-Fi is not affected.")
-                .setView(box)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(android.R.string.ok, (d, w) -> {
-                    int mb = clampLimitMb(input.getText().toString(), curMb);
-                    int uid = pkg.applicationInfo != null ? pkg.applicationInfo.uid : -1;
-                    if (mb <= 0) {
-                        clearLimit(context, name, uid);
-                    } else {
-                        Context app = appContext(context);
-                        boolean unblock = false;
-                        synchronized (LIMIT_LOCK) {
-                            boolean wasBlocked = p.getBoolean("blocked_" + name, false);
-                            int mode = clampMode(group.getCheckedRadioButtonId());
-                            SharedPreferences.Editor ed = p.edit().putInt("mb_" + name, mb).putInt("mode_" + name, mode)
-                                    .remove("hit_" + name);
-                            if (wasBlocked) {
-                                unblock = uid > 0;
-                                if (!unblock) {
-                                    ed.remove("blocked_" + name).remove("had_bg_restrict_" + name);
-                                }
-                            }
-                            ed.apply();
-                        }
-                        if (unblock) {
-                            WORKER.execute(() -> {
-                                if (setMobileRestricted(app, name, uid, false)) {
-                                    synchronized (LIMIT_LOCK) {
-                                        prefs(app).edit().remove("blocked_" + name)
-                                                .remove("had_bg_restrict_" + name).apply();
-                                    }
-                                }
-                            });
-                        }
-                        startMonitor(app);
-                        if (CHECKING.compareAndSet(false, true)) {
-                            WORKER.execute(() -> {
-                                try { checkAll(app); }
-                                finally { CHECKING.set(false); }
-                            });
-                        }
-                    }
+            AlertDialog.Builder b = new AlertDialog.Builder(context)
+                    .setTitle(tr ? "Günlük mobil veri sınırı" : "Daily mobile data limit")
+                    .setMessage(tr
+                            ? "Uygulama bir günde bu kadar mobil veri kullandığında ne olacağını seçin. Wi-Fi etkilenmez."
+                            : "Pick what happens when this app uses this much mobile data in a day. Wi-Fi is not affected.")
+                    .setView(box)
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton(android.R.string.ok, (d, w) -> {
+                        int mb = clampLimitMb(input.getText().toString(), curMb);
+                        int mode = clampMode(group.getCheckedRadioButtonId());
+                        save(context, name, mb, mode);
+                        if (onChanged != null) onChanged.run();
+                    });
+            if (curMb > 0) {
+                b.setNeutralButton(tr ? "Sınırı kaldır" : "Remove limit", (d, w) -> {
+                    save(context, name, 0, MODE_BOTH);
+                    Toast.makeText(context, tr ? "Veri sınırı kaldırıldı" : "Data limit removed", Toast.LENGTH_SHORT).show();
                     if (onChanged != null) onChanged.run();
                 });
-        if (curMb > 0) {
-            b.setNeutralButton(tr ? "Sınırı kaldır" : "Remove limit", (d, w) -> {
-                clearLimit(context, name, pkg.applicationInfo != null ? pkg.applicationInfo.uid : -1);
-                Toast.makeText(context, tr ? "Veri sınırı kaldırıldı" : "Data limit removed", Toast.LENGTH_SHORT).show();
-                if (onChanged != null) onChanged.run();
-            });
-        }
-        try {
+            }
             b.show();
         } catch (Throwable ignored) { }
     }
 
-    private static void clearLimit(Context context, String pkg, int uid) {
-        Context app = appContext(context);
-        boolean unblock;
-        synchronized (LIMIT_LOCK) {
-            SharedPreferences p = prefs(app);
-            unblock = p.getBoolean("blocked_" + pkg, false) && uid > 0;
-            SharedPreferences.Editor ed = p.edit().remove("mb_" + pkg).remove("mode_" + pkg)
-                    .remove("hit_" + pkg);
-            if (!unblock) {
-                ed.remove("blocked_" + pkg).remove("had_bg_restrict_" + pkg);
+    private static void save(Context context, String pkg, int mb, int mode) {
+        try {
+            Context app = appContext(context);
+            SharedPreferences.Editor ed = config(app).edit();
+            if (mb > 0) {
+                ed.putInt("mb_" + pkg, mb).putInt("mode_" + pkg, clampMode(mode));
+            } else {
+                ed.remove("mb_" + pkg).remove("mode_" + pkg);
             }
-            ed.apply();
-        }
-        if (unblock) {
-            WORKER.execute(() -> {
-                if (setMobileRestricted(app, pkg, uid, false)) {
-                    synchronized (LIMIT_LOCK) {
-                        prefs(app).edit().remove("blocked_" + pkg)
-                                .remove("had_bg_restrict_" + pkg).apply();
-                    }
-                }
-            });
-        }
+            ed.commit();
+            app.getContentResolver().notifyChange(Uri.parse(CHANGE_URI), null);
+        } catch (Throwable ignored) { }
     }
 
     static int clampLimitMb(String raw, int fallback) {
@@ -230,24 +238,54 @@ final class DailyDataLimit {
         return tr ? "Engelle + bildir" : "Block + notify";
     }
 
+    static int decide(int limitMb, int mode, long used, boolean blocked, boolean toldToday) {
+        if (limitMb > 0 && used < 0) return 0;
+        boolean over = limitMb > 0 && used >= limitMb * 1024L * 1024L;
+        int flags = 0;
+        if (over && mode != MODE_NOTIFY) {
+            flags |= BLOCK;
+        } else if (blocked) {
+            flags |= LIFT;
+        }
+        if (over && mode != MODE_BLOCK && !toldToday) {
+            flags |= TELL;
+        }
+        return flags;
+    }
+
+    static boolean closeToLimit(int limitMb, long used, boolean blocked) {
+        if (blocked || limitMb <= 0 || used < 0) return false;
+        return used >= limitMb * 512L * 1024L;
+    }
+
+    static long nextDelayMs(boolean closeToLimit) {
+        return closeToLimit ? CLOSE_INTERVAL_MS : CHECK_INTERVAL_MS;
+    }
+
+    static String firewallUri(String pkg, int slot) {
+        return FIREWALL_URI_PREFIX + slot + "/" + pkg;
+    }
+
+    static String toldValue(int dayKey, int mb) {
+        return dayKey + ":" + mb;
+    }
+
     private static Context appContext(Context context) {
         Context app = context.getApplicationContext();
         return app != null ? app : context;
     }
 
-    private static SharedPreferences prefs(Context context) {
+    private static SharedPreferences config(Context context) {
         return appContext(context).getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
-    private static boolean hasAnyLimit(Context context) {
-        try {
-            Map<String, ?> all = prefs(context).getAll();
-            if (all == null || all.isEmpty()) return false;
-            for (Map.Entry<String, ?> e : all.entrySet()) {
-                if (e.getKey().startsWith("mb_") && e.getValue() instanceof Integer && (Integer) e.getValue() > 0) return true;
-            }
-        } catch (Throwable ignored) { }
-        return false;
+    @SuppressWarnings("deprecation")
+    private static SharedPreferences configMultiProcess(Context context) {
+        return appContext(context).getSharedPreferences(PREFS, Context.MODE_MULTI_PROCESS);
+    }
+
+    private static SharedPreferences state(Context context) {
+        return appContext(context).getSharedPreferences(STATE, Context.MODE_PRIVATE);
     }
 
     private static Handler mainHandler() {
@@ -259,133 +297,238 @@ final class DailyDataLimit {
         return h;
     }
 
-    private static synchronized void startMonitor(Context context) {
-        if (monitoring || !Features.allowTelephony(context)) return;
-        Context app = appContext(context);
-        if (!hasAnyLimit(app)) return;
-        monitoring = true;
-        Handler main = mainHandler();
-        Runnable tick = new Runnable() {
-            @Override public void run() {
-                if (!hasAnyLimit(app)) {
-                    synchronized (DailyDataLimit.class) { monitoring = false; }
-                    return;
-                }
-                if (CHECKING.compareAndSet(false, true)) {
-                    WORKER.execute(() -> {
-                        try { checkAll(app); }
-                        finally { CHECKING.set(false); }
-                    });
-                }
-                main.postDelayed(this, CHECK_INTERVAL_MS);
-            }
-        };
-        main.postDelayed(tick, 15_000L);
+    private static void watch(Context app) {
+        try {
+            if (!Features.allowTelephony(app)) return;
+            if (!WATCHING.compareAndSet(false, true)) return;
+            try {
+                app.getContentResolver().registerContentObserver(Uri.parse(CHANGE_URI), false,
+                        new ContentObserver(mainHandler()) {
+                            @Override
+                            public void onChange(boolean selfChange) {
+                                schedule(app, CHANGE_DEBOUNCE_MS);
+                            }
+                        });
+            } catch (Throwable ignored) { }
+            schedule(app, INITIAL_DELAY_MS);
+        } catch (Throwable ignored) { }
     }
 
-    private static void checkAll(Context context) {
+    private static void schedule(Context app, long delayMs) {
         try {
-            SharedPreferences p = prefs(context);
-            Map<String, ?> all = p.getAll();
-            if (all == null || all.isEmpty()) return;
-            // Clean up any orphaned blocked_<pkg> whose limit was removed concurrently or earlier.
-            for (Map.Entry<String, ?> e : all.entrySet()) {
-                if (!e.getKey().startsWith("blocked_") || !Boolean.TRUE.equals(e.getValue())) continue;
-                String pkg = e.getKey().substring(8);
-                synchronized (LIMIT_LOCK) {
-                    if (p.getInt("mb_" + pkg, 0) > 0) continue;
-                    boolean unblocked = true;
-                    try {
-                        int uid = context.getPackageManager().getApplicationInfo(pkg, 0).uid;
-                        if (uid > 0) unblocked = setMobileRestricted(context, pkg, uid, false);
-                    } catch (android.content.pm.PackageManager.NameNotFoundException uninstalled) {
-                        unblocked = true;
-                    } catch (Throwable ignored) {
-                        unblocked = false;
-                    }
-                    if (unblocked) {
-                        p.edit().remove("blocked_" + pkg).remove("had_bg_restrict_" + pkg)
-                                .remove("hit_" + pkg).apply();
-                    }
-                }
-            }
-            long midnight = todayMidnightMs();
-            long now = System.currentTimeMillis();
-            int dayKey = todayKey();
-            NetworkStatsManager nsm = context.getSystemService(NetworkStatsManager.class);
-            if (nsm == null) return;
-            for (Map.Entry<String, ?> e : all.entrySet()) {
-                if (!e.getKey().startsWith("mb_") || !(e.getValue() instanceof Integer)) continue;
-                int limitMb = (Integer) e.getValue();
-                if (limitMb <= 0) continue;
-                String pkg = e.getKey().substring(3);
-                int uid;
-                try {
-                    uid = context.getPackageManager().getApplicationInfo(pkg, 0).uid;
-                } catch (android.content.pm.PackageManager.NameNotFoundException uninstalled) {
-                    synchronized (LIMIT_LOCK) {
-                        p.edit().remove("mb_" + pkg).remove("mode_" + pkg)
-                                .remove("hit_" + pkg).remove("blocked_" + pkg).apply();
-                    }
-                    continue;
-                } catch (Throwable t) {
-                    continue;
-                }
-                int hitDay = p.getInt("hit_" + pkg, 0);
-                // New day: automatically lift yesterday's mobile block.
-                if (hitDay != 0 && hitDay != dayKey) {
-                    synchronized (LIMIT_LOCK) {
-                        int curHit = p.getInt("hit_" + pkg, 0);
-                        if (curHit != 0 && curHit != dayKey) {
-                            if (p.getBoolean("blocked_" + pkg, false)) {
-                                if (setMobileRestricted(context, pkg, uid, false)) {
-                                    p.edit().remove("blocked_" + pkg).remove("had_bg_restrict_" + pkg)
-                                            .remove("hit_" + pkg).apply();
-                                    hitDay = 0;
-                                }
-                            } else {
-                                p.edit().remove("hit_" + pkg).apply();
-                                hitDay = 0;
-                            }
-                        }
-                    }
-                }
-                if (hitDay == dayKey) continue;
-                long usedBytes = mobileBytesToday(nsm, uid, midnight, now);
-                if (usedBytes < limitMb * 1024L * 1024L) continue;
-                boolean shouldNotify = false;
-                boolean blockedNow = false;
-                int effectiveLimitMb;
-                synchronized (LIMIT_LOCK) {
-                    effectiveLimitMb = p.getInt("mb_" + pkg, 0);
-                    if (effectiveLimitMb <= 0 || usedBytes < effectiveLimitMb * 1024L * 1024L) continue;
-                    if (p.getInt("hit_" + pkg, 0) == dayKey) continue;
-                    int mode = p.getInt("mode_" + pkg, MODE_BOTH);
-                    boolean wantsBlock = (mode == MODE_BLOCK || mode == MODE_BOTH);
-                    SharedPreferences.Editor ed = p.edit();
-                    if (wantsBlock) {
-                        if (setMobileRestricted(context, pkg, uid, true)) {
-                            ed.putBoolean("blocked_" + pkg, true);
-                            ed.putInt("hit_" + pkg, dayKey);
-                            blockedNow = true;
-                        }
-                    } else {
-                        ed.putInt("hit_" + pkg, dayKey);
-                    }
-                    ed.apply();
-                    shouldNotify = (mode == MODE_NOTIFY || (mode == MODE_BOTH && blockedNow));
-                }
-                if (shouldNotify) {
-                    notifyLimit(context, pkg, effectiveLimitMb, blockedNow);
-                }
+            synchronized (SCHED_LOCK) {
+                scheduleLocked(app, delayMs);
             }
         } catch (Throwable ignored) { }
     }
 
+    private static void scheduleLocked(Context app, long delayMs) {
+        Handler h = mainHandler();
+        if (pendingCheck != null) h.removeCallbacks(pendingCheck);
+        Runnable r = () -> {
+            synchronized (SCHED_LOCK) {
+                pendingCheck = null;
+                queuedRuns++;
+            }
+            WORKER.execute(() -> runCheck(app));
+        };
+        pendingCheck = r;
+        h.postDelayed(r, delayMs);
+    }
+
+    private static void runCheck(Context app) {
+        long nextDelay = -1L;
+        try {
+            nextDelay = checkAll(app);
+        } catch (Throwable ignored) {
+        } finally {
+            synchronized (SCHED_LOCK) {
+                if (queuedRuns > 0) queuedRuns--;
+                if (queuedRuns == 0 && pendingCheck == null && nextDelay >= 0L) {
+                    scheduleLocked(app, nextDelay);
+                }
+            }
+        }
+    }
+
+    private static long checkAll(Context context) {
+        boolean hasWork = false;
+        boolean anyClose = false;
+        try {
+            SharedPreferences cfg = configMultiProcess(context);
+            SharedPreferences st = state(context);
+            int dayKey = todayKey();
+            migrateLegacyIfNeeded(cfg, st, dayKey);
+
+            Map<String, ?> cfgAll = cfg.getAll();
+            Map<String, ?> stAll = st.getAll();
+            Set<String> pkgs = new HashSet<>();
+            if (cfgAll != null) {
+                for (Map.Entry<String, ?> e : cfgAll.entrySet()) {
+                    if (e.getKey().startsWith("mb_") && e.getValue() instanceof Integer mb && mb > 0) {
+                        pkgs.add(e.getKey().substring(3));
+                    }
+                }
+            }
+            if (stAll != null) {
+                for (Map.Entry<String, ?> e : stAll.entrySet()) {
+                    String k = e.getKey();
+                    if (k.startsWith("blocked_") && Boolean.TRUE.equals(e.getValue())) {
+                        pkgs.add(k.substring(8));
+                    } else if (k.startsWith("bg_") && Boolean.TRUE.equals(e.getValue())) {
+                        pkgs.add(k.substring(3));
+                    } else if (k.startsWith("told_")) {
+                        pkgs.add(k.substring(5));
+                    }
+                }
+            }
+            if (pkgs.isEmpty()) return -1L;
+
+            PackageManager pm = context.getPackageManager();
+            if (pm == null) return CHECK_INTERVAL_MS;
+            long midnight = todayMidnightMs();
+            long now = System.currentTimeMillis();
+            NetworkStatsManager nsm = context.getSystemService(NetworkStatsManager.class);
+            String dayPrefix = dayKey + ":";
+
+            for (String pkg : pkgs) {
+                int limitMb = intFrom(cfgAll, "mb_" + pkg, 0);
+                boolean blocked = st.getBoolean("blocked_" + pkg, false);
+                boolean hasBg = st.getBoolean("bg_" + pkg, false);
+                String told = st.getString("told_" + pkg, null);
+
+                if (limitMb <= 0 && !blocked && !hasBg) {
+                    if (told != null) st.edit().remove("told_" + pkg).apply();
+                    continue;
+                }
+
+                int uid;
+                try {
+                    uid = pm.getApplicationInfo(pkg, 0).uid;
+                } catch (PackageManager.NameNotFoundException uninstalled) {
+                    if (blocked) setFirewallRule(context, pkg, false);
+                    st.edit().remove("blocked_" + pkg).remove("bg_" + pkg).remove("told_" + pkg).apply();
+                    continue;
+                } catch (Throwable ignored) {
+                    hasWork = true;
+                    continue;
+                }
+
+                int mode = clampMode(intFrom(cfgAll, "mode_" + pkg, MODE_BOTH));
+                long used = limitMb > 0 ? mobileBytesToday(nsm, uid, midnight, now) : -1L;
+                String todayTold = limitMb > 0 ? toldValue(dayKey, limitMb) : null;
+                boolean toldToday = todayTold != null && todayTold.equals(told);
+                int flags = decide(limitMb, mode, used, blocked || hasBg, toldToday);
+
+                boolean nowBlocked = blocked;
+                if ((flags & BLOCK) != 0) {
+                    nowBlocked = applyBlock(context, st, pkg, uid);
+                } else if ((flags & LIFT) != 0) {
+                    boolean lifted = liftBlock(context, st, pkg, uid);
+                    nowBlocked = !lifted;
+                    if (!lifted) hasWork = true;
+                }
+
+                boolean nowTold = toldToday;
+                if ((flags & TELL) != 0) {
+                    notifyLimit(context, pkg, limitMb, nowBlocked);
+                    st.edit().putString("told_" + pkg, todayTold).apply();
+                    nowTold = true;
+                } else if (told != null && (limitMb <= 0 || !told.startsWith(dayPrefix))) {
+                    st.edit().remove("told_" + pkg).apply();
+                }
+
+                if (limitMb > 0) {
+                    hasWork = true;
+                    if (closeToLimit(limitMb, used, nowBlocked || (mode == MODE_NOTIFY && nowTold))) {
+                        anyClose = true;
+                    }
+                }
+            }
+        } catch (Throwable failure) {
+            return CHECK_INTERVAL_MS;
+        }
+        return hasWork ? nextDelayMs(anyClose) : -1L;
+    }
+
+    private static void releaseAll(Context context) {
+        try {
+            SharedPreferences cfg = configMultiProcess(context);
+            SharedPreferences st = state(context);
+            migrateLegacyIfNeeded(cfg, st, todayKey());
+            Map<String, ?> all = st.getAll();
+            if (all == null || all.isEmpty()) return;
+
+            Set<String> pkgs = new HashSet<>();
+            SharedPreferences.Editor clean = st.edit();
+            for (Map.Entry<String, ?> e : all.entrySet()) {
+                String k = e.getKey();
+                if (k.startsWith("blocked_")) {
+                    if (Boolean.TRUE.equals(e.getValue())) pkgs.add(k.substring(8));
+                    else clean.remove(k);
+                } else if (k.startsWith("bg_")) {
+                    if (Boolean.TRUE.equals(e.getValue())) pkgs.add(k.substring(3));
+                    else clean.remove(k);
+                } else if (k.startsWith("told_")) {
+                    clean.remove(k);
+                }
+            }
+            clean.apply();
+
+            PackageManager pm = context.getPackageManager();
+            if (pm == null) return;
+            for (String pkg : pkgs) {
+                int uid;
+                try {
+                    uid = pm.getApplicationInfo(pkg, 0).uid;
+                } catch (PackageManager.NameNotFoundException uninstalled) {
+                    setFirewallRule(context, pkg, false);
+                    st.edit().remove("blocked_" + pkg).remove("bg_" + pkg).apply();
+                    continue;
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                liftBlock(context, st, pkg, uid);
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    private static void migrateLegacyIfNeeded(SharedPreferences cfg, SharedPreferences st, int dayKey) {
+        if (st.getBoolean("imported", false)) return;
+        SharedPreferences.Editor ed = st.edit();
+        Map<String, ?> all = cfg.getAll();
+        if (all != null) {
+            for (Map.Entry<String, ?> e : all.entrySet()) {
+                String k = e.getKey();
+                if (k.startsWith("blocked_") && Boolean.TRUE.equals(e.getValue())) {
+                    String pkg = k.substring(8);
+                    ed.putBoolean("blocked_" + pkg, true);
+                    if (!Boolean.TRUE.equals(all.get("had_bg_restrict_" + pkg))) {
+                        ed.putBoolean("bg_" + pkg, true);
+                    }
+                } else if (k.startsWith("hit_") && e.getValue() instanceof Integer day && day == dayKey) {
+                    String pkg = k.substring(4);
+                    int mb = intFrom(all, "mb_" + pkg, 0);
+                    if (mb > 0) {
+                        ed.putString("told_" + pkg, toldValue(dayKey, mb));
+                    }
+                }
+            }
+        }
+        ed.putBoolean("imported", true).apply();
+    }
+
+    private static int intFrom(Map<String, ?> map, String key, int fallback) {
+        Object v = map != null ? map.get(key) : null;
+        return v instanceof Integer i ? i : fallback;
+    }
+
     @SuppressWarnings("deprecation")
     private static long mobileBytesToday(NetworkStatsManager nsm, int uid, long startMs, long endMs) {
-        long total = 0;
+        if (nsm == null) return -1L;
+        long total = 0L;
         try (NetworkStats stats = nsm.queryDetailsForUid(ConnectivityManager.TYPE_MOBILE, null, startMs, endMs, uid)) {
+            if (stats == null) return -1L;
             NetworkStats.Bucket bucket = new NetworkStats.Bucket();
             while (stats.hasNextBucket()) {
                 stats.getNextBucket(bucket);
@@ -394,45 +537,96 @@ final class DailyDataLimit {
                 if (rx > 0) total += rx;
                 if (tx > 0) total += tx;
             }
-        } catch (Throwable ignored) { }
-        return total;
+            return total;
+        } catch (Throwable ignored) {
+            return -1L;
+        }
     }
 
-    private static boolean setMobileRestricted(Context context, String pkg, int uid, boolean block) {
+    private static boolean setFirewallRule(Context context, String pkg, boolean block) {
+        boolean ok = false;
+        ContentResolver cr = context.getContentResolver();
+        if (cr == null) return false;
+        for (int slot = 0; slot <= 1; slot++) {
+            try {
+                ContentValues cv = new ContentValues(3);
+                cv.put("temp_mobile_rule", block);
+                cv.put("temp_mobile_rule_slot", slot);
+                cv.put("source_package_name", SOURCE_PKG);
+                if (cr.update(Uri.parse(firewallUri(pkg, slot)), cv, null, null) > 0) ok = true;
+            } catch (Throwable ignored) { }
+        }
+        return ok;
+    }
+
+    private static boolean applyBlock(Context context, SharedPreferences st, String pkg, int uid) {
+        if (setFirewallRule(context, pkg, true)) {
+            SharedPreferences.Editor ed = st.edit().putBoolean("blocked_" + pkg, true);
+            if (st.getBoolean("bg_" + pkg, false) && clearBgPolicy(context, uid)) {
+                ed.remove("bg_" + pkg);
+            }
+            ed.apply();
+            return true;
+        }
+        int bg = applyBgPolicy(context, uid);
+        if (bg < 0) return false;
+        SharedPreferences.Editor ed = st.edit().putBoolean("blocked_" + pkg, true);
+        if (bg == 1) ed.putBoolean("bg_" + pkg, true);
+        ed.apply();
+        return true;
+    }
+
+    private static boolean liftBlock(Context context, SharedPreferences st, String pkg, int uid) {
+        setFirewallRule(context, pkg, false);
+        if (st.getBoolean("bg_" + pkg, false) && !clearBgPolicy(context, uid)) {
+            return false;
+        }
+        st.edit().remove("blocked_" + pkg).remove("bg_" + pkg).apply();
+        return true;
+    }
+
+    /** Returns 1 if we enabled POLICY_REJECT_METERED_BACKGROUND, 0 if already enabled, -1 on failure. */
+    private static int applyBgPolicy(Context context, int uid) {
+        if (uid <= 0) return -1;
+        try {
+            Object npm = context.getSystemService("netpolicy");
+            if (npm == null) return -1;
+            Method[] ms = netPolicyMethods(npm);
+            int cur = (Integer) ms[0].invoke(npm, uid);
+            if ((cur & 1) != 0) return 0;
+            ms[1].invoke(npm, uid, cur | 1);
+            return 1;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static boolean clearBgPolicy(Context context, int uid) {
+        if (uid <= 0) return true;
         try {
             Object npm = context.getSystemService("netpolicy");
             if (npm == null) return false;
-            Method get = cachedGetUidPolicy;
-            Method set = cachedSetUidPolicy;
-            if (get == null || set == null) {
-                get = npm.getClass().getMethod("getUidPolicy", int.class);
-                set = npm.getClass().getMethod("setUidPolicy", int.class, int.class);
-                cachedGetUidPolicy = get;
-                cachedSetUidPolicy = set;
+            Method[] ms = netPolicyMethods(npm);
+            int cur = (Integer) ms[0].invoke(npm, uid);
+            if ((cur & 1) != 0) {
+                ms[1].invoke(npm, uid, cur & ~1);
             }
-            int cur = (Integer) get.invoke(npm, uid);
-            SharedPreferences p = prefs(context);
-            // POLICY_REJECT_METERED_BACKGROUND = 1. Preserve any pre-existing user restriction so
-            // lifting a daily limit never erases the user's own Android background-data toggle.
-            if (block) {
-                boolean alreadyRestricted = (cur & 1) != 0;
-                if (!p.getBoolean("blocked_" + pkg, false)) {
-                    p.edit().putBoolean("had_bg_restrict_" + pkg, alreadyRestricted).apply();
-                }
-                if (!alreadyRestricted) {
-                    set.invoke(npm, uid, cur | 1);
-                }
-                return true;
-            } else {
-                boolean hadPrev = p.getBoolean("had_bg_restrict_" + pkg, false);
-                if (!hadPrev && (cur & 1) != 0) {
-                    set.invoke(npm, uid, cur & ~1);
-                }
-                return true;
-            }
+            return true;
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private static Method[] netPolicyMethods(Object npm) throws NoSuchMethodException {
+        Method get = cachedGetUidPolicy;
+        Method set = cachedSetUidPolicy;
+        if (get == null || set == null) {
+            get = npm.getClass().getMethod("getUidPolicy", int.class);
+            set = npm.getClass().getMethod("setUidPolicy", int.class, int.class);
+            cachedGetUidPolicy = get;
+            cachedSetUidPolicy = set;
+        }
+        return new Method[] {get, set};
     }
 
     private static void notifyLimit(Context context, String pkg, int mb, boolean blocked) {
@@ -469,7 +663,7 @@ final class DailyDataLimit {
     private static void hookHourlyBuckets(Hooks hooks, ClassLoader loader) {
         try {
             Class<?> stat = Class.forName("com.miui.networkassistant.traffic.statistic.StatisticAppTraffic", false, loader);
-            Method build = stat.getDeclaredMethod("buildTrafficListForUid", int.class, int.class, long.class, long.class, long.class);
+            Method build = hourlyMethod(stat);
             Class<?> usageCls = Class.forName("com.miui.networkassistant.model.AppDataUsage", false, loader);
             java.lang.reflect.Constructor<?> newUsage = usageCls.getDeclaredConstructor();
             newUsage.setAccessible(true);
@@ -492,7 +686,7 @@ final class DailyDataLimit {
             final java.lang.reflect.Field finalImsiField = imsiField;
             hooks.install(build, chain -> {
                 Object res = chain.proceed();
-                if (!(res instanceof android.util.SparseArray<?> arr)) return res;
+                if (!(res instanceof android.util.SparseArray<?> arr) || wholeUser(chain.getArgs())) return res;
                 try {
                     // Check mobile [0] and Wi-Fi [1] totals independently so non-zero Wi-Fi traffic
                     // never prevents repairing missing/zero mobile stats (or vice versa).
@@ -543,7 +737,24 @@ final class DailyDataLimit {
                     hooks.deoptimize(caller);
                 }
             }
-        } catch (Throwable ignored) { }
+        } catch (Throwable failure) {
+            hooks.error("hourly data usage unavailable", failure);
+        }
+    }
+
+    /** {@code (uid, count, start, end, step)}; Security 14.2 added a last "whole user" flag. */
+    static Method hourlyMethod(Class<?> stat) throws NoSuchMethodException {
+        String name = "buildTrafficListForUid";
+        try {
+            return stat.getDeclaredMethod(name, int.class, int.class, long.class, long.class, long.class, boolean.class);
+        } catch (NoSuchMethodException older) {
+            return stat.getDeclaredMethod(name, int.class, int.class, long.class, long.class, long.class);
+        }
+    }
+
+    /** With the flag set the first argument is a user ID, not an app's UID: the app's own answer stays. */
+    static boolean wholeUser(List<?> args) {
+        return args.size() > 5 && Boolean.TRUE.equals(args.get(5));
     }
 
     @SuppressWarnings("deprecation")

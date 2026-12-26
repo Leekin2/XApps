@@ -1,6 +1,7 @@
 package io.github.leekin2.xgoogle.migration
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.SharedPreferences
 import android.content.pm.FeatureInfo
 import android.os.Bundle
@@ -364,6 +365,161 @@ class MigrationAuditTest {
             assertSame(otherLoader, collected[1])
         } finally {
             FakePluginInstanceInjector.sClassLoaders.clear()
+        }
+    }
+
+    @Test
+    fun powerKeyValuesWrittenByOlderBuildsAreNotSavedAsThePhonesOwn() {
+        val ours = setOf("5", "1")
+        assertEquals("unset", AssistantSettingsHooks.originalToSave(null, ours))
+        assertEquals("unset", AssistantSettingsHooks.originalToSave("5", ours))
+        assertEquals("unset", AssistantSettingsHooks.originalToSave("1", ours))
+        assertEquals("4", AssistantSettingsHooks.originalToSave("4", ours))
+    }
+
+    @Test
+    fun circleTickNeverUsesTheVibratorCachedInTheCapturedContext() {
+        val asked = mutableListOf<String>()
+        fun context(label: String, attribution: Context? = null) = object : ContextWrapper(null) {
+            override fun createAttributionContext(attributionTag: String?): Context = attribution!!
+            override fun getSystemService(name: String): Any? {
+                asked += "$label:$name"
+                return null
+            }
+        }
+
+        val captured = context("captured", attribution = context("fresh"))
+        assertNull(XiaoAiNavRedirectHooks.freshVibrator(captured))
+        assertEquals(listOf("fresh:" + Context.VIBRATOR_MANAGER_SERVICE), asked)
+    }
+
+    @Test
+    fun homeDoubleTapShouldOpenFollowsTruthTable() {
+        for (circleOn in listOf(false, true)) {
+            for (doubleTapOn in listOf(false, true)) {
+                for (lineVisible in listOf(false, true)) {
+                    for (hasOwnTarget in listOf(false, true)) {
+                        val expected = circleOn && doubleTapOn && lineVisible && !hasOwnTarget
+                        assertEquals(
+                            "circleOn=$circleOn doubleTapOn=$doubleTapOn lineVisible=$lineVisible hasOwnTarget=$hasOwnTarget",
+                            expected,
+                            HomeDoubleTapHooks.shouldOpen(circleOn, doubleTapOn, lineVisible, hasOwnTarget),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun liveCaptionHooksPreserveStockValuesAndRequireValidResIdAndReadiness() {
+        val targetResId = 0x01040123
+
+        // deviceHasConfigString: ROM true is always preserved; false flips only when exact resId + enabled + ready.
+        assertTrue(LiveCaptionHooks.resolveDeviceHasConfigString(true, 999, targetResId, false, false))
+        assertTrue(LiveCaptionHooks.resolveDeviceHasConfigString(false, targetResId, targetResId, true, true))
+        assertFalse(LiveCaptionHooks.resolveDeviceHasConfigString(false, targetResId + 1, targetResId, true, true))
+        assertFalse(LiveCaptionHooks.resolveDeviceHasConfigString(false, targetResId, 0, true, true))
+        assertFalse(LiveCaptionHooks.resolveDeviceHasConfigString(false, targetResId, targetResId, false, true))
+        assertFalse(LiveCaptionHooks.resolveDeviceHasConfigString(false, targetResId, targetResId, true, false))
+
+        // readServiceName: non-empty stock service is always preserved.
+        val stockSvc = "com.vendor.captions/.StockService"
+        assertEquals(stockSvc, LiveCaptionHooks.resolveServiceName(stockSvc, targetResId, targetResId, true, true))
+        assertEquals(
+            io.github.leekin2.xgoogle.CaptionPackages.CAPTIONS_SERVICE,
+            LiveCaptionHooks.resolveServiceName("", targetResId, targetResId, true, true),
+        )
+        assertEquals(
+            io.github.leekin2.xgoogle.CaptionPackages.CAPTIONS_SERVICE,
+            LiveCaptionHooks.resolveServiceName(null, targetResId, targetResId, true, true),
+        )
+        assertNull(LiveCaptionHooks.resolveServiceName(null, targetResId + 1, targetResId, true, true))
+        assertNull(LiveCaptionHooks.resolveServiceName(null, targetResId, 0, true, true))
+        assertEquals("", LiveCaptionHooks.resolveServiceName("", targetResId, targetResId, true, false))
+
+        // getSystemCaptionsServicePackageName: non-empty stock package is always preserved.
+        assertEquals("com.vendor.as", LiveCaptionHooks.resolveCaptionsPackageName("com.vendor.as", true, true))
+        assertEquals(
+            io.github.leekin2.xgoogle.CaptionPackages.ASI,
+            LiveCaptionHooks.resolveCaptionsPackageName("", true, true),
+        )
+        assertEquals(
+            io.github.leekin2.xgoogle.CaptionPackages.ASI,
+            LiveCaptionHooks.resolveCaptionsPackageName(null, true, true),
+        )
+        assertNull(LiveCaptionHooks.resolveCaptionsPackageName(null, false, true))
+        assertNull(LiveCaptionHooks.resolveCaptionsPackageName(null, true, false))
+
+        // Role#getDefaultHoldersAsUser: preserves non-empty holders and filters by role name.
+        val existing = listOf("com.vendor.as")
+        assertSame(
+            existing,
+            LiveCaptionHooks.resolveDefaultHolders(
+                existing,
+                io.github.leekin2.xgoogle.CaptionPackages.ROLE_SYSTEM_AUDIO_INTELLIGENCE,
+                true,
+                true,
+            ),
+        )
+        val empty = emptyList<String>()
+        assertEquals(
+            listOf(io.github.leekin2.xgoogle.CaptionPackages.ASI),
+            LiveCaptionHooks.resolveDefaultHolders(
+                empty,
+                io.github.leekin2.xgoogle.CaptionPackages.ROLE_SYSTEM_AUDIO_INTELLIGENCE,
+                true,
+                true,
+            ),
+        )
+        assertSame(empty, LiveCaptionHooks.resolveDefaultHolders(empty, "android.app.role.OTHER", true, true))
+        assertSame(
+            empty,
+            LiveCaptionHooks.resolveDefaultHolders(
+                empty,
+                io.github.leekin2.xgoogle.CaptionPackages.ROLE_SYSTEM_AUDIO_INTELLIGENCE,
+                true,
+                false,
+            ),
+        )
+    }
+
+    @Test
+    fun liveCaptionReadyCacheStoresPositiveOnlyAndBlocksReentrancy() {
+        LiveCaptionHooks.resetForTest()
+        try {
+            var calls = 0
+            // Negative userId never runs check.
+            assertFalse(LiveCaptionHooks.checkReadyWithCache(-1) { calls++; true })
+            assertEquals(0, calls)
+
+            // Unknown (null) and false are NOT cached permanently.
+            assertFalse(LiveCaptionHooks.checkReadyWithCache(0) { calls++; null })
+            assertFalse(LiveCaptionHooks.checkReadyWithCache(0) { calls++; false })
+            assertEquals(2, calls)
+
+            // Reentrant invocation while checking returns false without recursing.
+            var reentrantResult: Boolean? = null
+            assertTrue(LiveCaptionHooks.checkReadyWithCache(0) {
+                calls++
+                reentrantResult = LiveCaptionHooks.checkReadyWithCache(0) {
+                    calls++
+                    true
+                }
+                true
+            })
+            assertEquals(false, reentrantResult)
+            assertEquals(3, calls)
+
+            // Positive result IS cached: subsequent calls skip check completely.
+            assertTrue(LiveCaptionHooks.checkReadyWithCache(0) { calls++; false })
+            assertEquals(3, calls)
+
+            // Other users are tracked independently.
+            assertFalse(LiveCaptionHooks.checkReadyWithCache(10) { calls++; false })
+            assertEquals(4, calls)
+        } finally {
+            LiveCaptionHooks.resetForTest()
         }
     }
 }

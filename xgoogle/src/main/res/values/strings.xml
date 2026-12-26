@@ -14,7 +14,7 @@
     <string name="assistant_current">Current digital assistant: %1$s</string>
     <string name="hey_google">Turn on Hey Google</string>
     <string name="hey_google_dsp">Screen-off Hey Google (Hardware DSP)</string>
-    <string name="hey_google_dsp_summary">Uses Qualcomm ADSP to listen while the screen is off. Turn off to switch to software mode (screen-on only) if your device does not trigger</string>
+    <string name="hey_google_dsp_summary">Listens with the Qualcomm ADSP while the screen is off. If your device does not trigger, turn it off for software mode, which works only while the screen is on, keeps the microphone active and uses extra battery</string>
     <string name="lens">Google Lens</string>
     <string name="lens_summary">Turns on the Lens features missing on the China ROM</string>
     <string name="live_translate">Live translate</string>
@@ -180,8 +180,18 @@
     <string name="unsupported_section_title">Unsupported on this device (%1$d)</string>
     <string name="unsupported_reason_no_nfc">No NFC hardware on this device</string>
     <string name="unsupported_reason_no_vibrator">No vibration motor on this device</string>
-    <string name="unsupported_reason_no_adsp">No hardware DSP voice trigger (ADSP) on this device</string>
+    <string name="unsupported_reason_no_adsp">No hardware DSP voice trigger (ADSP); Hey Google listens in software with the microphone active while the screen is on, using extra battery</string>
     <string name="unsupported_reason_no_telephony">No cellular modem on this device</string>
     <string name="unsupported_reason_no_aod">Always-on display is not supported on this display</string>
     <string name="unsupported_reason_generic">Not supported by this device\'s hardware</string>
+    <string name="live_caption">Live Caption</string>
+    <string name="live_caption_summary">Captions media playing on your device. Install Android System Intelligence and Private Compute Services first. Download languages in its settings. Uses about 150 MB of storage</string>
+    <string name="live_caption_settings">Live Caption settings</string>
+    <string name="live_caption_settings_summary">Download caption languages and adjust preferences; you can also add the Quick Settings tile</string>
+    <string name="caption_install_title">Required apps missing</string>
+    <string name="caption_install_message">Live Caption requires both Android System Intelligence and Private Compute Services to be installed. Open the missing app in the Play Store?\n\nAfter installing both, turn this switch on again.</string>
+    <string name="err_live_caption_settings">Live Caption settings are not ready yet. Restart your device, then try again.</string>
+    <string name="err_live_caption_disable_reinstall">Live Caption was turned off, but the companion module could not be reinstalled. Reinstall the module and restart your device.</string>
+    <string name="err_live_caption_store">Could not open the Play Store page. Install Android System Intelligence and Private Compute Services and try again.</string>
+    <string name="err_live_caption_prepare">Live Caption could not be prepared. Free up some storage, check that Android System Intelligence and Private Compute Services are installed, then turn the switch on again.</string>
 </resources>

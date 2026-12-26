@@ -23,6 +23,10 @@
     <string name="xapps_version">Version %1$s</string>
     <string name="xapps_hide_icon">Hide home screen icon</string>
     <string name="xapps_hide_icon_summary">Once hidden, open XApps from its module settings in LSPosed.</string>
+    <string name="auto_update_check">Check for updates on start</string>
+    <string name="auto_update_check_summary">At most once a day, from GitHub</string>
+    <string name="update_available_title">New version: %1$s</string>
+    <string name="update_available_summary">Tap to open the download page</string>
     <string name="aod" translatable="false">XAod</string>
     <string name="aod_summary">Always-on display: timers, battery cutoff, edge glow, charging info, now playing, kits and hidden styles</string>
     <string name="aod_summary_no_hw">This device has no AOD display; only the lock screen editor and kits are available</string>
@@ -38,9 +42,13 @@
     <string name="backup_invalid">Could not restore: invalid backup file.</string>
     <string name="group_links">Updates &amp; community</string>
     <string name="link_github">GitHub</string>
-    <string name="link_github_summary">Official releases and source code (github.com/Leekin2/XApps)</string>
+    <string name="link_github_summary">Official releases and source code</string>
     <string name="link_telegram">Telegram group</string>
-    <string name="link_telegram_summary">Updates, support and feedback (t.me/Xgooogle)</string>
+    <string name="link_telegram_summary">Updates, support and feedback</string>
+    <string name="link_coffee">If you\'d like to buy me a coffee</string>
+    <string name="link_coffee_summary">Entirely up to you. My address is here, tap to copy it.</string>
+    <string name="link_coffee_warning">Send only USDT on the Ethereum (ERC20) network. Other networks or coins may be lost.</string>
+    <string name="link_coffee_copied">Address copied.</string>
     <string name="link_open_failed">Could not open link: %1$s</string>
     <string name="freepps_label" translatable="false">FreePPS</string>
     <string name="freepps_pill_format" translatable="false">%1$s · %2$s</string>
@@ -54,4 +62,9 @@
     <string name="freepps_toast_no_root">Root access is required. Grant root permission to XApps.</string>
     <string name="freepps_toast_module_missing">XApps root module is not updated. Update it from XGoogle or flash the ZIP again.</string>
     <string name="freepps_toast_failed">Could not update FreePPS state.</string>
+    <string name="freepps_intro_title">Turn on FreePPS?</string>
+    <string name="freepps_intro_message">Chargers from other brands may not reach full speed on Xiaomi devices. FreePPS turns on fast charging with those chargers if they support PPS, the common fast-charging standard.\n\n• You don\'t need it if you only use an original Xiaomi charger. On some models it can affect that charger\'s own fast charging.\n• The device may get warmer while charging. Use a good-quality charger and cable.\n• You can turn it off at any time with the same button.\n\nAre you sure you want to turn it on?</string>
+    <string name="freepps_intro_yes">Yes</string>
+    <string name="freepps_intro_no">No</string>
+    <string name="freepps_intro_hide">Don\'t show again</string>
 </resources>

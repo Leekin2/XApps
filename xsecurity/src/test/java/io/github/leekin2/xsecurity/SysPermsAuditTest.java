@@ -1341,4 +1341,305 @@ public final class SysPermsAuditTest {
         assertNull(KashiSecurityHooks.resolveGyroToggleMethod(null));
         assertNull(KashiSecurityHooks.resolveGyroHighlightMethod(null));
     }
+
+    // --- HyperOS 4 HyperCeiler sync: MessageHooks, GuardHooks, HomeHooks ---
+
+    @SuppressWarnings("unused")
+    private static final class FakeYellowPageTargets {
+        void fillStructural(Object contact, Object phone) { }
+        void fillLegacy(Object contact, Object phone) { }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeGuardOs4 {
+        static void updateAllDetectApps(android.content.Context ctx) { }
+        static void anotherUpdate(android.content.Context ctx) { }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakePreLaunchAppUtil {
+        static boolean isEnableTouchDown = true;
+        static boolean preLaunchProcess(String pkg) { return true; }
+        boolean preLaunchProcess(String pkg, int uid) { return true; }
+        static String unrelatedMethod() { return "keep"; }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakePreLaunchNonStaticField {
+        boolean isEnableTouchDown = true;
+    }
+
+    @Test
+    public void messageHooksYellowPageStructuralAndFallbackSelection() throws Exception {
+        assertEquals("com.miui.smsextra.internal.sdk.xiaomi.YellowpageContactFetcher",
+                MessageHooks.YELLOWPAGE_FETCHER_CLASS);
+        assertEquals("fillYellowPageContact", MessageHooks.YELLOWPAGE_FETCHER_METHOD);
+        assertEquals("com.miui.smsextra.sdk.SmartContact", MessageHooks.SMART_CONTACT_CLASS);
+        assertEquals("com.miui.smsextra.internal.sdk.xiaomi.YellowPagePhone",
+                MessageHooks.YELLOWPAGE_PHONE_CLASS);
+        assertNotNull(MessageHooks.smartContactMatcher());
+        assertNotNull(MessageHooks.yellowPageStructuralMatcher());
+        assertNotNull(MessageHooks.yellowPageLegacyMatcher());
+
+        Method structural = FakeYellowPageTargets.class.getDeclaredMethod("fillStructural", Object.class, Object.class);
+        Method legacy = FakeYellowPageTargets.class.getDeclaredMethod("fillLegacy", Object.class, Object.class);
+
+        // Prefers structural match over legacy string fallback
+        assertEquals(List.of(structural), MessageHooks.selectYellowPageMethods(List.of(structural), List.of(legacy)));
+        // Falls back to legacy when structural match is absent or contains only nulls
+        assertEquals(List.of(legacy), MessageHooks.selectYellowPageMethods(List.of(), List.of(legacy)));
+        assertEquals(List.of(legacy), MessageHooks.selectYellowPageMethods(null, List.of(legacy)));
+        assertEquals(List.of(legacy), MessageHooks.selectYellowPageMethods(
+                java.util.Collections.singletonList(null), List.of(legacy)));
+        // Empty when both are absent
+        assertTrue(MessageHooks.selectYellowPageMethods(List.of(), List.of()).isEmpty());
+        assertTrue(MessageHooks.selectYellowPageMethods(null, null).isEmpty());
+    }
+
+    @Test
+    public void guardHooksOs4MiEngineAutoUpdateMatchersAndThreadLocalScope() throws Exception {
+        assertEquals("com.miui.guardprovider.engine.mi.MiEngineNG", GuardHooks.MI_ENGINE_NG);
+        assertEquals("updateAllDetectApps error", GuardHooks.UPDATE_ALL_DETECT_APPS_ERR);
+        assertNotNull(GuardHooks.os4UpdateAppListMatcher());
+
+        Method update = FakeGuardOs4.class.getDeclaredMethod("updateAllDetectApps", android.content.Context.class);
+        Method other = FakeGuardOs4.class.getDeclaredMethod("anotherUpdate", android.content.Context.class);
+        assertNotNull(GuardHooks.os4AutoUpdateMatcher(update));
+
+        assertEquals(update, GuardHooks.selectUniqueMethod(List.of(update)));
+        assertNull(GuardHooks.selectUniqueMethod(List.of()));
+        assertNull(GuardHooks.selectUniqueMethod(List.of(update, other)));
+        assertNull(GuardHooks.selectUniqueMethod(null));
+
+        // ThreadLocal scope suppresses only inside auto-update and leaves manual scans & other threads intact
+        GuardHooks.AutoUpdateScope scope = new GuardHooks.AutoUpdateScope();
+        assertFalse(scope.shouldSuppress(true));
+        assertTrue(scope.enter());
+        try {
+            assertTrue(scope.shouldSuppress(true));
+            assertFalse(scope.shouldSuppress(false));
+            // Re-entrant enter returns false so nested calls do not clear the outer scope prematurely
+            assertFalse(scope.enter());
+            assertTrue(scope.shouldSuppress(true));
+
+            // Other threads must not observe the auto-update flag
+            boolean[] otherThreadSuppressed = {true};
+            Thread t = new Thread(() -> otherThreadSuppressed[0] = scope.shouldSuppress(true));
+            t.start();
+            t.join();
+            assertFalse(otherThreadSuppressed[0]);
+        } finally {
+            scope.exit();
+        }
+        assertFalse(scope.shouldSuppress(true));
+    }
+
+    @Test
+    public void homeHooksPreLaunchAppUtilResolutionAndTouchDownFlag() {
+        assertEquals("com.miui.home.isolate.Utils.PreLaunchAppUtil", HomeHooks.PRE_LAUNCH_APP_UTIL);
+        assertEquals("preLaunchProcess", HomeHooks.PRE_LAUNCH_PROCESS_METHOD);
+        assertEquals("isEnableTouchDown", HomeHooks.FIELD_IS_ENABLE_TOUCH_DOWN);
+
+        assertEquals(FakePreLaunchAppUtil.class,
+                HomeHooks.loadClassIfPresent(getClass().getClassLoader(), FakePreLaunchAppUtil.class.getName()));
+        assertNull(HomeHooks.loadClassIfPresent(getClass().getClassLoader(), "com.miui.home.nonexistent.AbsentClass"));
+        assertNull(HomeHooks.loadClassIfPresent(null, FakePreLaunchAppUtil.class.getName()));
+
+        List<Method> preLaunchMethods = HomeHooks.resolvePreLaunchProcessMethods(FakePreLaunchAppUtil.class);
+        assertEquals(2, preLaunchMethods.size());
+        for (Method m : preLaunchMethods) {
+            assertEquals("preLaunchProcess", m.getName());
+        }
+        assertTrue(HomeHooks.resolvePreLaunchProcessMethods(null).isEmpty());
+
+        FakePreLaunchAppUtil.isEnableTouchDown = true;
+        assertTrue(HomeHooks.disableTouchDownPreLaunchField(FakePreLaunchAppUtil.class));
+        assertFalse(FakePreLaunchAppUtil.isEnableTouchDown);
+        // Second call sees false already and is a no-op
+        assertFalse(HomeHooks.disableTouchDownPreLaunchField(FakePreLaunchAppUtil.class));
+        // Non-static or absent field must fail safely
+        assertFalse(HomeHooks.disableTouchDownPreLaunchField(FakePreLaunchNonStaticField.class));
+        assertFalse(HomeHooks.disableTouchDownPreLaunchField(String.class));
+        assertFalse(HomeHooks.disableTouchDownPreLaunchField(null));
+    }
+
+    // --- HyperCeiler sync: CarSickness remind timing, CorePatch low target SDK, OS4 PIN, Root checks ---
+
+    @SuppressWarnings("unused")
+    private static final class FakeInstallArgs {
+        int mInstallFlags;
+
+        FakeInstallArgs(int flags) {
+            this.mInstallFlags = flags;
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeInstallRequest {
+        FakeInstallArgs mInstallArgs;
+
+        FakeInstallRequest(FakeInstallArgs args) {
+            this.mInstallArgs = args;
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeInstallHelperU {
+        void preparePackageLI(FakeInstallRequest req) { }
+        void unrelated(FakeInstallRequest req) { }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeInstallHelperB {
+        void preparePackage(FakeInstallRequest req) { }
+    }
+
+    @SuppressWarnings("unused")
+    private static class FakeLegacyPinView extends android.view.View {
+        FakeLegacyPinView() { super(null); }
+        @Override
+        protected void onFinishInflate() { }
+        void startAppearAnimation() { }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeMiuiPinView extends FakeLegacyPinView {
+        @Override
+        protected void onFinishInflate() { }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeViewWithoutInflate extends android.view.View {
+        FakeViewWithoutInflate() { super(null); }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeGuardRootChecks {
+        static boolean rootManagerFound() { return true; }
+        static boolean rootManagerDup() { return true; }
+        static boolean legacySuCheck() { return true; }
+        static boolean legacyTagsCheck() { return true; }
+    }
+
+    @Test
+    public void carSicknessRemindTimingSelectionAndMatchers() throws Exception {
+        assertEquals("motion_sickness_relief_remind_time", CarSicknessHooks.REMIND_TIME_SETTING);
+        assertEquals(33171091, CarSicknessHooks.DRIVING_SENSOR_TYPE);
+        assertEquals(0, CarSicknessHooks.REMIND_WHILE_DRIVING);
+        assertEquals(1, CarSicknessHooks.REMIND_ALWAYS);
+
+        assertEquals(0, CarSicknessHooks.resolveRemindTiming(0));
+        assertEquals(1, CarSicknessHooks.resolveRemindTiming(1));
+        assertEquals(1, CarSicknessHooks.resolveRemindTiming(2));
+        assertEquals(1, CarSicknessHooks.resolveRemindTiming(-1));
+
+        assertTrue(CarSicknessHooks.shouldShowRemindTimingSetting(true, false, false));
+        assertTrue(CarSicknessHooks.shouldShowRemindTimingSetting(false, true, true));
+        assertFalse(CarSicknessHooks.shouldShowRemindTimingSetting(false, true, false));
+        assertFalse(CarSicknessHooks.shouldShowRemindTimingSetting(false, false, true));
+        assertFalse(CarSicknessHooks.supportsDrivingReminder(null));
+
+        assertNotNull(CarSicknessHooks.carSicknessUtilsClassMatcher());
+        assertNotNull(CarSicknessHooks.getRemindTimingMatcher());
+        assertNotNull(CarSicknessHooks.unlockRemindTimingMatcher());
+
+        Method m1 = FakeGuardRootChecks.class.getDeclaredMethod("rootManagerFound");
+        Method m2 = FakeGuardRootChecks.class.getDeclaredMethod("rootManagerDup");
+        assertEquals(m1, CarSicknessHooks.selectUniqueMethod(List.of(m1)));
+        assertNull(CarSicknessHooks.selectUniqueMethod(List.of()));
+        assertNull(CarSicknessHooks.selectUniqueMethod(List.of(m1, m2)));
+        assertNull(CarSicknessHooks.selectUniqueMethod(null));
+    }
+
+    @Test
+    public void corePatchLowTargetSdkInstallFlagAndPrepareResolvers() throws Exception {
+        assertEquals(0x01000000, CorePatchHooks.INSTALL_BYPASS_LOW_TARGET_SDK_BLOCK);
+        assertEquals(0x01000000, CorePatchHooks.withLowTargetSdkBypassFlag(0));
+        assertEquals(0x01000002, CorePatchHooks.withLowTargetSdkBypassFlag(0x00000002));
+        assertEquals(0x01000002, CorePatchHooks.withLowTargetSdkBypassFlag(0x01000002));
+
+        List<Method> uMethods = CorePatchHooks.resolvePreparePackageMethods(
+                FakeInstallHelperU.class, FakeInstallRequest.class);
+        assertEquals(1, uMethods.size());
+        assertEquals("preparePackageLI", uMethods.get(0).getName());
+
+        List<Method> bMethods = CorePatchHooks.resolvePreparePackageMethods(
+                FakeInstallHelperB.class, FakeInstallRequest.class);
+        assertEquals(1, bMethods.size());
+        assertEquals("preparePackage", bMethods.get(0).getName());
+
+        assertTrue(CorePatchHooks.resolvePreparePackageMethods(String.class, FakeInstallRequest.class).isEmpty());
+        assertTrue(CorePatchHooks.resolvePreparePackageMethods(null, FakeInstallRequest.class).isEmpty());
+
+        java.lang.reflect.Field argsField = CorePatchHooks.findInstanceField(FakeInstallRequest.class, "mInstallArgs");
+        java.lang.reflect.Field flagsField = CorePatchHooks.findIntInstanceField(FakeInstallArgs.class, "mInstallFlags");
+        assertNotNull(argsField);
+        assertNotNull(flagsField);
+
+        FakeInstallArgs args = new FakeInstallArgs(0x00000010);
+        FakeInstallRequest req = new FakeInstallRequest(args);
+        assertTrue(CorePatchHooks.addLowTargetSdkBypassFlag(req, argsField, flagsField));
+        assertEquals(0x01000010, args.mInstallFlags);
+
+        // Fallback dynamic mInstallFlags lookup when flagsField is null
+        FakeInstallArgs args2 = new FakeInstallArgs(0x00000004);
+        assertTrue(CorePatchHooks.addLowTargetSdkBypassFlag(new FakeInstallRequest(args2), argsField, null));
+        assertEquals(0x01000004, args2.mInstallFlags);
+
+        // Null mInstallArgs or null request safely returns false
+        assertFalse(CorePatchHooks.addLowTargetSdkBypassFlag(new FakeInstallRequest(null), argsField, flagsField));
+        assertFalse(CorePatchHooks.addLowTargetSdkBypassFlag(null, argsField, flagsField));
+    }
+
+    @Test
+    public void lockscreenPinResolvesMiuiPinViewBeforeLegacyKeyguardPinView() {
+        assertEquals("com.android.keyguard.widget.MiuiKeyguardPINView", LockscreenPinHooks.MIUI_PIN_VIEW);
+        assertEquals("com.android.keyguard.KeyguardPINView", LockscreenPinHooks.LEGACY_PIN_VIEW);
+        assertEquals("com.android.keyguard.NumPadKey", LockscreenPinHooks.NUM_PAD_KEY);
+
+        ClassLoader cl = getClass().getClassLoader();
+        // A build can carry both keypads and show either of them, so both are hooked
+        assertEquals(List.of(FakeMiuiPinView.class, FakeLegacyPinView.class), LockscreenPinHooks.resolvePinViewClasses(
+                cl, FakeMiuiPinView.class.getName(), FakeLegacyPinView.class.getName()));
+        // Legacy KeyguardPINView alone when MiuiKeyguardPINView is absent
+        assertEquals(List.of(FakeLegacyPinView.class), LockscreenPinHooks.resolvePinViewClasses(
+                cl, "com.android.keyguard.widget.AbsentMiuiPinView", FakeLegacyPinView.class.getName()));
+        // Skips non-View classes and View subclasses without onFinishInflate
+        assertEquals(List.of(FakeLegacyPinView.class), LockscreenPinHooks.resolvePinViewClasses(
+                cl, String.class.getName(), FakeViewWithoutInflate.class.getName(), FakeLegacyPinView.class.getName()));
+        assertTrue(LockscreenPinHooks.resolvePinViewClasses(
+                cl, "com.android.keyguard.widget.AbsentA", "com.android.keyguard.AbsentB").isEmpty());
+        assertNull(LockscreenPinHooks.ownerOf("not a keypad", List.of(FakeMiuiPinView.class, FakeLegacyPinView.class)));
+        assertEquals(String.class, LockscreenPinHooks.ownerOf("both", List.of(String.class, CharSequence.class)));
+
+        Method miuiInflate = LockscreenPinHooks.findLifecycleMethod(FakeMiuiPinView.class, "onFinishInflate");
+        assertNotNull(miuiInflate);
+        assertEquals(FakeMiuiPinView.class, miuiInflate.getDeclaringClass());
+        // Inherited startAppearAnimation is still discovered on subclass
+        Method inheritedAppear = LockscreenPinHooks.findLifecycleMethod(FakeMiuiPinView.class, "startAppearAnimation");
+        assertNotNull(inheritedAppear);
+        assertEquals(FakeLegacyPinView.class, inheritedAppear.getDeclaringClass());
+        assertNull(LockscreenPinHooks.findLifecycleMethod(FakeViewWithoutInflate.class, "onFinishInflate"));
+    }
+
+    @Test
+    public void guardAndSecurityRootCheckOffTargets() throws Exception {
+        assertEquals("root manager found: ", GuardHooks.ROOT_MANAGER_ANCHOR);
+        assertEquals("/system/bin/", GuardHooks.ROOT_LEGACY_ANCHOR);
+
+        Method mgr1 = FakeGuardRootChecks.class.getDeclaredMethod("rootManagerFound");
+        Method mgr2 = FakeGuardRootChecks.class.getDeclaredMethod("rootManagerDup");
+        Method leg1 = FakeGuardRootChecks.class.getDeclaredMethod("legacySuCheck");
+        Method leg2 = FakeGuardRootChecks.class.getDeclaredMethod("legacyTagsCheck");
+
+        // GuardHooks: unique manager match takes precedence and skips legacy
+        assertEquals(List.of(mgr1), GuardHooks.selectGuardRootCheckMethods(List.of(mgr1), List.of(leg1, leg2)));
+        // Missing or ambiguous manager match falls back to legacy
+        assertEquals(List.of(leg1, leg2), GuardHooks.selectGuardRootCheckMethods(List.of(), List.of(leg1, leg2)));
+        assertEquals(List.of(leg1), GuardHooks.selectGuardRootCheckMethods(List.of(mgr1, mgr2), List.of(leg1)));
+        assertTrue(GuardHooks.selectGuardRootCheckMethods(List.of(), List.of()).isEmpty());
+        assertTrue(GuardHooks.selectGuardRootCheckMethods(null, null).isEmpty());
+
+        assertEquals("/system/bin/", SecurityHooks.ROOT_BIN_ANCHOR);
+    }
 }

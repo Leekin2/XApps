@@ -41,11 +41,8 @@
     <!-- Allow SetupWizard keeping at unrestricted mode of Battery usage. -->
     <bg-restriction-exemption package="com.google.android.setupwizard"/>
     <bg-restriction-exemption package="com.google.android.apps.setupwizard.searchselector"/>
-    <!-- Keep Google App & DSP hotword enrollment alive in Doze / screen-off. -->
-    <allow-in-power-save package="com.google.android.googlequicksearchbox" />
-    <bg-restriction-exemption package="com.google.android.googlequicksearchbox" />
-    <allow-in-power-save package="com.android.hotwordenrollment.xgoogle" />
-    <allow-in-power-save package="com.android.hotwordenrollment.okgoogle" />
+    <!-- The Google app and hotword enrollment are not listed here: grant-google.sh exempts them from
+         Doze only while Google is the active assistant. -->
 
     <!-- These Google applications all handle URLs to their websites by default -->
 
@@ -95,4 +92,8 @@
     <!-- Denylist of packages that are not eligible for automatic rollback -->
 
     <!-- Preinstalled allowlist -->
+
+    <!-- Google Play lists Android System Intelligence as compatible only with this feature. Live Caption
+         needs that app, so it must be installable before the switch is turned on. -->
+    <feature name="com.google.android.feature.ASI" />
 </config>

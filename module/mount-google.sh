@@ -19,6 +19,39 @@ is_nomount_active() {
     return 1
 }
 
+# Prints sorted "SIZE NAME" lines for *.apk files in DIR (names without directory).
+apk_sizes() {
+    _as_dir=$1
+    [ -n "$_as_dir" ] && [ -d "$_as_dir" ] || return 1
+    command -v stat >/dev/null 2>&1 || return 1
+    _as_out=$(
+        cd "$_as_dir" || exit 1
+        _as_found=0
+        for _as_f in *.apk; do
+            [ -f "$_as_f" ] || continue
+            _as_line=$(stat -c '%s %n' "$_as_f" 2>/dev/null) || exit 1
+            case "${_as_line%% *}" in
+                ""|*[!0-9]*) exit 1 ;;
+            esac
+            printf '%s\n' "$_as_line"
+            _as_found=1
+        done
+        [ "$_as_found" = 1 ] || exit 1
+    ) || return 1
+    printf '%s\n' "$_as_out" | LC_ALL=C sort
+}
+
+# Returns 0 when LIST is absent/empty (legacy installs) or matches apk_sizes DIR exactly.
+apk_copy_intact() {
+    _aci_dir=$1
+    _aci_list=$2
+    [ -n "$_aci_list" ] && [ -s "$_aci_list" ] || return 0
+    _aci_expected=$(cat "$_aci_list" 2>/dev/null) || return 1
+    [ -n "$_aci_expected" ] || return 0
+    _aci_actual=$(apk_sizes "$_aci_dir") || return 1
+    [ "$_aci_actual" = "$_aci_expected" ]
+}
+
 prepare_google_mount() {
     [ -n "$1" ] || return 1
     google_dir="$1/system/priv-app/GoogleQuickSearchBox"
@@ -37,8 +70,9 @@ apply_google_mount_choice() {
     [ -n "$mount_root" ] || return 1
     mount_live="$mount_root/system/priv-app/GoogleQuickSearchBox"
     mount_parked="$mount_root/google-app-off"
+    mount_off="${XAPPS_ADB_DIR:-/data/adb}/xapps_google_mount_off"
     [ ! -L "$mount_live" ] && [ ! -L "$mount_parked" ] || return 1
-    if [ -e /data/adb/xapps_google_mount_off ]; then
+    if [ -e "$mount_off" ]; then
         if [ -e "$mount_live" ]; then
             if [ ! -e "$mount_parked" ]; then
                 mv "$mount_live" "$mount_parked" || return 1

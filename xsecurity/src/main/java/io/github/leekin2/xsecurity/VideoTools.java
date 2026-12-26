@@ -1,6 +1,9 @@
 package io.github.leekin2.xsecurity;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.Paint;
@@ -12,6 +15,7 @@ import android.media.MediaMetadata;
 import android.media.session.MediaController;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -47,9 +51,16 @@ final class VideoTools {
     private static final Map<Object, Integer> OURS = Collections.synchronizedMap(new WeakHashMap<>());
     private static volatile int sleepStep;
     private static volatile long sleepAt;
+    private static volatile boolean sleepRestored;
     private static final Runnable PAUSE = VideoTools::pause;
+    private static final String SLEEP_FILE = "xsecurity_video_sleep";
+    private static final String ACTION_SLEEP = "io.github.leekin2.xapps.VIDEO_SLEEP";
     private static volatile View lockView;
     private static volatile Runnable activeRelease;
+    private static volatile BroadcastReceiver lockReceiver;
+    private static volatile Context lockReceiverContext;
+    private static volatile AudioManager.OnModeChangedListener lockAudioListener;
+    private static volatile AudioManager lockAudioManager;
     private final Hooks hooks;
     private final ClassLoader loader;
     private final boolean addSleepLock;
@@ -253,6 +264,7 @@ final class VideoTools {
             boolean on;
             String label;
             if (which == SLEEP) {
+                restoreSleep(cell.getContext());
                 on = sleepStep != 0;
                 label = sleepStep == 0 ? w[0] : MINUTES[sleepStep] > 0
                         ? String.format(java.util.Locale.getDefault(), "%d'", Math.max(1, (sleepAt - SystemClock.uptimeMillis()) / 60_000 + 1)) : w[9];
@@ -316,10 +328,12 @@ final class VideoTools {
     private static void sleep(Context context) {
         String[] w = words();
         Handler main = mainHandler();
+        restoreSleep(context);
         main.removeCallbacks(PAUSE);
         sleepStep = (sleepStep + 1) % MINUTES.length;
         int minutes = MINUTES[sleepStep];
         if (minutes == 0) {
+            keepSleep(context, 0);
             Toast.makeText(context, w[1], Toast.LENGTH_SHORT).show();
             return;
         }
@@ -331,6 +345,7 @@ final class VideoTools {
             delay = remaining(context);
             if (delay <= 0) {
                 sleepStep = 0;
+                keepSleep(context, 0);
                 Toast.makeText(context, w[4], Toast.LENGTH_SHORT).show();
                 return;
             }
@@ -339,6 +354,99 @@ final class VideoTools {
         // Align sleepAt with Handler's uptimeMillis clock so countdown display and pause never drift.
         sleepAt = SystemClock.uptimeMillis() + delay;
         main.postAtTime(PAUSE, sleepAt);
+        keepSleep(context, sleepAt);
+    }
+
+    /**
+     * HyperOS kills the toolbox process seconds after its video app leaves the screen (picture-in-picture, sound
+     * only), so {@code .remote} gets the time too. The saved copy lets a restarted toolbox show the running timer.
+     */
+    private static void keepSleep(Context context, long at) {
+        try {
+            Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+            app.getSharedPreferences(SLEEP_FILE, Context.MODE_PRIVATE).edit()
+                    .putInt("step", sleepStep).putLong("at", at).putInt("boot", bootCount(app)).apply();
+            app.sendBroadcast(new Intent(ACTION_SLEEP).setPackage(app.getPackageName())
+                    .putExtra("at", at).putExtra("player", at > 0 ? player(app) : null));
+        } catch (Throwable t) {
+            android.util.Log.w("XSecurity", "sleep timer hand-over", t);
+        }
+    }
+
+    private static void restoreSleep(Context context) {
+        if (sleepRestored) return;
+        sleepRestored = true;
+        try {
+            Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+            android.content.SharedPreferences saved = app.getSharedPreferences(SLEEP_FILE, Context.MODE_PRIVATE);
+            long at = saved.getLong("at", 0);
+            int step = saved.getInt("step", 0);
+            if (step <= 0 || step >= MINUTES.length
+                    || !isPending(at, saved.getInt("boot", -1), SystemClock.uptimeMillis(), bootCount(app))) return;
+            sleepStep = step;
+            sleepAt = at;
+            mainHandler().postAtTime(PAUSE, at);
+        } catch (Throwable ignored) { }
+    }
+
+    /** The time counts from the last start of the phone, so one saved before a restart means nothing. */
+    static boolean isPending(long at, int savedBoot, long now, int boot) {
+        return savedBoot == boot && at > now;
+    }
+
+    private static int bootCount(Context context) {
+        return android.provider.Settings.Global.getInt(
+                context.getContentResolver(), android.provider.Settings.Global.BOOT_COUNT, 0);
+    }
+
+    /** In {@code .remote}: pauses the app the timer was set for if it is still playing, never another one. */
+    static void keepTimer(Hooks hooks) {
+        DailyDataLimit.whenAppReady(hooks, app -> app.registerReceiver(new BroadcastReceiver() {
+            private Runnable task;
+
+            @Override public void onReceive(Context context, Intent intent) {
+                try {
+                    if (task != null) mainHandler().removeCallbacks(task);
+                    task = null;
+                    long at = intent.getLongExtra("at", 0);
+                    String player = intent.getStringExtra("player");
+                    if (at <= 0 || player == null) return;
+                    task = () -> pausePlayer(app, player);
+                    // One second later: a toolbox that is still alive has already paused the video itself.
+                    mainHandler().postAtTime(task, at + 1000);
+                } catch (Throwable ignored) { }
+            }
+        }, new IntentFilter(ACTION_SLEEP), Context.RECEIVER_NOT_EXPORTED));
+    }
+
+    private static void pausePlayer(Context context, String player) {
+        try {
+            for (MediaController c : sessions(context)) {
+                if (player.equals(c.getPackageName()) && isPlaying(c)) c.getTransportControls().pause();
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("XSecurity", "sleep timer pause", t);
+        }
+    }
+
+    /** The app playing now, else the last one that did. */
+    private static String player(Context context) {
+        java.util.List<MediaController> sessions = sessions(context);
+        for (MediaController c : sessions) {
+            if (isPlaying(c)) return c.getPackageName();
+        }
+        return sessions.isEmpty() ? null : sessions.get(0).getPackageName();
+    }
+
+    private static boolean isPlaying(MediaController c) {
+        PlaybackState s = c.getPlaybackState();
+        return s != null && s.getState() == PlaybackState.STATE_PLAYING;
+    }
+
+    private static java.util.List<MediaController> sessions(Context context) {
+        MediaSessionManager msm = context.getSystemService(MediaSessionManager.class);
+        java.util.List<MediaController> sessions = msm == null ? null : msm.getActiveSessions(null);
+        return sessions == null ? java.util.Collections.emptyList() : sessions;
     }
 
     /** Time left in the video playing now, from its media session. */
@@ -391,6 +499,12 @@ final class VideoTools {
 
     // --- Touch lock ---------------------------------------------------------------------------
 
+    static boolean shouldUnlockForAudioMode(int mode) {
+        return mode == AudioManager.MODE_RINGTONE
+                || mode == AudioManager.MODE_IN_CALL
+                || mode == AudioManager.MODE_IN_COMMUNICATION;
+    }
+
     private static void lock(Context context) {
         String[] w = words();
         if (lockView != null) { unlock(context); return; }
@@ -434,22 +548,89 @@ final class VideoTools {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
         params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        registerLockListeners(finalApp);
         try {
             wm.addView(shield, params);
             lockView = shield;
             activeRelease = release;
             Toast.makeText(app, w[6], Toast.LENGTH_LONG).show();
         } catch (Throwable t) {
+            unregisterLockListeners();
             android.util.Log.w("XSecurity", "touch lock overlay failed", t);
         }
     }
 
+    private static void registerLockListeners(Context app) {
+        unregisterLockListeners();
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context c, Intent intent) {
+                if (intent == null) return;
+                String action = intent.getAction();
+                if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                    unlock(app, false);
+                } else if (Intent.ACTION_CLOSE_SYSTEM_DIALOGS.equals(action)) {
+                    unlock(app, true);
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_CLOSE_SYSTEM_DIALOGS);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                app.registerReceiver(receiver, filter);
+            }
+            lockReceiver = receiver;
+            lockReceiverContext = app;
+        } catch (Throwable ignored) { }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                AudioManager audio = app.getSystemService(AudioManager.class);
+                if (audio != null) {
+                    AudioManager.OnModeChangedListener listener = mode -> {
+                        if (shouldUnlockForAudioMode(mode)) unlock(app, true);
+                    };
+                    audio.addOnModeChangedListener(r -> mainHandler().post(r), listener);
+                    lockAudioManager = audio;
+                    lockAudioListener = listener;
+                }
+            } catch (Throwable ignored) { }
+        }
+    }
+
+    private static void unregisterLockListeners() {
+        BroadcastReceiver receiver = lockReceiver;
+        Context ctx = lockReceiverContext;
+        lockReceiver = null;
+        lockReceiverContext = null;
+        if (receiver != null && ctx != null) {
+            try { ctx.unregisterReceiver(receiver); } catch (Throwable ignored) { }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            AudioManager audio = lockAudioManager;
+            AudioManager.OnModeChangedListener listener = lockAudioListener;
+            lockAudioManager = null;
+            lockAudioListener = null;
+            if (audio != null && listener != null) {
+                try { audio.removeOnModeChangedListener(listener); } catch (Throwable ignored) { }
+            }
+        }
+    }
+
     private static void unlock(Context context) {
+        unlock(context, true);
+    }
+
+    private static void unlock(Context context, boolean showToast) {
         Runnable release = activeRelease;
         if (release != null) {
             mainHandler().removeCallbacks(release);
             activeRelease = null;
         }
+        unregisterLockListeners();
         View view = lockView;
         lockView = null;
         if (view == null) return;
@@ -458,7 +639,9 @@ final class VideoTools {
             WindowManager wm = (app != null ? app : context).getSystemService(WindowManager.class);
             if (wm != null) wm.removeView(view);
         } catch (Throwable ignored) { }
-        Toast.makeText(context, words()[7], Toast.LENGTH_SHORT).show();
+        if (showToast) {
+            Toast.makeText(context, words()[7], Toast.LENGTH_SHORT).show();
+        }
     }
 
     /** Moon (sleep), padlock (touch lock), or crossed bell (no heads-up), in white like toolbox icons. */

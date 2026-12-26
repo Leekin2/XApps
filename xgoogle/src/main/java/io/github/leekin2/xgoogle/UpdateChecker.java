@@ -10,16 +10,62 @@ import java.util.ArrayList;
 import java.util.List;
 import org.json.JSONObject;
 
-/** Reads the latest GitHub release of XApps; only runs when the user taps "Check for updates". */
-final class UpdateChecker {
-    static final String RELEASES = "https://github.com/Leekin2/XApps/releases/latest";
+/** Reads the latest XApps release from the repo manifest, falling back to the GitHub API. */
+public final class UpdateChecker {
+    public static final String RELEASES = "https://github.com/Leekin2/XApps/releases/latest";
+    private static final String MANIFEST = "https://raw.githubusercontent.com/Leekin2/XApps/main/update.json";
     private static final String RELEASE_PATH_PREFIX = "/Leekin2/XApps/releases/";
     private static final String API = "https://api.github.com/repos/Leekin2/XApps/releases/latest";
     private static final int MAX_BODY_BYTES = 256 * 1024;
 
-    record Release(String version, String url) { }
+    public record Release(String version, long versionCode, String url) { }
 
-    static Release latest() throws IOException {
+    public static Release latest() throws IOException {
+        try {
+            return latestFromManifest();
+        } catch (IOException | RuntimeException fallback) {
+            return latestFromApi();
+        }
+    }
+
+    private static Release latestFromManifest() throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) URI.create(MANIFEST).toURL().openConnection();
+        connection.setConnectTimeout(10_000);
+        connection.setReadTimeout(10_000);
+        connection.setRequestProperty("Accept", "application/json");
+        connection.setRequestProperty("User-Agent", "XApps/" + BuildConfig.VERSION_NAME);
+        try {
+            int code = connection.getResponseCode();
+            if (code != 200) throw new IOException("HTTP " + code);
+            String body;
+            try (InputStream input = connection.getInputStream()) { body = readBounded(input); }
+            return parseManifest(body);
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    static Release parseManifest(String body) throws IOException {
+        if (body == null) throw new IOException("Empty manifest");
+        try {
+            JSONObject manifest = new JSONObject(body);
+            Object rawVersion = manifest.opt("version");
+            if (!(rawVersion instanceof String)) throw new IOException("Missing version");
+            String version = ((String) rawVersion).trim().replaceFirst("^[vV]", "");
+            if (version.isEmpty()) throw new IOException("Empty version");
+            Object rawCode = manifest.opt("versionCode");
+            if (!(rawCode instanceof Integer) && !(rawCode instanceof Long)) {
+                throw new IOException("Invalid versionCode");
+            }
+            long versionCode = ((Number) rawCode).longValue();
+            if (versionCode <= 0L) throw new IOException("Non-positive versionCode");
+            return new Release(version, versionCode, RELEASES);
+        } catch (org.json.JSONException invalid) {
+            throw new IOException(invalid);
+        }
+    }
+
+    private static Release latestFromApi() throws IOException {
         HttpURLConnection connection = (HttpURLConnection) URI.create(API).toURL().openConnection();
         connection.setConnectTimeout(10_000);
         connection.setReadTimeout(10_000);
@@ -34,12 +80,26 @@ final class UpdateChecker {
             String tag = release.getString("tag_name").replaceFirst("^[vV]", "");
             String url = release.isNull("html_url") ? RELEASES : release.optString("html_url", RELEASES);
             if (!isValidReleaseUrl(url)) url = RELEASES;
-            return new Release(tag, url);
+            return new Release(tag, 0L, url);
         } catch (org.json.JSONException invalid) {
             throw new IOException(invalid);
         } finally {
             connection.disconnect();
         }
+    }
+
+    public static String displayVersion(String version, long versionCode) {
+        if (version == null) return "";
+        return versionCode > 0L ? version + " (" + versionCode + ")" : version;
+    }
+
+    /** Compares by build number when known, otherwise falls back to SemVer name comparison. */
+    public static boolean isNewer(Release release, String currentName, long currentCode) {
+        if (release == null) return false;
+        if (release.versionCode() > 0L && currentCode > 0L) {
+            return release.versionCode() > currentCode;
+        }
+        return isNewer(release.version(), currentName);
     }
 
     static boolean isValidReleaseUrl(String url) {
@@ -82,7 +142,7 @@ final class UpdateChecker {
      * Compares SemVer versions ("1.2.10" > "1.2.9", "1.0.8" > "1.0.8-beta1",
      * "1.0.8-beta2" > "1.0.8-beta1"). Build metadata after '+' is ignored.
      */
-    static boolean isNewer(String candidate, String current) {
+    public static boolean isNewer(String candidate, String current) {
         if (candidate == null || current == null) return false;
         ParsedVersion a = parseVersion(candidate);
         ParsedVersion b = parseVersion(current);

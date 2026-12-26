@@ -292,13 +292,36 @@ internal object DocumentsUiStartHooks {
                 if (!isEnabled()) return
                 val uid = param.args.firstOrNull() as? Int ?: return
                 if (isExemptGreezeUid(param.thisObject, uid, modeField, ctxField)) {
-                    param.result = exemptResult
+                    if (!isSsruCpuExhaustedUnplugged(param.thisObject, uid, modeField)) {
+                        param.result = exemptResult
+                    }
                 }
             }
         }
         methods.forEach { method ->
             XposedBridge.hookMethod(method, hook)
         }
+    }
+
+    internal fun shouldYieldToStockFreeze(cpuExhausted: Boolean?, plugged: Boolean?): Boolean =
+        cpuExhausted == true && plugged == false
+
+    internal fun isSsruCpuExhaustedUnplugged(
+        policyMaker: Any?,
+        uid: Int,
+        modeField: Field?,
+    ): Boolean {
+        if (policyMaker == null || uid <= 0 || modeField == null) return false
+        return runCatching {
+            val mode = modeField.get(policyMaker) ?: return@runCatching false
+            val service = XposedHelpers.callMethod(mode, "getService") ?: return@runCatching false
+            val bigdataPolicy = XposedHelpers.callMethod(service, "getBigdataPolicy") ?: return@runCatching false
+            val cpuExhausted = XposedHelpers.callMethod(bigdataPolicy, "isSsruCpuExhausted", uid) as? Boolean
+            if (cpuExhausted != true) return@runCatching false
+            val eventReceiver = XposedHelpers.callMethod(mode, "getEventReceiver") ?: return@runCatching false
+            val plugged = XposedHelpers.callMethod(eventReceiver, "getPluging") as? Boolean
+            shouldYieldToStockFreeze(cpuExhausted, plugged)
+        }.getOrDefault(false)
     }
 
     private fun isExemptGreezeUid(

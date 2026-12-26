@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.DeveloperBoard
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.HdrOn
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Storefront
@@ -58,6 +60,8 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.UpdateDisabled
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.VideoCall
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Wifi
@@ -238,6 +242,12 @@ val SECTIONS = listOf(
         Item(F.KASHI_CALL_ALL, Icons.Rounded.VideoCall),
         Item(F.VOLUME_SAFETY_OFF, Icons.AutoMirrored.Rounded.VolumeUp),
         Item(F.NOTIFY_SHORT_VIBRATION, Icons.Rounded.Vibration))),
+    Section("recorder", Icons.Rounded.Videocam, Color(0xFFD9534F), listOf(
+        Item(F.REC_PAUSE, Icons.Rounded.Pause),
+        Item(F.REC_FPS_120, Icons.Rounded.Speed),
+        Item(F.REC_DRAW, Icons.Rounded.Edit),
+        Item(F.REC_HIDE_STATUS_BAR, Icons.Rounded.VisibilityOff),
+        Item(F.REC_HIDE_NOTIFICATIONS, Icons.Rounded.NotificationsOff))),
     Section("system", Icons.Rounded.Info, Color(0xFF6E7787), listOf(
         Item(F.FLAG_SECURE, Icons.Rounded.Screenshot),
         Item(F.SCREENSHOT_MAX_QUALITY, Icons.Rounded.Screenshot),

@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,28 +40,32 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.HighlightOff
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Update
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,6 +78,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -80,15 +86,19 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsControllerCompat
 import io.github.leekin2.xapps.common.DeviceCapabilities
 import io.github.leekin2.xapps.common.ServiceHub
+import io.github.leekin2.xgoogle.UpdateChecker
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.Checkbox
 import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.squircle.squircleBackground
@@ -96,6 +106,7 @@ import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeController
 import top.yukonga.miuix.kmp.utils.overScrollVertical
+import top.yukonga.miuix.kmp.window.WindowDialog
 import java.io.OutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -118,11 +129,16 @@ private val PARTS = listOf(
 class MainActivity : ComponentActivity() {
     internal companion object {
         const val TAG = "XApps"
-        const val GITHUB_URL = "https://github.com/Leekin2/XApps"
-        const val TELEGRAM_URL = "https://t.me/Xgooogle"
         const val FREEPPS_REFRESH_COOLDOWN_MS = 30_000L
+        const val PREF_AUTO_UPDATE_CHECK = "auto_update_check"
+        const val PREF_FREEPPS_INTRO_HIDDEN = "freepps_intro_hidden"
+        const val PREF_UPDATE_CHECKED_AT = "update_checked_at"
+        const val PREF_UPDATE_VERSION = "update_version"
+        const val PREF_UPDATE_CODE = "update_code"
+        const val UPDATE_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L
         val mainHandler = Handler(Looper.getMainLooper())
         val backupInFlight = AtomicBoolean(false)
+        val updateCheckInFlight = AtomicBoolean(false)
         var backupBusy by mutableStateOf(false)
         var activeInstance: MainActivity? = null
 
@@ -137,6 +153,15 @@ class MainActivity : ComponentActivity() {
         var freePpsGeneration = 0L
         var freePpsLastCheckedAtMs = 0L
         var freePpsRootDenied = false
+
+        internal fun shouldCheckUpdate(enabled: Boolean, lastCheckedAtMs: Long, nowMs: Long): Boolean {
+            if (!enabled) return false
+            if (lastCheckedAtMs <= 0L || lastCheckedAtMs > nowMs) return true
+            return (nowMs - lastCheckedAtMs) >= UPDATE_CHECK_INTERVAL_MS
+        }
+
+        internal fun shouldExplainFreePps(isActive: Boolean, hidden: Boolean): Boolean =
+            !isActive && !hidden
 
         internal fun shouldRefreshFreePps(
             busy: Boolean,
@@ -177,9 +202,16 @@ class MainActivity : ComponentActivity() {
     private var switches by mutableStateOf(mapOf<String, Boolean>())
     private var oldInstalled by mutableStateOf(listOf<Part>())
     private var iconHidden by mutableStateOf(false)
+    private var autoUpdateCheck by mutableStateOf(true)
+    private var freePpsIntroHidden by mutableStateOf(false)
+    private var availableUpdate by mutableStateOf<String?>(null)
     private var bindGeneration = 0L
     private val keyGenerations = mutableMapOf<String, Long>()
     private val localPrefs get() = getSharedPreferences("xapps_hub_switches", MODE_PRIVATE)
+    private val installedVersionCode: Long by lazy {
+        runCatching { packageManager.getPackageInfo(packageName, 0).longVersionCode }
+            .getOrDefault(BuildConfig.VERSION_CODE.toLong())
+    }
 
     private val worker = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "XApps-main-worker").apply { isDaemon = true }
@@ -304,6 +336,10 @@ class MainActivity : ComponentActivity() {
             val def = Parts.defaultEnabled(it.key)
             it.key to runCatching { localPrefs.getBoolean(it.key, def) }.getOrDefault(def)
         }
+        autoUpdateCheck = runCatching { localPrefs.getBoolean(PREF_AUTO_UPDATE_CHECK, true) }.getOrDefault(true)
+        freePpsIntroHidden = runCatching { localPrefs.getBoolean(PREF_FREEPPS_INTRO_HIDDEN, false) }.getOrDefault(false)
+        availableUpdate = readStoredAvailableUpdate()
+        if (autoUpdateCheck) maybeCheckUpdateOnStart()
         // ServiceHub delivers the currently bound service immediately if already connected.
         ServiceHub.register(listener)
         setContent { Theme { Screen() } }
@@ -329,6 +365,65 @@ class MainActivity : ComponentActivity() {
                 PackageManager.DONT_KILL_APP)
             iconHidden = hidden
         }.onFailure { Log.w(TAG, "Failed to update launcher icon visibility", it) }
+    }
+
+    private fun changeAutoUpdateCheck(enabled: Boolean) {
+        autoUpdateCheck = enabled
+        runCatching { localPrefs.edit().putBoolean(PREF_AUTO_UPDATE_CHECK, enabled).apply() }
+        availableUpdate = if (enabled) readStoredAvailableUpdate() else null
+        if (enabled) maybeCheckUpdateOnStart()
+    }
+
+    private fun readStoredAvailableUpdate(): String? {
+        if (!autoUpdateCheck) return null
+        val version = runCatching { localPrefs.getString(PREF_UPDATE_VERSION, null) }.getOrNull()?.trim().orEmpty()
+        val code = runCatching { localPrefs.getLong(PREF_UPDATE_CODE, 0L) }.getOrDefault(0L)
+        if (version.isEmpty()) return null
+        val stored = UpdateChecker.Release(version, code, UpdateChecker.RELEASES)
+        if (!UpdateChecker.isNewer(stored, BuildConfig.VERSION_NAME, installedVersionCode)) return null
+        return UpdateChecker.displayVersion(version, code)
+    }
+
+    private fun maybeCheckUpdateOnStart() {
+        val now = System.currentTimeMillis()
+        val lastChecked = runCatching { localPrefs.getLong(PREF_UPDATE_CHECKED_AT, 0L) }.getOrDefault(0L)
+        if (!shouldCheckUpdate(autoUpdateCheck, lastChecked, now)) return
+        if (!updateCheckInFlight.compareAndSet(false, true)) return
+        val appContext = applicationContext
+        val installedCode = installedVersionCode
+        // Dedicated daemon thread so a slow network request never blocks saving hub switches.
+        val thread = Thread({
+            try {
+                val release = UpdateChecker.latest()
+                val checkedAt = System.currentTimeMillis()
+                runCatching {
+                    appContext.getSharedPreferences("xapps_hub_switches", MODE_PRIVATE).edit()
+                        .putLong(PREF_UPDATE_CHECKED_AT, checkedAt)
+                        .putString(PREF_UPDATE_VERSION, release.version)
+                        .putLong(PREF_UPDATE_CODE, release.versionCode)
+                        .apply()
+                }
+                val label = if (UpdateChecker.isNewer(release, BuildConfig.VERSION_NAME, installedCode)) {
+                    UpdateChecker.displayVersion(release.version, release.versionCode)
+                } else {
+                    null
+                }
+                mainHandler.post {
+                    val target = activeInstance
+                    if (target != null && !target.isDestroyed) {
+                        target.availableUpdate = if (target.autoUpdateCheck) label else null
+                    }
+                }
+            } catch (error: Throwable) {
+                Log.w(TAG, "Start-up update check failed", error)
+            } finally {
+                updateCheckInFlight.set(false)
+            }
+        }, "XApps-update-check").apply { isDaemon = true }
+        runCatching { thread.start() }.onFailure {
+            updateCheckInFlight.set(false)
+            Log.w(TAG, "Could not start update check thread", it)
+        }
     }
 
     override fun onDestroy() {
@@ -405,6 +500,10 @@ class MainActivity : ComponentActivity() {
             }
             if (saved) {
                 try { localPrefs.edit().putBoolean(key, on).apply() } catch (_: Throwable) {}
+                // Root work goes to the root worker, so a waiting root prompt cannot hold up other switches.
+                if (key == Parts.GOOGLE) {
+                    runCatching { freePpsWorker.execute { ConfigBackup.applyGooglePart(appContext, current, on) } }
+                }
             } else {
                 runOnUiThread {
                     if (!isDestroyed && service === current && bindGeneration == bGen && keyGenerations[key] == kGen) {
@@ -518,13 +617,32 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun toggleFreePps() {
+    private fun hideFreePpsIntro() {
+        freePpsIntroHidden = true
+        runCatching { localPrefs.edit().putBoolean(PREF_FREEPPS_INTRO_HIDDEN, true).apply() }
+    }
+
+    private fun handleFreePpsClick(onShowIntro: () -> Unit) {
         if (freePpsBusy || freePpsSnapshot.status == FreePpsController.Status.LOADING) return
         if (freePpsSnapshot.status == FreePpsController.Status.UNSUPPORTED) {
             Toast.makeText(this, getString(R.string.freepps_toast_unsupported), Toast.LENGTH_SHORT).show()
             return
         }
-        val targetEnable = !freePpsSnapshot.isActive
+        if (shouldExplainFreePps(isActive = freePpsSnapshot.isActive, hidden = freePpsIntroHidden)) {
+            onShowIntro()
+        } else {
+            setFreePps(!freePpsSnapshot.isActive)
+        }
+    }
+
+    private fun setFreePps(enable: Boolean) {
+        if (freePpsBusy || freePpsSnapshot.status == FreePpsController.Status.LOADING) return
+        if (freePpsSnapshot.status == FreePpsController.Status.UNSUPPORTED) {
+            Toast.makeText(this, getString(R.string.freepps_toast_unsupported), Toast.LENGTH_SHORT).show()
+            return
+        }
+        // Guard against a background refresh flipping the status to ACTIVE while the intro dialog was open.
+        if (enable && freePpsSnapshot.isActive) return
         val gen = ++freePpsGeneration
         freePpsBusy = true
         val appContext = applicationContext
@@ -538,7 +656,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         ) {
-            val result = FreePpsController.setEnabled(targetEnable)
+            val result = FreePpsController.setEnabled(enable)
             val shown = FreePpsController.resolveAfterToggle(result, FreePpsController::readStatus)
             // An unreadable state must be re-checked on the next resume instead of being cached.
             val checkedAt = if (shown.stateKnown) SystemClock.elapsedRealtime() else 0L
@@ -588,8 +706,8 @@ class MainActivity : ComponentActivity() {
         } else {
             Modifier.fillMaxWidth()
         }
-        val dark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
-        val githubTileColor = if (dark) Color(0xFF5E6A78) else Color(0xFF2B3137)
+        var showFreePpsIntro by rememberSaveable { mutableStateOf(false) }
+        var freePpsIntroDontShowAgain by rememberSaveable { mutableStateOf(false) }
         Scaffold(
             topBar = {
                 HubTopBar(
@@ -597,7 +715,14 @@ class MainActivity : ComponentActivity() {
                     busy = freePpsBusy,
                     isWide = isWide,
                     isTwoColumn = isTwoColumn,
-                    onToggleFreePps = ::toggleFreePps,
+                    onToggleFreePps = {
+                        handleFreePpsClick {
+                            if (!showFreePpsIntro) {
+                                freePpsIntroDontShowAgain = false
+                                showFreePpsIntro = true
+                            }
+                        }
+                    },
                 )
             }
         ) { padding ->
@@ -611,6 +736,17 @@ class MainActivity : ComponentActivity() {
                 overscrollEffect = null
             ) {
                 item { Status(connected, PARTS.count { switches[it.key] ?: Parts.defaultEnabled(it.key) }, contentModifier) }
+                val updateLabel = availableUpdate
+                if (autoUpdateCheck && updateLabel != null) item(key = "update") {
+                    Card(contentModifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                        ArrowPreference(
+                            title = stringResource(R.string.update_available_title, updateLabel),
+                            summary = stringResource(R.string.update_available_summary),
+                            startAction = { Tile(Icons.Rounded.SystemUpdate, Color(0xFF1E88E5)) },
+                            onClick = { openUrl(UpdateChecker.RELEASES) },
+                        )
+                    }
+                }
                 if (oldInstalled.isNotEmpty()) item {
                     Column(contentModifier) {
                         SmallTitle(stringResource(R.string.group_old), Modifier.padding(top = 6.dp))
@@ -683,27 +819,18 @@ class MainActivity : ComponentActivity() {
                         SwitchPreference(checked = iconHidden, onCheckedChange = ::changeIconHidden,
                             title = stringResource(R.string.xapps_hide_icon), summary = stringResource(R.string.xapps_hide_icon_summary),
                             startAction = { Tile(Icons.Rounded.VisibilityOff, null) })
+                        HorizontalDivider(Modifier.padding(start = 68.dp, end = 16.dp))
+                        SwitchPreference(checked = autoUpdateCheck, onCheckedChange = ::changeAutoUpdateCheck,
+                            title = stringResource(R.string.auto_update_check), summary = stringResource(R.string.auto_update_check_summary),
+                            startAction = { Tile(Icons.Rounded.Update, null) })
                     }
                 }
                 item(key = "links") {
-                    Column(contentModifier) {
-                        SmallTitle(stringResource(R.string.group_links), Modifier.padding(top = 6.dp))
-                        Card(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                            ArrowPreference(
-                                title = stringResource(R.string.link_github),
-                                summary = stringResource(R.string.link_github_summary),
-                                startAction = { Tile(Icons.Rounded.Code, githubTileColor) },
-                                onClick = { openUrl(GITHUB_URL) }
-                            )
-                            HorizontalDivider(Modifier.padding(start = 68.dp, end = 16.dp))
-                            ArrowPreference(
-                                title = stringResource(R.string.link_telegram),
-                                summary = stringResource(R.string.link_telegram_summary),
-                                startAction = { Tile(Icons.Rounded.Forum, Color(0xFF229ED9)) },
-                                onClick = { openUrl(TELEGRAM_URL) }
-                            )
-                        }
-                    }
+                    CommunityPanel(
+                        contentModifier,
+                        onOpenUrl = ::openUrl,
+                        onCopyAddress = ::copyDonateAddress,
+                    )
                 }
                 item {
                     Text(stringResource(R.string.xapps_restart_hint) + "\n" + stringResource(R.string.xapps_version, BuildConfig.VERSION_NAME),
@@ -711,6 +838,104 @@ class MainActivity : ComponentActivity() {
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary, fontSize = 12.sp)
                 }
             }
+        }
+        FreePpsIntroDialog(
+            show = showFreePpsIntro,
+            dontShowAgain = freePpsIntroDontShowAgain,
+            onDontShowAgainChange = { freePpsIntroDontShowAgain = it },
+            onDismiss = { showFreePpsIntro = false },
+            onConfirm = {
+                if (!showFreePpsIntro) return@FreePpsIntroDialog
+                showFreePpsIntro = false
+                if (freePpsIntroDontShowAgain) hideFreePpsIntro()
+                setFreePps(true)
+            },
+        )
+    }
+
+    @Composable
+    private fun FreePpsIntroDialog(
+        show: Boolean,
+        dontShowAgain: Boolean,
+        onDontShowAgainChange: (Boolean) -> Unit,
+        onDismiss: () -> Unit,
+        onConfirm: () -> Unit,
+    ) {
+        val scrollState = rememberScrollState()
+        LaunchedEffect(show) {
+            if (show) scrollState.scrollTo(0)
+        }
+        WindowDialog(
+            show = show,
+            title = stringResource(R.string.freepps_intro_title),
+            onDismissRequest = onDismiss,
+        ) {
+            Column {
+                Text(
+                    text = stringResource(R.string.freepps_intro_message),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        // Takes only the height left over, so the buttons stay visible on short screens.
+                        .weight(1f, fill = false)
+                        .verticalScroll(scrollState),
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .toggleable(
+                            value = dontShowAgain,
+                            role = Role.Checkbox,
+                            onValueChange = onDontShowAgainChange,
+                        )
+                        .padding(horizontal = 4.dp, vertical = 8.dp),
+                ) {
+                    Checkbox(
+                        state = ToggleableState(dontShowAgain),
+                        onClick = null,
+                    )
+                    Text(
+                        text = stringResource(R.string.freepps_intro_hide),
+                        color = MiuixTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
+                Row {
+                    TextButton(
+                        text = stringResource(R.string.freepps_intro_no),
+                        onClick = onDismiss,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.size(16.dp))
+                    TextButton(
+                        text = stringResource(R.string.freepps_intro_yes),
+                        onClick = onConfirm,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.textButtonColorsPrimary(),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun copyDonateAddress() {
+        val clipboard = getSystemService(android.content.ClipboardManager::class.java)
+        if (clipboard == null) {
+            Log.w(TAG, "Clipboard service unavailable")
+            return
+        }
+        runCatching {
+            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("USDT (ERC20)", CommunityLinks.DONATE_USDT_ERC20))
+        }.onSuccess {
+            Toast.makeText(this, getString(R.string.link_coffee_copied), Toast.LENGTH_SHORT).show()
+        }.onFailure {
+            Log.w(TAG, "Could not copy donate address", it)
         }
     }
 
@@ -931,21 +1156,6 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    /** Coloured squircle tile with a white icon, or a plain icon when [color] is null. */
-    @Composable
-    private fun Tile(icon: ImageVector, color: Color?) {
-        if (color == null) {
-            Box(Modifier.padding(end = 14.dp).size(38.dp), contentAlignment = Alignment.Center) {
-                Icon(icon, null, Modifier.size(22.dp), tint = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-            }
-            return
-        }
-        Box(Modifier.padding(end = 14.dp).size(38.dp).squircleBackground(color, 12.dp),
-            contentAlignment = Alignment.Center) {
-            Icon(icon, null, Modifier.size(22.dp), tint = Color.White)
-        }
-    }
-
     @Composable
     private fun Theme(content: @Composable () -> Unit) {
         val dark = isSystemInDarkTheme()
@@ -959,5 +1169,20 @@ class MainActivity : ComponentActivity() {
         }
         val controller = remember(dark) { ThemeController(if (dark) ColorSchemeMode.MonetDark else ColorSchemeMode.MonetLight) }
         MiuixTheme(controller = controller, content = content)
+    }
+}
+
+/** Coloured squircle tile with a white icon, or a plain icon when [color] is null. */
+@Composable
+internal fun Tile(icon: ImageVector, color: Color?) {
+    if (color == null) {
+        Box(Modifier.padding(end = 14.dp).size(38.dp), contentAlignment = Alignment.Center) {
+            Icon(icon, null, Modifier.size(22.dp), tint = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        }
+        return
+    }
+    Box(Modifier.padding(end = 14.dp).size(38.dp).squircleBackground(color, 12.dp),
+        contentAlignment = Alignment.Center) {
+        Icon(icon, null, Modifier.size(22.dp), tint = Color.White)
     }
 }

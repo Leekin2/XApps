@@ -53,6 +53,8 @@ public final class Features {
     public static final String AOD_KITS_Y = "aod_kits_y";
     /** Kit shape as in kashi's mod: false = pill & circle, true = rounded square & rectangle. */
     public static final String AOD_KITS_GRID = "aod_kits_grid";
+    public static final String AOD_KITS_CELLS = "aod_kits_cells";
+    public static final String AOD_KITS_STYLES = "aod_kits_styles";
     public static final String AOD_KITS_SQUARE = "aod_kits_square";
     public static final String SIDEBAR_CLIPBOARD = "sidebar_clipboard_history";
     public static final String SIDEBAR_GRID = "sidebar_two_columns";
@@ -211,6 +213,12 @@ public final class Features {
     public static final String UPDATER_NO_AUTO_DIALOG = "updater_no_auto_dialog";
     // Backup
     public static final String BACKUP_SEARCH = "backup_search";
+    // Screen recorder
+    public static final String REC_FPS_120 = "rec_fps_120";
+    public static final String REC_PAUSE = "rec_pause";
+    public static final String REC_DRAW = "rec_draw";
+    public static final String REC_HIDE_STATUS_BAR = "rec_hide_status_bar";
+    public static final String REC_HIDE_NOTIFICATIONS = "rec_hide_notifications";
 
     public static final String[] ALL = {
             FIND_DEVICE, FIND_DEVICE_GOOGLE_MAP,
@@ -231,7 +239,8 @@ public final class Features {
             CP_DOWNGRADE, CP_VERIFY, CP_ARSC, CP_DIGEST, CP_EXACT, CP_PREVIOUS, CP_HIDDEN, CP_SHARED, CP_AGENT, CP_BLOCK, CP_PERSISTENT, CP_SYSTEM_UI_UID,
             CP_APK_PROTECTION_REMOVE, CP_DISABLE_SIG_VERIFY,
             UPDATER_OTA_VALIDATE, UPDATER_NO_AUTO_DIALOG,
-            BACKUP_SEARCH
+            BACKUP_SEARCH,
+            REC_FPS_120, REC_PAUSE, REC_DRAW, REC_HIDE_STATUS_BAR, REC_HIDE_NOTIFICATIONS
     };
 
     /**
@@ -251,7 +260,8 @@ public final class Features {
             PRIVACY_OPERATOR, PRIVACY_TELECOM, PRIVACY_MISIGHT, PRIVACY_AD_USAGE,
             POWER_SAVE_REFRESH, POWER_SAVE_BRIGHTNESS, POWER_SAVE_BOOT, GAME_KEEP_ENABLED, NET_APP_CONTROLS, NET_ACCEL_ALL_APPS, IMS_ICONS, SIM_MENUS, BACKUP_CALLING,
             CP_DOWNGRADE, CP_VERIFY, CP_ARSC, CP_DIGEST, CP_EXACT, CP_PREVIOUS, CP_HIDDEN, CP_SHARED, CP_AGENT, CP_BLOCK, CP_PERSISTENT, CP_SYSTEM_UI_UID,
-            CP_APK_PROTECTION_REMOVE, CP_DISABLE_SIG_VERIFY, BACKUP_SEARCH);
+            CP_APK_PROTECTION_REMOVE, CP_DISABLE_SIG_VERIFY, BACKUP_SEARCH,
+            REC_FPS_120, REC_PAUSE, REC_DRAW, REC_HIDE_STATUS_BAR, REC_HIDE_NOTIFICATIONS);
 
     private static volatile Method cachedCurrentApplication;
     private static volatile boolean currentApplicationLookupFailed;

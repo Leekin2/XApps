@@ -14,7 +14,7 @@
     <string name="assistant_current">Текущий помощник: %1$s</string>
     <string name="hey_google">Включить «Окей, Google»</string>
     <string name="hey_google_dsp">«Окей, Google» при выключенном экране (DSP)</string>
-    <string name="hey_google_dsp_summary">Использует аппаратный Qualcomm ADSP при выключенном экране. Отключите для программного режима (только при включённом экране), если устройство не срабатывает</string>
+    <string name="hey_google_dsp_summary">Слушает через Qualcomm ADSP при выключенном экране. Если устройство не срабатывает, отключите для программного режима: он работает только при включённом экране, держит микрофон активным и расходует больше заряда</string>
     <string name="lens">Google Объектив</string>
     <string name="lens_summary">Включает функции Объектива, которых нет в китайской прошивке</string>
     <string name="live_translate">Перевод в реальном времени</string>
@@ -180,8 +180,18 @@
     <string name="unsupported_section_title">Не поддерживается на этом устройстве (%1$d)</string>
     <string name="unsupported_reason_no_nfc">На этом устройстве нет модуля NFC</string>
     <string name="unsupported_reason_no_vibrator">На этом устройстве нет вибромотора</string>
-    <string name="unsupported_reason_no_adsp">На этом устройстве нет аппаратного DSP (ADSP) для голосового запуска</string>
+    <string name="unsupported_reason_no_adsp">Нет аппаратного DSP (ADSP); Hey Google слушает программно — при включённом экране микрофон работает постоянно и расходует больше заряда</string>
     <string name="unsupported_reason_no_telephony">На этом устройстве нет сотового модема</string>
     <string name="unsupported_reason_no_aod">Always-On Display не поддерживается на этом экране</string>
     <string name="unsupported_reason_generic">Не поддерживается аппаратным обеспечением устройства</string>
+    <string name="live_caption">Субтитры в реальном времени</string>
+    <string name="live_caption_summary">Преобразует речь в воспроизводимом аудио в текст. Сначала установите Android System Intelligence и Private Compute Services. Языки скачиваются в настройках субтитров. Занимает около 150 МБ</string>
+    <string name="live_caption_settings">Настройки субтитров</string>
+    <string name="live_caption_settings_summary">Скачайте языки и настройте субтитры; также можно добавить плитку в быстрые настройки</string>
+    <string name="caption_install_title">Не установлены нужные приложения</string>
+    <string name="caption_install_message">Для субтитров в реальном времени нужны Android System Intelligence и Private Compute Services. Открыть недостающее приложение в Play Маркете?\n\nПосле установки обоих приложений включите этот переключатель снова.</string>
+    <string name="err_live_caption_settings">Настройки субтитров ещё не готовы. Перезагрузите телефон и попробуйте снова.</string>
+    <string name="err_live_caption_disable_reinstall">Субтитры отключены, но переустановить дополнительный модуль не удалось. Переустановите модуль и перезагрузите устройство.</string>
+    <string name="err_live_caption_store">Не удалось открыть страницу в Play Маркете. Установите Android System Intelligence и Private Compute Services и попробуйте снова.</string>
+    <string name="err_live_caption_prepare">Не удалось подготовить субтитры. Освободите место, проверьте, что Android System Intelligence и Private Compute Services установлены, и снова включите переключатель.</string>
 </resources>

@@ -8,6 +8,9 @@ XGoogle is a fork of Coogle 1.2 by zopulus (https://github.com/zopulus/coogle),
 modified by Leekinn for Xiaomi HyperOS 4. See CHANGELOG.md for the changes.
 AppDexTargets, LensBinding and WalletPreviewBinding/Hooks and the companion's NoMount check
 come from Coogle 1.3.2-1.3.9 (zopulus; NoMount fix by Andrea-lyz), adapted for XGoogle.
+Live Caption, the Live Translate fallback, the looser Lens "Talk" match, the daily update check, the
+Google copy check, late-load.sh and going back to the previous payment app when turning on Wallet
+fails follow Coogle 1.6.0 (zopulus, GPL-3.0), adapted for XGoogle.
 DexKit (https://github.com/LuckyPray/DexKit) is an Apache-2.0 dependency.
 Miuix (https://github.com/compose-miuix-ui/miuix) is an Apache-2.0 dependency used for the optional HyperOS-style settings screen.
 Google Maps Timeline (TimelineHooks, Gcj02) follows the idea of SherlockChiang/ReLocationReportEnabler (MIT,
@@ -85,22 +88,35 @@ HyperCeiler (https://github.com/ReChronoRain/HyperCeiler)
           from rules/systemframework/display/AllDarkMode.kt
           (itself derived from SetoHook by SetoSkins)
       - MessageHooks.java
-          adapted from rules/mms/DisableAd.java, DisableRiskTip.java,
-          ImOldDevice.java and AutoCopyVerificationCode.kt (upstream HyperStar);
-          selected risk types are handled independently, numeric codes are marked
-          sensitive and never logged or persisted
+          adapted from rules/mms/DisableAd.java, DisableRiskTip.java (including
+          HyperOS 4 structural YellowpageContactFetcher matching), ImOldDevice.java
+          and AutoCopyVerificationCode.kt (upstream HyperStar); selected risk types
+          are handled independently, numeric codes are marked sensitive and never
+          logged or persisted
       - HomeHooks.java
-          adapted from rules/home/DisablePrestart.java and title/HideReportText.java;
+          adapted from rules/home/DisablePrestart.java (including PreLaunchAppUtil
+          interception with SystemProperties fallback) and title/HideReportText.java;
           installer-name override is restricted to the uninstall dialog call
+      - CarSicknessHooks.java (HyperOS 4 driving reminder timing)
+          adapted from rules/securitycenter/UnlockCarSicknessRelief.java
+      - CorePatchHooks.java (low target SDK install bypass)
+          adapted from rules/systemframework/corepatch/DisableLowApiCheckForU.java
+          and DisableLowApiCheckForB.java
       - LockscreenPinHooks.java
-          adapted from rules/systemui/lockscreen/ScramblePIN.java;
-          verified phone layout matrices and rollback for complete digit views
+          adapted from rules/systemui/lockscreen/ScramblePIN.java (including
+          HyperOS 4 MiuiKeyguardPINView support); verified phone layout matrices
+          and rollback for complete digit views
       - AppStoreHooks.java
           from rules/systemframework/others/BypassForceMiAppStore.java
       - ClipboardHooks.java
           from rules/systemframework/others/ClipboardWhitelist.java
       - GuardHooks.java
-          from rules/guardprovider/DisableUploadAppListNew.java
+          adapted from rules/guardprovider/DisableUploadAppListNew.java (including
+          HyperOS 4 MiEngineNG automatic-update ThreadLocal scoping alongside
+          HyperOS 4.1 and Global ReportStore paths) and
+          rules/guardprovider/DisableRootedCheck.java
+      - SecurityHooks.java (Security Center root binary check)
+          adapted from rules/securitycenter/DisableRootedCheck.java
       - PersistentUpdateHooks.java
           target names and install scoping from
           rules/systemframework/corepatch/DisablePersistent.java
@@ -132,6 +148,8 @@ kashi / Mods Center FPS Limitations patcher (Unlicense, https://t.me/kashis_crin
     answers with a fixed value) follow features of kashi's HyperOS Security Center mod; AodHooks.java,
     AodOverlay.java and AodKits.java follow kashi's HyperOS AOD mod (Mods Center, used with the author's
     permission). VideoTools.java and LockKits.java (lock screen kits) follow kashi's mods too.
+    RecorderHooks.java, RecorderPanel.java and RecorderScreenHider.java follow features of kashi's
+    HyperOS Screen Recorder mod; written anew.
     Kashi's code is not included; each feature is written anew as hooks.
 
 RC1844/MIUI_IME_Unlock and HyperCeiler (https://github.com/ReChronoRain/HyperCeiler, AGPL-3.0)

@@ -1,9 +1,18 @@
 package io.github.leekin2.xsecurity;
 
+import android.app.Application;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.os.Binder;
 import android.os.PersistableBundle;
 import android.provider.Settings;
+import android.telephony.CarrierConfigManager;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
+import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -54,6 +63,7 @@ final class PhoneHooks {
 
     private static final int WFC_MODE_CELLULAR_PREFERRED = 1;
     private static final int WFC_MODE_WIFI_PREFERRED = 2;
+    private static final String WFC_BACKUP_PREFS = "xsecurity_wfc_backup";
 
     private static final String KEY_CROSS_SIM_IMS_AVAILABLE = "carrier_cross_sim_ims_available_bool";
     private static final String KEY_ENABLE_CROSS_SIM_OPPORTUNISTIC = "enable_cross_sim_calling_on_opportunistic_data_bool";
@@ -75,6 +85,7 @@ final class PhoneHooks {
     private volatile Method imsGetInstance;
     private volatile Method imsSetCrossSim;
     private volatile Method imsIsWfcEnabledByUser;
+    private volatile Method imsIsWfcRoamingEnabledByUser;
     private volatile Method imsIsCrossSimEnabledByUser;
     private volatile Method imsSetWfcRoamingSetting;
     private volatile Method imsGetWfcMode;
@@ -112,6 +123,7 @@ final class PhoneHooks {
         boolean simMenus = Features.enabled(Features.SIM_MENUS);
         boolean imsIcons = Features.enabled(Features.IMS_ICONS);
         boolean backupCalling = Features.enabled(Features.BACKUP_CALLING);
+        if (!backupCalling) restoreWfcWhenOff();
         if (!simMenus && !imsIcons && !backupCalling) return;
 
         if (simMenus) installSimMenus();
@@ -600,7 +612,8 @@ final class PhoneHooks {
                     // wfc_ims_roaming_enabled=0 DB values never block roaming Cross-SIM / VoWiFi.
                     hooks.install(method, chain -> {
                         Object res = chain.proceed();
-                        if (!Boolean.TRUE.equals(res) && Features.enabled(Features.BACKUP_CALLING)
+                        if (!Boolean.TRUE.equals(res) && !Boolean.TRUE.equals(readingRawWfcMode.get())
+                                && Features.enabled(Features.BACKUP_CALLING)
                                 && invokeImsBoolean(chain.getThisObject(), true)) {
                             return true;
                         }
@@ -1166,7 +1179,7 @@ final class PhoneHooks {
             if (!(slotObj instanceof Integer slotId) || slotId < 0) return;
             Object mgr = getImsManagerInstance(ctx, slotId);
             if (mgr != null && invokeImsBoolean(mgr, true)) {
-                applyWfcPrefs(mgr);
+                applyWfcPrefs(ctx, subId, mgr);
             }
         } catch (Throwable ignored) {
         } finally {
@@ -1175,8 +1188,224 @@ final class PhoneHooks {
         }
     }
 
-    private void applyWfcPrefs(Object imsManager) {
+    /** Decision for restoring saved WFC settings when Backup Calling is turned off. */
+    static final class WfcRestorePlan {
+        static final WfcRestorePlan NONE = new WfcRestorePlan(false, -1, -1);
+        final boolean disableRoaming;
+        final int restoreHomeMode;
+        final int restoreRoamMode;
+
+        WfcRestorePlan(boolean disableRoaming, int restoreHomeMode, int restoreRoamMode) {
+            this.disableRoaming = disableRoaming;
+            this.restoreHomeMode = restoreHomeMode;
+            this.restoreRoamMode = restoreRoamMode;
+        }
+    }
+
+    static WfcRestorePlan decideWfcRestore(boolean hasSaved, int savedRoamingState,
+            int savedHomeMode, int savedRoamMode,
+            int currentRawHomeMode, int currentRawRoamMode) {
+        if (!hasSaved) return WfcRestorePlan.NONE;
+        boolean disableRoaming = savedRoamingState == 0;
+        int nextHome = (currentRawHomeMode == WFC_MODE_WIFI_PREFERRED
+                && savedHomeMode >= 0 && savedHomeMode != WFC_MODE_WIFI_PREFERRED)
+                ? savedHomeMode : -1;
+        int nextRoam = (currentRawRoamMode == WFC_MODE_WIFI_PREFERRED
+                && savedRoamMode >= 0 && savedRoamMode != WFC_MODE_WIFI_PREFERRED)
+                ? savedRoamMode : -1;
+        return new WfcRestorePlan(disableRoaming, nextHome, nextRoam);
+    }
+
+    private static SharedPreferences wfcBackupPrefs(Context ctx) {
+        if (ctx == null) return null;
+        try {
+            Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            Context storage = app.createDeviceProtectedStorageContext();
+            return (storage != null ? storage : app).getSharedPreferences(WFC_BACKUP_PREFS, Context.MODE_PRIVATE);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String wfcSavedKey(int subId) { return "sub_" + subId + "_saved"; }
+    private static String wfcRoamingKey(int subId) { return "sub_" + subId + "_roaming"; }
+    private static String wfcHomeModeKey(int subId) { return "sub_" + subId + "_home_mode"; }
+    private static String wfcRoamModeKey(int subId) { return "sub_" + subId + "_roam_mode"; }
+
+    private int resolveSubIdForSlot(Context ctx, int slotId) {
+        if (ctx == null || slotId < 0) return -1;
+        long token = Binder.clearCallingIdentity();
+        try {
+            SubscriptionManager sm = ctx.getSystemService(SubscriptionManager.class);
+            if (sm != null) {
+                SubscriptionInfo info = sm.getActiveSubscriptionInfoForSimSlotIndex(slotId);
+                if (info != null && info.getSubscriptionId() >= 0) {
+                    return info.getSubscriptionId();
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+        try {
+            Method getSubId = SubscriptionManager.class.getMethod("getSubId", int.class);
+            Object res = getSubId.invoke(null, slotId);
+            if (res instanceof int[] ids && ids.length > 0 && ids[0] >= 0) {
+                return ids[0];
+            }
+        } catch (Throwable ignored) { }
+        return -1;
+    }
+
+    /** The stored value, without this module's own "roaming on" answer; otherwise the snapshot always says "on". */
+    private int readWfcRoamingState(Object imsManager) {
+        if (imsManager == null) return -1;
+        try {
+            Method m = imsIsWfcRoamingEnabledByUser;
+            if (m == null) {
+                m = imsManager.getClass().getMethod("isWfcRoamingEnabledByUser");
+                imsIsWfcRoamingEnabledByUser = m;
+            }
+            readingRawWfcMode.set(Boolean.TRUE);
+            try {
+                Object v = m.invoke(imsManager);
+                if (v instanceof Boolean b) return b ? 1 : 0;
+            } finally {
+                readingRawWfcMode.remove();
+            }
+        } catch (Throwable ignored) { }
+        return -1;
+    }
+
+    private int readRawWfcMode(Object imsManager, boolean roaming) {
+        if (imsManager == null) return -1;
+        try {
+            Method getMode = imsGetWfcMode;
+            if (getMode == null) {
+                getMode = imsManager.getClass().getMethod("getWfcMode", boolean.class);
+                imsGetWfcMode = getMode;
+            }
+            readingRawWfcMode.set(Boolean.TRUE);
+            try {
+                Object current = getMode.invoke(imsManager, roaming);
+                return current instanceof Integer mode ? mode : -1;
+            } finally {
+                readingRawWfcMode.remove();
+            }
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private void snapshotWfcPrefsOnce(Context ctx, int subId, Object imsManager) {
+        if (ctx == null || subId < 0 || imsManager == null) return;
+        SharedPreferences sp = wfcBackupPrefs(ctx);
+        if (sp == null || sp.getBoolean(wfcSavedKey(subId), false)) return;
+        int roamingState = readWfcRoamingState(imsManager);
+        int homeMode = readRawWfcMode(imsManager, false);
+        int roamMode = readRawWfcMode(imsManager, true);
+        if (roamingState < 0 && homeMode < 0 && roamMode < 0) return;
+        try {
+            sp.edit()
+                    .putBoolean(wfcSavedKey(subId), true)
+                    .putInt(wfcRoamingKey(subId), roamingState)
+                    .putInt(wfcHomeModeKey(subId), homeMode)
+                    .putInt(wfcRoamModeKey(subId), roamMode)
+                    .apply();
+        } catch (Throwable ignored) { }
+    }
+
+    private void restoreWfcPrefsIfSaved(Context ctx, int subId, Object imsManager) {
+        if (ctx == null || subId < 0 || imsManager == null) return;
+        SharedPreferences sp = wfcBackupPrefs(ctx);
+        if (sp == null) return;
+        boolean hasSaved = sp.getBoolean(wfcSavedKey(subId), false);
+        if (!hasSaved) return;
+        int savedRoaming = sp.getInt(wfcRoamingKey(subId), -1);
+        int savedHome = sp.getInt(wfcHomeModeKey(subId), -1);
+        int savedRoam = sp.getInt(wfcRoamModeKey(subId), -1);
+        int curHome = readRawWfcMode(imsManager, false);
+        int curRoam = readRawWfcMode(imsManager, true);
+        WfcRestorePlan plan = decideWfcRestore(true, savedRoaming, savedHome, savedRoam, curHome, curRoam);
+        if (plan.disableRoaming) {
+            try {
+                Method setRoaming = imsSetWfcRoamingSetting;
+                if (setRoaming == null) {
+                    setRoaming = imsManager.getClass().getMethod("setWfcRoamingSetting", boolean.class);
+                    imsSetWfcRoamingSetting = setRoaming;
+                }
+                setRoaming.invoke(imsManager, false);
+            } catch (Throwable ignored) { }
+        }
+        if (plan.restoreHomeMode >= 0 || plan.restoreRoamMode >= 0) {
+            try {
+                Method setMode = imsSetWfcMode;
+                if (setMode == null) {
+                    setMode = imsManager.getClass().getMethod("setWfcMode", int.class, boolean.class);
+                    imsSetWfcMode = setMode;
+                }
+                if (plan.restoreHomeMode >= 0) {
+                    setMode.invoke(imsManager, plan.restoreHomeMode, false);
+                }
+                if (plan.restoreRoamMode >= 0) {
+                    setMode.invoke(imsManager, plan.restoreRoamMode, true);
+                }
+            } catch (Throwable ignored) { }
+        }
+        try {
+            sp.edit()
+                    .remove(wfcSavedKey(subId))
+                    .remove(wfcRoamingKey(subId))
+                    .remove(wfcHomeModeKey(subId))
+                    .remove(wfcRoamModeKey(subId))
+                    .apply();
+        } catch (Throwable ignored) { }
+    }
+
+    /**
+     * Backup Calling was turned off in XApps: put back the Wi-Fi calling settings it changed, for each
+     * SIM as soon as its carrier configuration is loaded. Phones that never used it get no hook.
+     */
+    private void restoreWfcWhenOff() {
+        if (!new File("/data/user_de/0/com.android.phone/shared_prefs/" + WFC_BACKUP_PREFS + ".xml").exists()) return;
+        try {
+            AtomicBoolean started = new AtomicBoolean();
+            hooks.install(Application.class.getDeclaredMethod("onCreate"), chain -> {
+                Object res = chain.proceed();
+                if (chain.getThisObject() instanceof Context app && started.compareAndSet(false, true)) awaitWfcRestore(app);
+                return res;
+            });
+        } catch (Throwable failure) {
+            hooks.error("phone: Wi-Fi calling settings cannot be put back", failure);
+        }
+    }
+
+    private void awaitWfcRestore(Context app) {
+        try {
+            SharedPreferences saved = wfcBackupPrefs(app);
+            if (saved == null || saved.getAll().isEmpty()) return;
+            app.registerReceiver(new BroadcastReceiver() {
+                @Override public void onReceive(Context context, Intent intent) {
+                    int subId = intent.getIntExtra(SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX, -1);
+                    int slotId = intent.getIntExtra(SubscriptionManager.EXTRA_SLOT_INDEX, -1);
+                    if (slotId < 0 || !saved.getBoolean(wfcSavedKey(subId), false)) return;
+                    BroadcastReceiver self = this;
+                    new Thread(() -> {
+                        restoreWfcPrefsIfSaved(app, subId, getImsManagerInstance(app, slotId));
+                        hooks.info("phone: Backup Calling is off, Wi-Fi calling settings put back (slot=" + slotId + ")");
+                        if (!saved.getAll().isEmpty()) return;
+                        try { app.unregisterReceiver(self); } catch (Throwable ignored) { }
+                    }, "XSecurity-wfc").start();
+                }
+            }, new IntentFilter(CarrierConfigManager.ACTION_CARRIER_CONFIG_CHANGED), Context.RECEIVER_NOT_EXPORTED);
+        } catch (Throwable failure) {
+            hooks.error("phone: Wi-Fi calling settings cannot be put back", failure);
+        }
+    }
+
+    private void applyWfcPrefs(Context ctx, int subId, Object imsManager) {
         if (imsManager == null) return;
+        snapshotWfcPrefsOnce(ctx, subId, imsManager);
         try {
             Method setRoaming = imsSetWfcRoamingSetting;
             if (setRoaming == null) {
@@ -1186,27 +1415,17 @@ final class PhoneHooks {
             setRoaming.invoke(imsManager, true);
         } catch (Throwable ignored) { }
         try {
-            Method getMode = imsGetWfcMode;
             Method setMode = imsSetWfcMode;
-            if (getMode == null || setMode == null) {
-                Class<?> cls = imsManager.getClass();
-                getMode = cls.getMethod("getWfcMode", boolean.class);
-                setMode = cls.getMethod("setWfcMode", int.class, boolean.class);
-                imsGetWfcMode = getMode;
+            if (setMode == null) {
+                setMode = imsManager.getClass().getMethod("setWfcMode", int.class, boolean.class);
                 imsSetWfcMode = setMode;
             }
             // Upgrade both roaming (true) and home/OOS (false) Cellular Preferred (1) to Wi-Fi
             // Preferred (2). Persisting writes to siminfo and fires ImsConfigImpl's ContentObservers
             // so the Qualcomm modem receives VOICE_OVER_WIFI_MODE=2 & VOICE_OVER_WIFI_ROAMING_MODE=2.
             for (boolean roaming : new boolean[]{true, false}) {
-                Object current;
-                readingRawWfcMode.set(Boolean.TRUE);
-                try {
-                    current = getMode.invoke(imsManager, roaming);
-                } finally {
-                    readingRawWfcMode.remove();
-                }
-                if (current instanceof Integer mode && mode == WFC_MODE_CELLULAR_PREFERRED) {
+                int mode = readRawWfcMode(imsManager, roaming);
+                if (mode == WFC_MODE_CELLULAR_PREFERRED) {
                     setMode.invoke(imsManager, WFC_MODE_WIFI_PREFERRED, roaming);
                 }
             }
@@ -1219,7 +1438,12 @@ final class PhoneHooks {
         try {
             Object mgr = getImsManagerInstance(ctx, slotId);
             if (mgr == null) return;
-            if (enabled) applyWfcPrefs(mgr);
+            int subId = resolveSubIdForSlot(ctx, slotId);
+            if (enabled) {
+                applyWfcPrefs(ctx, subId, mgr);
+            } else {
+                restoreWfcPrefsIfSaved(ctx, subId, mgr);
+            }
             Method setCross = imsSetCrossSim;
             if (setCross == null) {
                 setCross = mgr.getClass().getMethod("setCrossSimCallingEnabled", boolean.class);
@@ -1286,7 +1510,7 @@ final class PhoneHooks {
             if (mgr == null) return;
             if ((isCrossSimSettingOn(ctx, subId) || invokeImsBoolean(mgr, false))
                     && invokeImsBoolean(mgr, true)) {
-                applyWfcPrefs(mgr);
+                applyWfcPrefs(ctx, subId, mgr);
             }
         } catch (Throwable ignored) { }
     }

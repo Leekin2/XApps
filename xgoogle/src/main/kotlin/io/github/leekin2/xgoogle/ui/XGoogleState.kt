@@ -18,7 +18,7 @@ enum class CompanionState(val installed: Boolean = false) {
     INSTALLING
 }
 
-enum class DialogKind { NONE, STATUS, INSTALL, DISABLED, INSTALLED, HIDE_ICON, RESTART, UPDATE, COMPANION_UPDATE, COMPANION_OFFER, COMPANION_DONE, RESTORE_INSTALL, ERROR }
+enum class DialogKind { NONE, STATUS, INSTALL, DISABLED, INSTALLED, HIDE_ICON, RESTART, UPDATE, COMPANION_UPDATE, COMPANION_OFFER, COMPANION_DONE, RESTORE_INSTALL, CAPTION_INSTALL, ERROR }
 
 enum class UpdateStatus { IDLE, CHECKING, LATEST, AVAILABLE, FAILED }
 
@@ -87,7 +87,7 @@ data class XGoogleState(
             FeaturePolicy.NAVIGATION, FeaturePolicy.LENS,
             FeaturePolicy.WALLET, FeaturePolicy.QUICK_ENTRIES, FeaturePolicy.LIVE_TRANSLATE,
             FeaturePolicy.CIRCLE_VIBRATE, FeaturePolicy.CAMERA_LENS,
-            FeaturePolicy.CIRCLE_LONG_PRESS, FeaturePolicy.CIRCLE_SIDE_HOLD, FeaturePolicy.CIRCLE_DOUBLE_TAP, FeaturePolicy.TIMELINE, FeaturePolicy.PASSKEY, FeaturePolicy.PHOTOS_UNLIMITED, FeaturePolicy.PHOTOS_DCIM, FeaturePolicy.POWER_KEY, FeaturePolicy.LOCATION, FeaturePolicy.GOOGLE_TTS)
+            FeaturePolicy.CIRCLE_LONG_PRESS, FeaturePolicy.CIRCLE_SIDE_HOLD, FeaturePolicy.CIRCLE_DOUBLE_TAP, FeaturePolicy.TIMELINE, FeaturePolicy.PASSKEY, FeaturePolicy.PHOTOS_UNLIMITED, FeaturePolicy.PHOTOS_DCIM, FeaturePolicy.POWER_KEY, FeaturePolicy.LOCATION, FeaturePolicy.GOOGLE_TTS, FeaturePolicy.LIVE_CAPTION)
 
         fun detectUnsupportedFeatures(context: Context?): Map<String, String> = buildMap {
             for (key in featureKeys) {

@@ -61,6 +61,7 @@ import top.yukonga.miuix.kmp.basic.CardDefaults
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.DashboardCustomize
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.HighlightOff
@@ -159,6 +160,7 @@ fun MiuixScreen(
     onSupport: () -> Unit,
     onRestore: () -> Unit,
     onEarthquake: () -> Unit,
+    onLiveCaptionSettings: () -> Unit,
     onGoogleMount: (Boolean) -> Unit,
     onBack: () -> Unit,
     /** Kept by the caller, so switching between the two looks stays on the same tab. */
@@ -393,6 +395,15 @@ fun MiuixScreen(
                         }
                         Toggle(Icons.Rounded.RecordVoiceOver, t.googleTts, t.googleTtsSummary,
                             state.features[FeaturePolicy.GOOGLE_TTS] == true, available) { onSetting(FeaturePolicy.GOOGLE_TTS, it) }
+                        Toggle(Icons.Rounded.ClosedCaption, t.liveCaption, t.liveCaptionSummary,
+                            state.features[FeaturePolicy.LIVE_CAPTION] == true, available && !state.busy) {
+                            onSetting(FeaturePolicy.LIVE_CAPTION, it)
+                        }
+                        if (state.features[FeaturePolicy.LIVE_CAPTION] == true) {
+                            ArrowPreference(title = t.liveCaptionSettings, summary = t.liveCaptionSettingsSummary,
+                                startAction = { RowIcon(Icons.Rounded.Settings) }, onClick = onLiveCaptionSettings,
+                                enabled = !state.busy)
+                        }
                         ArrowPreference(title = t.restoreBackup, summary = t.restoreBackupSummary,
                             startAction = { RowIcon(Icons.Rounded.SettingsBackupRestore) }, onClick = onRestore,
                             enabled = !state.restoreOpening)
@@ -622,6 +633,7 @@ internal fun featureIcon(key: String): ImageVector = when (key) {
     FeaturePolicy.PHOTOS_DCIM -> Icons.Rounded.FolderSpecial
     FeaturePolicy.LOCATION -> Icons.Rounded.MyLocation
     FeaturePolicy.GOOGLE_TTS -> Icons.Rounded.RecordVoiceOver
+    FeaturePolicy.LIVE_CAPTION -> Icons.Rounded.ClosedCaption
     else -> Icons.Rounded.Info
 }
 
@@ -672,6 +684,7 @@ private fun XGoogleDialog(state: XGoogleState, t: Texts, onConfirm: () -> Unit, 
         DialogKind.COMPANION_OFFER -> t.companionOfferTitle
         DialogKind.COMPANION_DONE -> t.installedTitle
         DialogKind.RESTORE_INSTALL -> t.restoreInstallTitle
+        DialogKind.CAPTION_INSTALL -> t.captionInstallTitle
         else -> t.errorTitle
     }
     val message = when (active) {
@@ -686,6 +699,7 @@ private fun XGoogleDialog(state: XGoogleState, t: Texts, onConfirm: () -> Unit, 
         DialogKind.COMPANION_OFFER -> t.companionOfferMessage
         DialogKind.COMPANION_DONE -> t.companionDoneMessage
         DialogKind.RESTORE_INSTALL -> t.restoreInstallMessage
+        DialogKind.CAPTION_INSTALL -> t.captionInstallMessage
         else -> activeText
     }
     val confirm = when (active) {
@@ -694,11 +708,11 @@ private fun XGoogleDialog(state: XGoogleState, t: Texts, onConfirm: () -> Unit, 
         DialogKind.RESTART -> t.restart
         DialogKind.UPDATE -> t.download
         DialogKind.COMPANION_UPDATE -> t.update
-        DialogKind.COMPANION_OFFER, DialogKind.RESTORE_INSTALL -> t.install
+        DialogKind.COMPANION_OFFER, DialogKind.RESTORE_INSTALL, DialogKind.CAPTION_INSTALL -> t.install
         else -> t.ok
     }
     val cancellable = active in setOf(DialogKind.INSTALL, DialogKind.HIDE_ICON, DialogKind.RESTART, DialogKind.UPDATE,
-        DialogKind.COMPANION_UPDATE, DialogKind.COMPANION_OFFER, DialogKind.RESTORE_INSTALL)
+        DialogKind.COMPANION_UPDATE, DialogKind.COMPANION_OFFER, DialogKind.RESTORE_INSTALL, DialogKind.CAPTION_INSTALL)
     WindowDialog(show = show, title = title, onDismissRequest = onDismiss) {
         Column {
             Text(message, Modifier.fillMaxWidth().heightIn(max = 420.dp)

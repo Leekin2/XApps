@@ -46,6 +46,7 @@ import android.view.Gravity;
 import android.view.RoundedCorner;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
 import android.widget.FrameLayout;
@@ -60,6 +61,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 
 /**
  * Extras drawn on the always-on display, as in kashi's HyperOS AOD mod: an edge glow when a
@@ -109,6 +111,10 @@ final class AodOverlay {
     static volatile Integer liveGlowColor;
     static volatile Integer liveNowPlayingStyle;
     static volatile Boolean liveEnabled;
+    static volatile String liveCells;
+    static volatile String liveStyles;
+    /** The lock screen's clock style as last read; null where this system does not tell it. */
+    private static volatile String lockStyleKey;
 
     // Cached reflection handles for hot-path queries.
     private static volatile Method notifGetService;
@@ -127,6 +133,18 @@ final class AodOverlay {
     private static volatile long wakelockUntilMs;
     private static final int GRAY_TAG_KEY = 0x6B617368;
     private static final int ATTACH_TASK_TAG = 0x6B617369;
+    static final long AOD_MINUTE_TICK_DEDUP_MS = 20_000L;
+
+    /**
+     * The AOD hears every minute twice (handleUpdateTime and ACTION_TIME_TICK); one refresh is enough.
+     * A new minute always counts, also right after the AOD appeared. The keyguard layer is untouched.
+     */
+    static boolean shouldRunMinuteTick(boolean keyguard, long nowElapsedMs, long lastTickElapsedMs,
+            long nowMinute, long lastTickMinute) {
+        if (keyguard || lastTickElapsedMs == Long.MIN_VALUE || nowMinute != lastTickMinute) return true;
+        long delta = nowElapsedMs - lastTickElapsedMs;
+        return delta < 0L || delta >= AOD_MINUTE_TICK_DEDUP_MS;
+    }
 
     /** True when the lock screen is rendered on a tablet in landscape (two-column clock/notification layout). */
     static boolean isTabletLandscape(boolean isTablet, int width, int height) {
@@ -165,6 +183,14 @@ final class AodOverlay {
                 ? Math.round(screenHeight * Math.min(900, chosenYPermille) / 1000f)
                 : autoTop;
         return Math.max(minTop, Math.min(desired, maxTop));
+    }
+
+    /** {@link #dodgeFodTop} for this phone's sensor; the lock screen, the AOD and the editor place kits alike. */
+    static int clearOfFingerprint(int top, int kitsHeight, int screenHeight, int originY, int pad) {
+        Layer.ensureFodLoaded();
+        int[] xy = Layer.fodXy, wh = Layer.fodWh;
+        return xy == null || wh == null ? top
+                : dodgeFodTop(top, kitsHeight, screenHeight, xy[1] - originY, wh[1], pad);
     }
 
     /**
@@ -380,7 +406,7 @@ final class AodOverlay {
                 try {
                     applyGrayscale(aodView);
                     Layer l = layerOf(aodView);
-                    if (l != null) l.refresh(true, true);
+                    if (l != null) l.refreshOnMinuteTick();
                     // Keep stock HyperOS AOD StepWidget fresh every minute during Doze when CN Mi Health is absent.
                     if (Features.enabled(Features.AOD_ALL) && !AodHooks.hasStockHealthProvider(aodView.getContext())) {
                         AodHooks.refreshStepLiveData(loader, false);
@@ -440,7 +466,14 @@ final class AodOverlay {
      */
     static void installKeyguard(Hooks hooks, ClassLoader systemUi) throws Throwable {
         readKitAppearance();
-        Class<?> view = Class.forName("com.android.keyguard.widget.HyperOSKeyguardRootView", false, systemUi);
+        boolean fallbackRoot = false;
+        Class<?> view;
+        try {
+            view = Class.forName("com.android.keyguard.widget.HyperOSKeyguardRootView", false, systemUi);
+        } catch (ClassNotFoundException missing) {
+            view = Class.forName("com.android.keyguard.clock.KeyguardClockContainer", false, systemUi);
+            fallbackRoot = true;
+        }
         Method setVis = view.getDeclaredMethod("setVisibility", int.class);
         // The notifications on the lock screen start at the clock's bottom: with kits under the
         // clock, they start below the kits instead (as in kashi's lock screen kits).
@@ -454,6 +487,15 @@ final class AodOverlay {
                 if (base > 0) clockBase = base;
                 return base > 0 ? base + kitsExtra : base;
             });
+            try {
+                hooks.install(clock.getDeclaredMethod("addClockView"), chain -> {
+                    Object result = chain.proceed();
+                    WeakReference<Layer> ref = keyguardLayer;
+                    Layer l = ref == null ? null : ref.get();
+                    if (l != null && l.isAttachedToWindow()) l.onClockAdded();
+                    return result;
+                });
+            } catch (NoSuchMethodException ignored) { }
         } catch (Throwable t) { hooks.error("lock screen kits: clock position unavailable", t); }
         try {
             Class<?> manager = Class.forName("com.android.systemui.statusbar.phone.StatusBarKeyguardViewManager", false, systemUi);
@@ -499,6 +541,21 @@ final class AodOverlay {
                 return result;
             });
         } catch (NoSuchMethodException ignored) { }
+        if (fallbackRoot) {
+            try {
+                Method addClock = view.getDeclaredMethod("addClockView");
+                hooks.install(addClock, chain -> {
+                    Object result = chain.proceed();
+                    if (chain.getThisObject() instanceof ViewGroup) {
+                        ViewGroup root = (ViewGroup) chain.getThisObject();
+                        if (root.isAttachedToWindow() && root.getVisibility() == View.VISIBLE) {
+                            attachToKeyguardRoot(hooks, root);
+                        }
+                    }
+                    return result;
+                });
+            } catch (NoSuchMethodException ignored) { }
+        }
     }
 
     private static void attachToKeyguardRoot(Hooks hooks, ViewGroup root) {
@@ -558,7 +615,13 @@ final class AodOverlay {
         private ValueAnimator pulse;
         private int shift;
         private String shownKits = "";
+        private KitLayout activeLayout;
+        private String activeStyleKey;
+        private WeakReference<View> miuiClockView = new WeakReference<>(null);
+        private long miuiClockSearchAt;
         private long lastFillAt;
+        private long lastMinuteTickElapsedMs = Long.MIN_VALUE;
+        private long lastTickMinute;
         private long lastBatteryEventAt;
         private int lastBatteryLevel = Integer.MIN_VALUE;
         private int lastBatteryPlugged = Integer.MIN_VALUE;
@@ -595,10 +658,16 @@ final class AodOverlay {
 
         private void runMediaRefresh() {
             if (!isAttachedToWindow() || !isShown()) return;
-            if (!keyguard && getParent() instanceof ViewGroup) {
-                requestDrawWakelock((ViewGroup) getParent(), 800L, "XAodMedia");
-            }
             try { refresh(false, false); } catch (Throwable ignored) { }
+        }
+
+        void refreshOnMinuteTick() {
+            long now = SystemClock.elapsedRealtime();
+            long minute = System.currentTimeMillis() / 60_000L;
+            if (!shouldRunMinuteTick(keyguard, now, lastMinuteTickElapsedMs, minute, lastTickMinute)) return;
+            lastMinuteTickElapsedMs = now;
+            lastTickMinute = minute;
+            refresh(true, true);
         }
 
         private void runStepRefresh() {
@@ -731,10 +800,20 @@ final class AodOverlay {
             List<String> live = liveOrder;
             List<String> order = LockKits.filterSupported(context, live != null ? live : LockKits.stored(Features.preferences()));
             if (!show || order.isEmpty()) { hideLockKits(); return; }
-            String key = LockKits.grid.name() + ":" + LockKits.square + ":" + String.join(",", order);
+            int generalY = liveY != null ? liveY : Features.intValue(Features.AOD_KITS_Y, 0);
+            String styleKey = readStyleKey();
+            String styles = currentStylesText();
+            // An AOD clock with a style of its own goes by the lock screen's place, as before.
+            String followed = KitLayout.recordKey(styles, lockStyleKey != null, styleKey, lockStyleKey);
+            KitLayout resolved = KitLayout.resolve(order, LockKits.grid, generalY,
+                    currentCellsText(), styles, followed);
+            activeLayout = resolved;
+            activeStyleKey = styleKey;
+            String key = resolved.grid.name() + ":" + LockKits.square + ":"
+                    + KitLayout.writeCells(resolved.cells) + ":" + String.join(",", order);
             long now = SystemClock.uptimeMillis();
             if (!key.equals(shownKits) || lockKits.getChildCount() == 0) {
-                LockKits.build(context, lockKits, order, false);
+                LockKits.build(context, lockKits, order, resolved, false);
                 shownKits = key;
                 lastFillAt = now;
             } else if (forceFill || now - lastFillAt >= MIN_FILL_INTERVAL_MS) {
@@ -891,8 +970,9 @@ final class AodOverlay {
             int wantGravity = leftMargin >= 0 ? (Gravity.TOP | Gravity.LEFT) : (Gravity.TOP | Gravity.CENTER_HORIZONTAL);
             int wantLeft = Math.max(0, leftMargin);
             // User-chosen vertical offset (0 = Auto under clock; 60..900 = explicit permille, applies on BOTH Lock Screen & AOD).
+            KitLayout resolved = activeLayout;
             Integer chosenY = liveY;
-            int y = chosenY != null ? chosenY : Features.intValue(Features.AOD_KITS_Y, 0);
+            int y = resolved != null ? resolved.y : (chosenY != null ? chosenY : Features.intValue(Features.AOD_KITS_Y, 0));
             int top = computeKitsTop(height, auto, h, y);
             int extra = 0;
             int[] cardBounds = null;
@@ -909,11 +989,7 @@ final class AodOverlay {
             }
             // Never overlap the under-display fingerprint circle on either Lock Screen or AOD.
             if (lockKits.getVisibility() == VISIBLE) {
-                ensureFodLoaded();
-                int[] xy = fodXy, wh = fodWh;
-                if (xy != null && wh != null) {
-                    top = dodgeFodTop(top, h, height, xy[1] - originY, wh[1], Math.round(24 * dp));
-                }
+                top = clearOfFingerprint(top, h, height, originY, Math.round(24 * dp));
                 if (keyguard && cardBounds != null) {
                     top = avoidNotificationOverlap(top, h, auto, height, gap, cardBounds[0], cardBounds[1], y <= 0);
                 }
@@ -953,6 +1029,95 @@ final class AodOverlay {
         private long placedAt;
         private Boolean hadCards;
         private boolean trailing;
+
+        /** The lock screen's clock was made again, perhaps in another style. */
+        void onClockAdded() {
+            post(() -> {
+                if (!isAttachedToWindow()) return;
+                miuiClockSearchAt = 0L;
+                try { refreshLockKits(false); } catch (Throwable ignored) { }
+            });
+        }
+
+        /** The style of the clock shown here, or null when it is not one of the lock screen styles. */
+        private String readStyleKey() {
+            if (!keyguard) {
+                ViewParent aod = getParent();
+                return aod instanceof View ? LockKits.clockStyleKey(resolveMiuiClockView((View) aod)) : null;
+            }
+            View container = resolveClockContainer();
+            String key = LockKits.clockStyleKey(container);
+            if (key == null) key = LockKits.clockStyleKey(resolveMiuiClockView(container));
+            // Without a clock for a moment (it is being made again) the last style still counts.
+            if (key == null) return lockStyleKey;
+            lockStyleKey = key;
+            return key;
+        }
+
+        private static String currentCellsText() {
+            String live = liveCells;
+            if (live != null) return live;
+            SharedPreferences p = Features.preferences();
+            if (p == null) return "";
+            try {
+                String v = p.getString(Features.AOD_KITS_CELLS, "");
+                return v == null ? "" : v;
+            } catch (Throwable ignored) {
+                return "";
+            }
+        }
+
+        private static String currentStylesText() {
+            String live = liveStyles;
+            if (live != null) return live;
+            SharedPreferences p = Features.preferences();
+            if (p == null) return "";
+            try {
+                String v = p.getString(Features.AOD_KITS_STYLES, "");
+                return v == null ? "" : v;
+            } catch (Throwable ignored) {
+                return "";
+            }
+        }
+
+        /** The visible MiuiClockView under {@code root}; searched at most every two seconds. */
+        private View resolveMiuiClockView(View root) {
+            View cached = miuiClockView.get();
+            boolean attached = cached != null && cached.isAttachedToWindow();
+            if (attached && cached.getVisibility() == VISIBLE) return cached;
+            long now = SystemClock.uptimeMillis();
+            if (root != null && now - miuiClockSearchAt >= NEGATIVE_LOOKUP_TTL_MS) {
+                miuiClockSearchAt = now;
+                View found = findVisibleMiuiClock(root);
+                if (found != null) {
+                    miuiClockView = new WeakReference<>(found);
+                    return found;
+                }
+            }
+            // Hidden for a moment, and no other clock took its place.
+            return attached ? cached : null;
+        }
+
+        private static boolean isMiuiClockView(View v) {
+            if (v == null) return false;
+            for (Class<?> c = v.getClass(); c != null && c != View.class && c != Object.class; c = c.getSuperclass()) {
+                if ("com.miui.clock.MiuiClockView".equals(c.getName())) return true;
+            }
+            return false;
+        }
+
+        private static View findVisibleMiuiClock(View root) {
+            if (root == null || root.getVisibility() != VISIBLE) return null;
+            if (isMiuiClockView(root)) return root;
+            if (root instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) root;
+                for (int i = 0; i < g.getChildCount(); i++) {
+                    View found = findVisibleMiuiClock(g.getChildAt(i));
+                    if (found != null) return found;
+                }
+            }
+            return null;
+        }
 
         private View resolveClockContainer() {
             View clock = clockView.get();
@@ -1054,7 +1219,7 @@ final class AodOverlay {
          */
         private float clockAlpha() {
             View clock = resolveClockContainer();
-            if (clock == null) return 1f;
+            if (clock == null || clock == getParent()) return 1f;
             float alpha = 1f;
             for (View v = clock; v != null; v = v.getParent() instanceof View ? (View) v.getParent() : null) {
                 if (v.getVisibility() != VISIBLE) return 0f;
@@ -1065,7 +1230,7 @@ final class AodOverlay {
 
         /** Cards come and go without a layout of this view: look again at most twice a second. */
         private final ViewTreeObserver.OnPreDrawListener follow = () -> {
-            if (!Layer.this.keyguard || !kitsOn() || !isShown()) return true;
+            if (!Layer.this.keyguard || !isShown() || !kitsOn()) return true;
             boolean shown = Layer.this.lockKits.getVisibility() == VISIBLE;
             if (shown) {
                 try {
@@ -1107,7 +1272,13 @@ final class AodOverlay {
                         return;
                     }
                 }
-                if (Layer.this.lockKits.getVisibility() == VISIBLE) placeLockKits();
+                if (Layer.this.lockKits.getVisibility() == VISIBLE) {
+                    if (!Objects.equals(readStyleKey(), activeStyleKey)) {
+                        refreshLockKits(false);
+                        return;
+                    }
+                    placeLockKits();
+                }
             } catch (Throwable t) {
                 Log.w("XAod", "Lock kits check failed", t);
             }
@@ -1348,7 +1519,10 @@ final class AodOverlay {
                     }
                     // Ignore ticks, alarms, DND, power, and Bluetooth broadcasts while unlocked and hidden.
                     if (!isShown()) return;
-                    try { refresh(timeTick, true); } catch (Throwable ignored) { }
+                    try {
+                        if (timeTick) refreshOnMinuteTick();
+                        else refresh(false, true);
+                    } catch (Throwable ignored) { }
                 }
             };
             // System broadcasts only: they reach a receiver that is not exported.
@@ -1401,6 +1575,21 @@ final class AodOverlay {
                         if (i.hasExtra("hide_notif")) liveHideNotif = i.getBooleanExtra("hide_notif", false);
                         if (i.hasExtra("enabled")) liveEnabled = i.getBooleanExtra("enabled", false);
                         if (i.hasExtra("grid")) LockKits.grid = LockKits.Grid.read(i.getStringExtra("grid"));
+                        if (i.hasExtra("cells")) {
+                            String cVal = i.getStringExtra("cells");
+                            if (cVal != null && cVal.length() <= 4096) liveCells = cVal;
+                        }
+                        if (i.hasExtra("styles")) {
+                            String sVal = i.getStringExtra("styles");
+                            if (sVal != null && sVal.length() <= 4096) liveStyles = sVal;
+                        }
+                        if (i.getBooleanExtra("y_all", false)) {
+                            liveStyles = KitLayout.clearStyles(currentStylesText(), true, false);
+                        }
+                        if (i.getBooleanExtra("grid_all", false)) {
+                            liveStyles = KitLayout.clearStyles(currentStylesText(), false, true);
+                            liveCells = "";
+                        }
                         if (i.hasExtra("square")) {
                             boolean square = i.getBooleanExtra("square", false);
                             if (square != LockKits.square) {
@@ -1449,6 +1638,7 @@ final class AodOverlay {
             cancelGlow();
             stopMediaWatch();
             clearSongArt();
+            lastMinuteTickElapsedMs = Long.MIN_VALUE;
             if (!keyguard) lastAodNotifCount = -1;
             if (ticks != null) {
                 try { getContext().unregisterReceiver(ticks); } catch (Throwable ignored) { }
@@ -1686,10 +1876,10 @@ final class AodOverlay {
                     overlayChanged = true;
                 }
                 playing.setVisibility(song == null ? GONE : VISIBLE);
-                styleSong(style, song, cover);
+                if (styleSong(style, song, cover)) overlayChanged = true;
             } else {
                 playing.setVisibility(GONE);
-                clearSongArt();
+                if (clearSongArt()) overlayChanged = true;
             }
             if (playing.getVisibility() == VISIBLE || charging.getVisibility() == VISIBLE) {
                 bottom.setVisibility(VISIBLE);
@@ -1742,8 +1932,13 @@ final class AodOverlay {
             }
         }
 
-        private void clearSongArt() {
+        private boolean clearSongArt() {
+            boolean hadArt = lastSongKey != null || lastArtBitmap != null
+                    || playing.getBackground() != null
+                    || playing.getCompoundDrawables()[0] != null;
             lastSongKey = null;
+            lastArtBitmap = null;
+            if (!hadArt) return false;
             playing.setCompoundDrawables(null, null, null, null);
             playing.setBackground(null);
             playing.setPadding(rowPadH, 0, rowPadH, 0);
@@ -1752,24 +1947,28 @@ final class AodOverlay {
                 lp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
                 playing.setLayoutParams(lp);
             }
-            lastArtBitmap = null;
+            return true;
         }
 
         /** 0 text only (with vector note glyph); 1 pill with a round cover; 2 rounded square with a square cover. */
-        private void styleSong(int style, CharSequence song, Bitmap cover) {
+        private boolean styleSong(int style, CharSequence song, Bitmap cover) {
             if (song == null) {
-                clearSongArt();
-                return;
+                return clearSongArt();
             }
             if (style == 0 || cover == null || cover.isRecycled()
                     || cover.getWidth() <= 0 || cover.getHeight() <= 0) {
+                if (lastSongKey == null && lastArtBitmap == null
+                        && playing.getBackground() == null
+                        && playing.getCompoundDrawables()[0] == noteGlyph) {
+                    return false;
+                }
                 clearSongArt();
                 playing.setCompoundDrawables(noteGlyph, null, null, null);
                 playing.setCompoundDrawablePadding(Math.round(5 * dp));
-                return;
+                return true;
             }
             String key = style + ":" + song + ":" + cover.getWidth() + "x" + cover.getHeight();
-            if (key.equals(lastSongKey)) return;
+            if (key.equals(lastSongKey)) return false;
             int size = Math.max(1, (int) (28 * dp));
             Bitmap softCopy = null;
             Bitmap scaled = null;
@@ -1778,7 +1977,7 @@ final class AodOverlay {
                 Bitmap src = cover;
                 if (cover.getConfig() == Bitmap.Config.HARDWARE) {
                     softCopy = cover.copy(Bitmap.Config.ARGB_8888, false);
-                    if (softCopy == null) { clearSongArt(); return; }
+                    if (softCopy == null) { return clearSongArt(); }
                     src = softCopy;
                 }
                 scaled = Bitmap.createScaledBitmap(src, size, size, true);
@@ -1805,8 +2004,9 @@ final class AodOverlay {
                     lp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
                     playing.setLayoutParams(lp);
                 }
+                return true;
             } catch (Throwable ignored) {
-                clearSongArt();
+                return clearSongArt();
             } finally {
                 if (scaled != null && scaled != cover && scaled != softCopy && !scaled.isRecycled()) scaled.recycle();
                 if (softCopy != null && !softCopy.isRecycled()) softCopy.recycle();

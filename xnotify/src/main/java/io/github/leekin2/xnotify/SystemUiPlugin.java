@@ -1,7 +1,7 @@
 package io.github.leekin2.xnotify;
 
+import io.github.leekin2.xapps.common.PluginLoaders;
 import io.github.libxposed.api.XposedInterface;
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -37,24 +37,41 @@ final class SystemUiPlugin {
                 boolean hooked = false;
                 Throwable factoryFailure = null;
                 try {
-                    Class<?> factory = Class.forName("com.android.systemui.shared.plugins.PluginInstance$PluginFactory", false, systemUi);
-                    Method createLoader = factory.getDeclaredMethod("createClassLoader");
-                    xposed.hook(createLoader).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-                        Object result = chain.proceed();
-                        if (result instanceof ClassLoader loader && loader != systemUi) {
-                            dispatch(loader);
+                    Class<?> factory = Class.forName(PluginLoaders.FACTORY, false, systemUi);
+                    Method createLoader = PluginLoaders.createClassLoader(factory);
+                    if (createLoader != null) {
+                        xposed.hook(createLoader).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                            Object result = chain.proceed();
+                            if (result instanceof ClassLoader loader && loader != systemUi) {
+                                dispatch(loader);
+                            }
+                            return result;
+                        });
+                        // Android 16/17 ART can inline final createClassLoader() into createPlugin / createPluginContext.
+                        deoptimizeByName(xposed, factory, "createPlugin", "createPluginContext");
+                    } else {
+                        List<Method> users = PluginLoaders.users(factory);
+                        if (users.isEmpty()) throw new NoSuchMethodException("createClassLoader");
+                        for (Method user : users) {
+                            xposed.hook(user).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                                ClassLoader loader = PluginLoaders.ofFactory(chain.getThisObject());
+                                if (loader != null && loader != systemUi) {
+                                    dispatch(loader);
+                                }
+                                return chain.proceed();
+                            });
                         }
-                        return result;
-                    });
-                    // Android 16/17 ART can inline final createClassLoader() into createPlugin / createPluginContext.
-                    deoptimizeByName(xposed, factory, "createPlugin", "createPluginContext");
+                        try {
+                            deoptimizeByName(xposed, Class.forName(PluginLoaders.INSTANCE, false, systemUi), "loadPlugin");
+                        } catch (Throwable ignored) { }
+                    }
                     hooked = true;
                 } catch (Throwable t) {
                     factoryFailure = t;
                 }
                 // Secondary safety net if PluginFactory changed or was inlined.
                 try {
-                    Class<?> instance = Class.forName("com.android.systemui.shared.plugins.PluginInstance", false, systemUi);
+                    Class<?> instance = Class.forName(PluginLoaders.INSTANCE, false, systemUi);
                     Method load = instance.getDeclaredMethod("loadPlugin");
                     xposed.hook(load).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
                         Object result = chain.proceed();
@@ -127,35 +144,17 @@ final class SystemUiPlugin {
     }
 
     private static List<ClassLoader> collectCachedPluginLoaders(ClassLoader systemUi) {
-        try {
-            Class<?> injector = Class.forName("com.miui.systemui.plugin.PluginInstanceInjector", false, systemUi);
-            Field mapField = injector.getDeclaredField("sClassLoaders");
-            mapField.setAccessible(true);
-            Object mapObj = mapField.get(null);
-            if (mapObj instanceof Map<?, ?> map) {
-                return snapshotPluginLoaders(map, systemUi);
+        List<ClassLoader> found = new ArrayList<>();
+        for (Map<?, ?> map : PluginLoaders.caches(systemUi)) {
+            for (ClassLoader cl : snapshotPluginLoaders(map, systemUi)) {
+                if (!found.contains(cl)) found.add(cl);
             }
-        } catch (Throwable ignored) { }
-        return Collections.emptyList();
+        }
+        return found;
     }
 
     private static ClassLoader extractPluginLoader(Object instance) {
-        if (instance == null) return null;
-        try {
-            Field dataField = instance.getClass().getDeclaredField("pluginData");
-            dataField.setAccessible(true);
-            Object data = dataField.get(instance);
-            if (data != null) {
-                Field ctxField = data.getClass().getDeclaredField("context");
-                ctxField.setAccessible(true);
-                Object ctx = ctxField.get(data);
-                if (ctx != null) {
-                    Object cl = ctx.getClass().getMethod("getClassLoader").invoke(ctx);
-                    if (cl instanceof ClassLoader loader) return loader;
-                }
-            }
-        } catch (Throwable ignored) { }
-        return null;
+        return PluginLoaders.ofInstance(instance);
     }
 
     private static void deoptimizeByName(XposedInterface xposed, Class<?> owner, String... names) {

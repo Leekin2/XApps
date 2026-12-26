@@ -9,22 +9,28 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Binder;
 import android.os.SystemClock;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Launcher hooks: HyperCeiler DisablePrestart / HideReportText rules (AGPL-3.0) plus HyperOS 4
- * dock Search pill redirection to Google Search even when Mi Search is frozen.
+ * Launcher hooks: HyperCeiler rules/home/DisablePrestart and rules/home/title/HideReportText
+ * (AGPL-3.0, see NOTICE) plus HyperOS 4 dock Search pill redirection to Google Search even when
+ * Mi Search is frozen.
  */
 final class HomeHooks {
     static final String HOME_PKG = "com.miui.home";
     static final String MI_SEARCH_PKG = "com.android.quicksearchbox";
     static final String GOOGLE_SEARCH_PKG = "com.google.android.googlequicksearchbox";
     static final String ACTION_GLOBAL_SEARCH = "android.search.action.GLOBAL_SEARCH";
+    static final String PRE_LAUNCH_APP_UTIL = "com.miui.home.isolate.Utils.PreLaunchAppUtil";
+    static final String PRE_LAUNCH_PROCESS_METHOD = "preLaunchProcess";
+    static final String FIELD_IS_ENABLE_TOUCH_DOWN = "isEnableTouchDown";
     private static final String ACTION_QSB_CORPUS = "com.android.quicksearchbox.action.QSB_AND_SELECT_CORPUS";
     private static final String ACTION_APP_SETTINGS = "miui.intent.action.APP_SETTINGS";
     private static final int PER_USER_RANGE = 100000;
@@ -159,6 +165,18 @@ final class HomeHooks {
         return (callingPkg == null || "".equals(callingPkg)) && matchesCachedHomeUid(callingUid);
     }
 
+    /** A start that names com.miui.home only counts when it also comes from the launcher's own uid. */
+    private static boolean startedByHome(Object callingPkg, int callingUid) {
+        if (!HOME_PKG.equals(callingPkg)) return isHomeCaller(callingPkg, callingUid);
+        int cached = cachedHomeAppId;
+        if (cached <= 0) {
+            scheduleHomeUidResolution();
+            return true;
+        }
+        int callerAppId = appIdOf(callingUid);
+        return callerAppId == cached || callerAppId == SYSTEM_UID;
+    }
+
     static void resetHomeUidCacheForTest() {
         cachedHomeAppId = -1;
         LAST_HOME_UID_ATTEMPT_MS.set(0L);
@@ -215,34 +233,24 @@ final class HomeHooks {
             final int resolvedTypeIdx = (intentIdx + 1 < params.length && params[intentIdx + 1] == String.class)
                     ? intentIdx + 1 : -1;
             hooks.install(method, chain -> {
+                // Only the Google attempt may fall back to the stock call; the stock call itself runs once.
+                Object[] google = null;
                 try {
-                    Object rawPkg = chain.getArg(pkgIndex);
-                    int callingUid = Binder.getCallingUid();
-                    boolean pkgIsHome = HOME_PKG.equals(rawPkg);
-                    if (pkgIsHome) {
-                        int cached = cachedHomeAppId;
-                        if (cached <= 0) {
-                            scheduleHomeUidResolution();
-                        } else {
-                            int callerAppId = appIdOf(callingUid);
-                            if (callerAppId != cached && callerAppId != SYSTEM_UID) {
-                                // Unverified third-party caller claiming com.miui.home; ignore.
-                                return chain.proceed();
-                            }
-                        }
-                    } else if (!isHomeCaller(rawPkg, callingUid)) {
-                        return chain.proceed();
-                    }
-                    if (!Features.enabled(Features.HOME_SEARCH_GOOGLE)) return chain.proceed();
-                    Object raw = chain.getArg(intentIndex);
-                    if (raw instanceof Intent intent && isMiSearchIntent(intent)) {
+                    if (startedByHome(chain.getArg(pkgIndex), Binder.getCallingUid())
+                            && Features.enabled(Features.HOME_SEARCH_GOOGLE)
+                            && chain.getArg(intentIndex) instanceof Intent intent && isMiSearchIntent(intent)) {
                         Object[] args = chain.getArgs().toArray();
                         args[intentIndex] = buildGoogleSearchIntent(intent);
                         if (resolvedTypeIdx >= 0) args[resolvedTypeIdx] = null;
-                        Object res = chain.proceed(args);
-                        if (shouldKeepRewrittenStartResult(res)) return res;
+                        google = args;
                     }
                 } catch (Throwable ignored) { }
+                if (google != null) {
+                    try {
+                        Object res = chain.proceed(google);
+                        if (shouldKeepRewrittenStartResult(res)) return res;
+                    } catch (Throwable ignored) { }
+                }
                 return chain.proceed();
             });
             hooked++;
@@ -261,20 +269,24 @@ final class HomeHooks {
             final boolean hasResolvedType = params[1] == String.class;
             final boolean isQueryList = "queryIntentActivities".equals(name);
             hooks.install(method, chain -> {
+                Object[] google = null;
                 try {
-                    int callingUid = Binder.getCallingUid();
                     if (cachedHomeAppId <= 0) scheduleHomeUidResolution();
-                    if (!matchesCachedHomeUid(callingUid)) return chain.proceed();
-                    if (!Features.enabled(Features.HOME_SEARCH_GOOGLE)) return chain.proceed();
-                    Object raw = chain.getArg(0);
-                    if (raw instanceof Intent intent && isMiSearchIntent(intent)) {
+                    if (matchesCachedHomeUid(Binder.getCallingUid())
+                            && Features.enabled(Features.HOME_SEARCH_GOOGLE)
+                            && chain.getArg(0) instanceof Intent intent && isMiSearchIntent(intent)) {
                         Object[] args = chain.getArgs().toArray();
                         args[0] = buildGoogleSearchIntent(intent);
                         if (hasResolvedType) args[1] = null;
-                        Object res = chain.proceed(args);
-                        if (res != null && (!isQueryList || !isEmptyParceledSlice(res))) return res;
+                        google = args;
                     }
                 } catch (Throwable ignored) { }
+                if (google != null) {
+                    try {
+                        Object res = chain.proceed(google);
+                        if (res != null && (!isQueryList || !isEmptyParceledSlice(res))) return res;
+                    } catch (Throwable ignored) { }
+                }
                 return chain.proceed();
             });
             hooked++;
@@ -322,9 +334,87 @@ final class HomeHooks {
         if (hooked > 0) hooks.info("Launcher client Google search redirect ready (" + hooked + " hooks)");
     }
 
+    static Class<?> loadClassIfPresent(ClassLoader classLoader, String className) {
+        if (classLoader == null || className == null || className.isEmpty()) return null;
+        try {
+            return classLoader.loadClass(className);
+        } catch (ClassNotFoundException | LinkageError absent) {
+            return null;
+        }
+    }
+
+    static List<Method> resolvePreLaunchProcessMethods(Class<?> preLaunchUtil) {
+        if (preLaunchUtil == null) return List.of();
+        List<Method> matches = new ArrayList<>();
+        for (Method method : preLaunchUtil.getDeclaredMethods()) {
+            if (!PRE_LAUNCH_PROCESS_METHOD.equals(method.getName())) continue;
+            if (Modifier.isAbstract(method.getModifiers())) continue;
+            Class<?> ret = method.getReturnType();
+            if (ret == boolean.class || ret == Boolean.class || ret == void.class) {
+                matches.add(method);
+            }
+        }
+        return matches;
+    }
+
+    static boolean disableTouchDownPreLaunchField(Class<?> preLaunchUtil) {
+        if (preLaunchUtil == null) return false;
+        try {
+            Field field = preLaunchUtil.getDeclaredField(FIELD_IS_ENABLE_TOUCH_DOWN);
+            if (!Modifier.isStatic(field.getModifiers())) return false;
+            field.setAccessible(true);
+            if (field.getType() == boolean.class) {
+                if (field.getBoolean(null)) {
+                    field.setBoolean(null, false);
+                    return true;
+                }
+                return false;
+            }
+            if (field.getType() == Boolean.class) {
+                if (Boolean.TRUE.equals(field.get(null))) {
+                    field.set(null, Boolean.FALSE);
+                    return true;
+                }
+                return false;
+            }
+        } catch (Throwable ignored) { }
+        return false;
+    }
+
+    private int preLaunchMethods() {
+        Class<?> preLaunchUtil = loadClassIfPresent(loader, PRE_LAUNCH_APP_UTIL);
+        AtomicBoolean touchDownOff = new AtomicBoolean();
+        int hooked = 0;
+        for (Method method : resolvePreLaunchProcessMethods(preLaunchUtil)) {
+            try {
+                Object suppressedValue = method.getReturnType() == void.class ? null : Boolean.FALSE;
+                hooks.install(method, chain -> {
+                    if (!Features.enabled(Features.HOME_PRESTART)) return chain.proceed();
+                    // Touching the field while the launcher starts would initialise its class too early.
+                    if (touchDownOff.compareAndSet(false, true)) disableTouchDownPreLaunchField(preLaunchUtil);
+                    return suppressedValue;
+                });
+                hooks.deoptimizeReported(method);
+                hooked++;
+            } catch (Throwable failure) {
+                hooks.error("Launcher PreLaunchAppUtil hook failed: " + method.getName(), failure);
+            }
+        }
+        if (hooked > 0) hooks.info("Launcher PreLaunchAppUtil preload disabled (methods=" + hooked + ")");
+        return hooked;
+    }
+
+    /** Newer launchers start apps early through PreLaunchAppUtil, others read the properties; some do both. */
     private void prestart() throws Throwable {
-        Method method = loader.loadClass("com.miui.launcher.utils.SystemProperties").getDeclaredMethod("getBoolean", String.class, boolean.class);
-        if (method.getReturnType() != boolean.class || !Modifier.isStatic(method.getModifiers())) throw new NoSuchMethodException("Launcher property getter");
+        int preLaunch = preLaunchMethods();
+        Method method;
+        try {
+            method = loader.loadClass("com.miui.launcher.utils.SystemProperties").getDeclaredMethod("getBoolean", String.class, boolean.class);
+            if (method.getReturnType() != boolean.class || !Modifier.isStatic(method.getModifiers())) throw new NoSuchMethodException("Launcher property getter");
+        } catch (ReflectiveOperationException | LinkageError absent) {
+            if (preLaunch > 0) return;
+            throw absent;
+        }
         hooks.install(method, chain -> Features.enabled(Features.HOME_PRESTART) && chain.getArg(0) instanceof String key
                 && PRESTART.contains(key) ? false : chain.proceed());
         hooks.deoptimizeReported(method);

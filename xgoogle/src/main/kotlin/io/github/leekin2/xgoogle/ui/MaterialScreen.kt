@@ -68,6 +68,7 @@ import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.FolderSpecial
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.HighlightOff
 import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.Close
@@ -150,6 +151,7 @@ fun MaterialScreen(
     onSupport: () -> Unit,
     onRestore: () -> Unit,
     onEarthquake: () -> Unit,
+    onLiveCaptionSettings: () -> Unit,
     onGoogleMount: (Boolean) -> Unit,
     onBack: () -> Unit,
     /** Kept by the caller, so switching between the two looks stays on the same tab. */
@@ -204,7 +206,8 @@ fun MaterialScreen(
                 Column(contentWidth.padding(horizontal = 16.dp)) {
                     Spacer(Modifier.height(12.dp))
                     if (tab == 0) HomeTab(
-                        state, t, onSetting, onAssistant, onStatus, onRestartApps, onRestore, onEarthquake, onGoogleMount,
+                        state, t, onSetting, onAssistant, onStatus, onRestartApps, onRestore, onEarthquake,
+                        onLiveCaptionSettings, onGoogleMount,
                         circleOpen, { circleOpen = it },
                         lensOpen, { lensOpen = it },
                         lockOpen, { lockOpen = it },
@@ -312,6 +315,7 @@ private fun HomeTab(
     onRestartApps: () -> Unit,
     onRestore: () -> Unit,
     onEarthquake: () -> Unit,
+    onLiveCaptionSettings: () -> Unit,
     onGoogleMount: (Boolean) -> Unit,
     circleOpen: Boolean,
     onCircleOpen: (Boolean) -> Unit,
@@ -432,7 +436,8 @@ private fun HomeTab(
     Group(t.groupSystem) {
         // The Google features that need Play services fold under the GMS switch.
         val gmsExtra = if (gmsOpen) 6 else 0
-        val systemCount = 5 + gmsExtra
+        val liveCaptionOn = state.features[FeaturePolicy.LIVE_CAPTION] == true
+        val systemCount = 6 + gmsExtra + if (liveCaptionOn) 1 else 0
         val gmsOn = state.features[FeaturePolicy.GMS] == true
         SettingRow(0, systemCount, Icons.Rounded.LockOpen, t.gms, t.gmsSummary, { onGmsOpen(!gmsOpen) },
             modifier = Modifier.semantics { stateDescription = if (gmsOn) t.switchOn else t.switchOff }) {
@@ -467,12 +472,19 @@ private fun HomeTab(
                     state.features[FeaturePolicy.LOCATION] == true, available, { onSetting(FeaturePolicy.LOCATION, it) })
             }
         }
-        ToggleRow(t, 1 + gmsExtra, systemCount, Icons.Rounded.RecordVoiceOver, t.googleTts, t.googleTtsSummary,
+        var sysRow = 1 + gmsExtra
+        ToggleRow(t, sysRow++, systemCount, Icons.Rounded.RecordVoiceOver, t.googleTts, t.googleTtsSummary,
             state.features[FeaturePolicy.GOOGLE_TTS] == true, available, { onSetting(FeaturePolicy.GOOGLE_TTS, it) })
-        SettingRow(2 + gmsExtra, systemCount, Icons.Rounded.SettingsBackupRestore, t.restoreBackup, t.restoreBackupSummary,
+        ToggleRow(t, sysRow++, systemCount, Icons.Rounded.ClosedCaption, t.liveCaption, t.liveCaptionSummary,
+            liveCaptionOn, available && !state.busy, { onSetting(FeaturePolicy.LIVE_CAPTION, it) })
+        if (liveCaptionOn) {
+            SettingRow(sysRow++, systemCount, Icons.Rounded.Settings, t.liveCaptionSettings, t.liveCaptionSettingsSummary,
+                onClick = onLiveCaptionSettings, enabled = !state.busy)
+        }
+        SettingRow(sysRow++, systemCount, Icons.Rounded.SettingsBackupRestore, t.restoreBackup, t.restoreBackupSummary,
             onClick = onRestore, enabled = !state.restoreOpening)
-        SettingRow(3 + gmsExtra, systemCount, Icons.Rounded.Sensors, t.earthquake, t.earthquakeSummary, onClick = onEarthquake)
-        SettingRow(4 + gmsExtra, systemCount, Icons.Rounded.RestartAlt, t.restartApps, t.restartAppsSummary,
+        SettingRow(sysRow++, systemCount, Icons.Rounded.Sensors, t.earthquake, t.earthquakeSummary, onClick = onEarthquake)
+        SettingRow(sysRow, systemCount, Icons.Rounded.RestartAlt, t.restartApps, t.restartAppsSummary,
             onClick = onRestartApps, enabled = state.connected && !state.restarting)
     }
     UnsupportedSectionMaterial(state.unsupportedEntries, t, unsupportedOpen, onUnsupportedOpen)
@@ -657,6 +669,7 @@ private fun XGoogleDialog(state: XGoogleState, t: Texts, onConfirm: () -> Unit, 
         DialogKind.COMPANION_OFFER -> t.companionOfferTitle
         DialogKind.COMPANION_DONE -> t.installedTitle
         DialogKind.RESTORE_INSTALL -> t.restoreInstallTitle
+        DialogKind.CAPTION_INSTALL -> t.captionInstallTitle
         else -> t.errorTitle
     }
     val message = when (state.dialog) {
@@ -671,6 +684,7 @@ private fun XGoogleDialog(state: XGoogleState, t: Texts, onConfirm: () -> Unit, 
         DialogKind.COMPANION_OFFER -> t.companionOfferMessage
         DialogKind.COMPANION_DONE -> t.companionDoneMessage
         DialogKind.RESTORE_INSTALL -> t.restoreInstallMessage
+        DialogKind.CAPTION_INSTALL -> t.captionInstallMessage
         else -> state.dialogText
     }
     val confirm = when (state.dialog) {
@@ -679,7 +693,7 @@ private fun XGoogleDialog(state: XGoogleState, t: Texts, onConfirm: () -> Unit, 
         DialogKind.RESTART -> t.restart
         DialogKind.UPDATE -> t.download
         DialogKind.COMPANION_UPDATE -> t.update
-        DialogKind.COMPANION_OFFER, DialogKind.RESTORE_INSTALL -> t.install
+        DialogKind.COMPANION_OFFER, DialogKind.RESTORE_INSTALL, DialogKind.CAPTION_INSTALL -> t.install
         else -> t.ok
     }
     AlertDialog(
@@ -689,7 +703,8 @@ private fun XGoogleDialog(state: XGoogleState, t: Texts, onConfirm: () -> Unit, 
             DialogKind.COMPANION_UPDATE, DialogKind.COMPANION_OFFER, DialogKind.COMPANION_DONE))
             Icons.Rounded.Extension else if (state.dialog == DialogKind.HIDE_ICON) Icons.Rounded.VisibilityOff
             else if (state.dialog == DialogKind.RESTART) Icons.Rounded.RestartAlt
-            else if (state.dialog == DialogKind.RESTORE_INSTALL) Icons.Rounded.SettingsBackupRestore else Icons.Rounded.Info, null) },
+            else if (state.dialog == DialogKind.RESTORE_INSTALL) Icons.Rounded.SettingsBackupRestore
+            else if (state.dialog == DialogKind.CAPTION_INSTALL) Icons.Rounded.ClosedCaption else Icons.Rounded.Info, null) },
         title = { Text(title) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -698,7 +713,7 @@ private fun XGoogleDialog(state: XGoogleState, t: Texts, onConfirm: () -> Unit, 
         },
         confirmButton = { TextButton(onClick = onConfirm) { Text(confirm) } },
         dismissButton = if (state.dialog in setOf(DialogKind.INSTALL, DialogKind.HIDE_ICON, DialogKind.RESTART, DialogKind.UPDATE,
-        DialogKind.COMPANION_UPDATE, DialogKind.COMPANION_OFFER, DialogKind.RESTORE_INSTALL)) {
+        DialogKind.COMPANION_UPDATE, DialogKind.COMPANION_OFFER, DialogKind.RESTORE_INSTALL, DialogKind.CAPTION_INSTALL)) {
             { TextButton(onClick = onDismiss) { Text(t.cancel) } }
         } else null
     )

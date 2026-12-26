@@ -44,9 +44,11 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.TreeMap;
@@ -105,6 +107,10 @@ final class LockKits {
     }
 
     static void chooseGrid(Context context, List<String> order, Consumer<Grid> select) {
+        chooseGrid(context, order, grid, select);
+    }
+
+    static void chooseGrid(Context context, List<String> order, Grid current, Consumer<Grid> select) {
         if (context == null) return;
         if (context instanceof Activity) {
             Activity a = (Activity) context;
@@ -113,9 +119,10 @@ final class LockKits {
         Grid[] options = Grid.values();
         String[] labels = new String[options.length];
         for (int i = 0; i < options.length; i++) labels[i] = options[i].label;
+        Grid active = current != null ? current : grid;
         AlertDialog dialog = new AlertDialog.Builder(context)
                 .setTitle(gridTitle())
-                .setSingleChoiceItems(labels, grid.ordinal(), (d, index) -> {
+                .setSingleChoiceItems(labels, active.ordinal(), (d, index) -> {
                     Grid selected = options[index];
                     if (!fitsGrid(order, selected)) {
                         Toast.makeText(context, gridFullText(), Toast.LENGTH_SHORT).show();
@@ -127,7 +134,7 @@ final class LockKits {
         dialog.show();
     }
 
-    private static String gridFullText() {
+    static String gridFullText() {
         return switch (java.util.Locale.getDefault().getLanguage()) {
             case "tr" -> "Bu yerleşim için önce bir veya daha fazla kit kaldırın";
             case "ru" -> "Удалите один или несколько виджетов для этого размещения";
@@ -175,6 +182,61 @@ final class LockKits {
     private static volatile boolean sysUiStarterFailed;
     private static volatile Method amGetCurrentUser;
     private static volatile boolean amGetCurrentUserFailed;
+    private static volatile Method miuiClockGetBean;
+    private static volatile Class<?> clockWithoutBean;
+    private static volatile Method clockBeanGetTemplateId;
+    private static volatile Method clockBeanGetStyle;
+
+    /**
+     * The clock style shown by {@code clock} as "templateId_style", or null. The editor and the AOD
+     * app keep it in their MiuiClockView; System UI's MiuiClockView always answers null, there the
+     * lock screen's KeyguardClockContainer has it.
+     */
+    static String clockStyleKey(View clock) {
+        if (clock == null || clock.getClass() == clockWithoutBean) return null;
+        try {
+            Method getBean = miuiClockGetBean;
+            if (getBean == null || !getBean.getDeclaringClass().isInstance(clock)) {
+                getBean = findNoArgMethod(clock.getClass(), "getClockBean");
+                if (getBean == null) {
+                    clockWithoutBean = clock.getClass();
+                    return null;
+                }
+                miuiClockGetBean = getBean;
+            }
+            Object bean = getBean.invoke(clock);
+            if (bean == null) return null;
+            Method getTemplateId = clockBeanGetTemplateId;
+            if (getTemplateId == null || !getTemplateId.getDeclaringClass().isInstance(bean)) {
+                getTemplateId = findNoArgMethod(bean.getClass(), "getTemplateId");
+                if (getTemplateId == null) return null;
+                clockBeanGetTemplateId = getTemplateId;
+            }
+            Method getStyle = clockBeanGetStyle;
+            if (getStyle == null || !getStyle.getDeclaringClass().isInstance(bean)) {
+                getStyle = findNoArgMethod(bean.getClass(), "getStyle");
+                if (getStyle == null) return null;
+                clockBeanGetStyle = getStyle;
+            }
+            Object tid = getTemplateId.invoke(bean);
+            Object st = getStyle.invoke(bean);
+            if (!(tid instanceof String) || !(st instanceof Number)) return null;
+            return KitLayout.sanitizeStyleKey((String) tid, ((Number) st).intValue());
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Method findNoArgMethod(Class<?> type, String name) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+            try {
+                Method m = c.getDeclaredMethod(name);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) { }
+        }
+        return null;
+    }
 
     /** Rounded square & rectangle instead of pill & circle (kashi's "Kit shape"). */
     static volatile boolean square;
@@ -287,7 +349,7 @@ final class LockKits {
     /** Splits the kits into rows of four slots; kits that do not fit are left out. */
     static List<List<String>> rows(List<String> order) { return rows(order, grid); }
 
-    private static List<List<String>> rows(List<String> order, Grid layout) {
+    static List<List<String>> rows(List<String> order, Grid layout) {
         List<List<String>> rows = new ArrayList<>();
         if (order == null || order.isEmpty()) return rows;
         if (layout == null) layout = Grid.WIDE;
@@ -316,9 +378,13 @@ final class LockKits {
 
     /** Whether one more kit of this kind fits (in the rows as they would be laid out). */
     static boolean fits(List<String> order, String id) {
+        return fits(order, id, grid);
+    }
+
+    static boolean fits(List<String> order, String id, Grid layout) {
         List<String> more = new ArrayList<>(order);
         more.add(id);
-        return fitsGrid(more, grid);
+        return fitsGrid(more, layout);
     }
 
     static boolean fitsGrid(List<String> order, Grid layout) {
@@ -327,33 +393,89 @@ final class LockKits {
         return count == order.size();
     }
 
+    /** Total width (px) of a grid block at the given context's density. */
+    static int blockWidthPx(Context context, Grid layout) {
+        float dp = context.getResources().getDisplayMetrics().density;
+        int size = Math.round(64 * dp), gap = Math.round(12 * dp);
+        Grid g = layout != null ? layout : grid;
+        return g.columns * size + Math.max(0, g.columns - 1) * gap;
+    }
+
     // --- Views -------------------------------------------------------------------------------
 
     /** Builds the kit rows into {@code into} and fills them with live values. */
     static void build(Context context, LinearLayout into, List<String> order, boolean preview) {
+        build(context, into, order, KitLayout.flow(grid, 0), preview);
+    }
+
+    /** Builds the kit rows using the resolved layout (legacy centered flow when cells is empty). */
+    static void build(Context context, LinearLayout into, List<String> order, KitLayout layout, boolean preview) {
         into.removeAllViews();
         into.setOrientation(LinearLayout.VERTICAL);
         into.setGravity(Gravity.CENTER_HORIZONTAL);
+        Grid g = (layout != null && layout.grid != null) ? layout.grid : grid;
+        List<String> supported = filterSupported(context, order);
+        Map<String, Integer> cells = (layout == null || layout.cells.isEmpty())
+                ? Collections.emptyMap()
+                : KitLayout.reconcile(supported, g, layout.cells);
         float dp = context.getResources().getDisplayMetrics().density;
         int size = Math.round(64 * dp), gap = Math.round(12 * dp);
         List<Kit> kits = new ArrayList<>();
-        for (List<String> ids : rows(filterSupported(context, order))) {
-            LinearLayout row = new LinearLayout(context);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER);
-            for (int i = 0; i < ids.size(); i++) {
-                String id = ids.get(i);
-                Kit kit = new Kit(context, id);
-                kits.add(kit);
-                // On the lock screen a tap opens or switches what the kit shows.
-                if (!preview) kit.setOnClickListener(v -> tap(v, id));
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(wide(id) ? size * 2 + gap : size, size);
-                if (i > 0) lp.leftMargin = gap;
-                row.addView(kit, lp);
+        if (cells.isEmpty()) {
+            for (List<String> ids : rows(supported, g)) {
+                LinearLayout row = new LinearLayout(context);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER);
+                for (int i = 0; i < ids.size(); i++) {
+                    String id = ids.get(i);
+                    Kit kit = new Kit(context, id);
+                    kits.add(kit);
+                    // On the lock screen a tap opens or switches what the kit shows.
+                    if (!preview) kit.setOnClickListener(v -> tap(v, id));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(wide(id) ? size * 2 + gap : size, size);
+                    if (i > 0) lp.leftMargin = gap;
+                    row.addView(kit, lp);
+                }
+                LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (into.getChildCount() > 0) rp.topMargin = gap;
+                into.addView(row, rp);
             }
-            LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (into.getChildCount() > 0) rp.topMargin = gap;
-            into.addView(row, rp);
+        } else {
+            List<String> ordered = KitLayout.sorted(supported, cells);
+            int cols = g.columns;
+            int blockWidth = cols * size + Math.max(0, cols - 1) * gap;
+            int lastRow = -1;
+            for (String id : ordered) {
+                Integer c = cells.get(id);
+                if (c != null) lastRow = Math.max(lastRow, c / cols);
+            }
+            for (int r = 0; r <= lastRow; r++) {
+                LinearLayout row = new LinearLayout(context);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+                row.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+                row.setMinimumHeight(size);
+                int cursorCol = 0;
+                for (String id : ordered) {
+                    Integer c = cells.get(id);
+                    if (c == null || c / cols != r) continue;
+                    int col = c % cols;
+                    Kit kit = new Kit(context, id);
+                    kits.add(kit);
+                    if (!preview) kit.setOnClickListener(v -> tap(v, id));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(wide(id) ? size * 2 + gap : size, size);
+                    if (row.getChildCount() == 0) {
+                        lp.leftMargin = col * (size + gap);
+                    } else {
+                        lp.leftMargin = (col - cursorCol) * (size + gap) + gap;
+                    }
+                    row.addView(kit, lp);
+                    cursorCol = col + slots(id);
+                }
+                LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(blockWidth, size);
+                if (into.getChildCount() > 0) rp.topMargin = gap;
+                into.addView(row, rp);
+            }
         }
         fill(context.getApplicationContext() != null ? context.getApplicationContext() : context, kits, preview);
     }
@@ -1130,11 +1252,19 @@ final class LockKits {
     private static final String STEP_PREFS_NAME = "xaod_step_baseline";
     private static final long SENSOR_REFRESH_INTERVAL_MS = 15_000L;
     private static final long SENSOR_BURST_TIMEOUT_MS = 3_000L;
+    static final long SENSOR_FAILURE_COOLDOWN_MS = 5L * 60_000L;
     private static final StepSensorTracker STEP_TRACKER = new StepSensorTracker();
     private static volatile boolean sensorBurstActive;
+    private static volatile long lastSensorFailureElapsedMs = Long.MIN_VALUE;
     private static volatile boolean stepBaselineLoaded;
     private static volatile boolean dateReceiverRegistered;
     private static volatile Method atCurrentApp;
+
+    static boolean isStepSensorInCooldown(long nowElapsedMs, long lastFailureElapsedMs, long cooldownMs) {
+        if (lastFailureElapsedMs == Long.MIN_VALUE || cooldownMs <= 0L) return false;
+        long elapsed = nowElapsedMs - lastFailureElapsedMs;
+        return elapsed >= 0L && elapsed < cooldownMs;
+    }
 
     /**
      * Resolves the current host process's own Application context (e.g. com.android.systemui) so
@@ -1512,7 +1642,9 @@ final class LockKits {
             int todayKey = todayDayKey();
             long nowMs = android.os.SystemClock.elapsedRealtime();
             int cached = STEP_TRACKER.cachedFor(todayKey);
-            if (isValidDayKey(todayKey) && STEP_TRACKER.isStale(todayKey, nowMs, SENSOR_REFRESH_INTERVAL_MS)) {
+            if (isValidDayKey(todayKey)
+                    && !isStepSensorInCooldown(nowMs, lastSensorFailureElapsedMs, SENSOR_FAILURE_COOLDOWN_MS)
+                    && STEP_TRACKER.isStale(todayKey, nowMs, SENSOR_REFRESH_INTERVAL_MS)) {
                 requestOneShotStepSample(context, false);
             }
             return cached;
@@ -1523,14 +1655,23 @@ final class LockKits {
 
     private static void requestOneShotStepSample(Context context, boolean rolloverOnTimeout) {
         if (sensorBurstActive || context == null) return;
+        if (!rolloverOnTimeout && isStepSensorInCooldown(
+                android.os.SystemClock.elapsedRealtime(), lastSensorFailureElapsedMs, SENSOR_FAILURE_COOLDOWN_MS)) {
+            return;
+        }
         final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         synchronized (STEP_TRACKER) {
             if (sensorBurstActive) return;
+            if (!rolloverOnTimeout && isStepSensorInCooldown(
+                    android.os.SystemClock.elapsedRealtime(), lastSensorFailureElapsedMs, SENSOR_FAILURE_COOLDOWN_MS)) {
+                return;
+            }
             android.hardware.SensorManager sm =
                     app.getSystemService(android.hardware.SensorManager.class);
             android.hardware.Sensor stepSensor = sm == null ? null
                     : sm.getDefaultSensor(android.hardware.Sensor.TYPE_STEP_COUNTER);
             if (sm == null || stepSensor == null) {
+                lastSensorFailureElapsedMs = android.os.SystemClock.elapsedRealtime();
                 if (rolloverOnTimeout) {
                     int day = todayDayKey();
                     if (STEP_TRACKER.rolloverDay(day, currentBootCount(app))) {
@@ -1560,6 +1701,7 @@ final class LockKits {
                     int updated = STEP_TRACKER.record(raw, day, bootDayKey(), currentBootCount(app),
                             android.os.SystemClock.elapsedRealtime());
                     if (updated >= 0) {
+                        lastSensorFailureElapsedMs = Long.MIN_VALUE;
                         saveStepBaselineOffMain(app);
                         if (updated != prev || !PENDING_STEP_KITS.isEmpty()) {
                             notifyStepListeners(updated);
@@ -1574,6 +1716,7 @@ final class LockKits {
                 if (done.compareAndSet(false, true)) {
                     try { sm.unregisterListener(listener); } catch (Throwable ignored) { }
                     sensorBurstActive = false;
+                    lastSensorFailureElapsedMs = android.os.SystemClock.elapsedRealtime();
                     int day = todayDayKey();
                     if (rolloverOnTimeout && STEP_TRACKER.rolloverDay(day, currentBootCount(app))) {
                         saveStepBaselineOffMain(app);
@@ -1594,6 +1737,7 @@ final class LockKits {
             } else {
                 done.set(true);
                 sensorBurstActive = false;
+                lastSensorFailureElapsedMs = android.os.SystemClock.elapsedRealtime();
                 if (rolloverOnTimeout) {
                     int day = todayDayKey();
                     if (STEP_TRACKER.rolloverDay(day, currentBootCount(app))) {

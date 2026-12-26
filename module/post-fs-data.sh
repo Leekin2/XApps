@@ -11,41 +11,88 @@ find_busybox() {
     done
     command -v busybox 2>/dev/null || true
 }
+# set_prop [-n] NAME VALUE; -n bypasses property_service, so a persist.* value is not written to disk.
 set_prop() {
     if [ -n "${XAPPS_RESETPROP:-}" ] && [ -x "$XAPPS_RESETPROP" ]; then
-        "$XAPPS_RESETPROP" "$1" "$2"
+        "$XAPPS_RESETPROP" "$@"
         return $?
     fi
     for rp in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop /data/adb/magisk/resetprop /sbin/resetprop /debug_ramdisk/resetprop; do
         if [ -x "$rp" ]; then
-            "$rp" "$1" "$2"
+            "$rp" "$@"
             return $?
         fi
     done
     if command -v resetprop > /dev/null 2>&1; then
-        resetprop "$1" "$2"
+        resetprop "$@"
         return $?
     fi
     for mg in /data/adb/magisk/magisk /sbin/magisk /system/bin/magisk; do
         if [ -x "$mg" ]; then
-            "$mg" resetprop "$1" "$2"
+            "$mg" resetprop "$@"
             return $?
         fi
     done
     return 1
 }
 BB=$(find_busybox)
+# grep_bin_q TEXT FILE...; true when any of the files has the text, missing files are skipped.
 grep_bin_q() {
+    needle=$1
+    shift
     if [ -n "$BB" ]; then
-        "$BB" grep -Fqa "$1" "$2" 2>/dev/null
+        "$BB" grep -Fqa "$needle" "$@" 2>/dev/null
     else
-        grep -Fqa "$1" "$2" 2>/dev/null
+        grep -Fqa "$needle" "$@" 2>/dev/null
     fi
 }
+# EEA ROMs declare powered-off finding (Google's Find Hub) with this property. Set it only where the
+# vendor really ships the Bluetooth finder HAL; elsewhere it would promise what the phone cannot do.
+VINTF_ROOT=${XAPPS_VINTF_ROOT:-}
+if grep_bin_q android.hardware.bluetooth.finder \
+        "$VINTF_ROOT"/vendor/etc/vintf/*.xml "$VINTF_ROOT"/vendor/etc/vintf/manifest/*.xml \
+        "$VINTF_ROOT"/odm/etc/vintf/*.xml "$VINTF_ROOT"/odm/etc/vintf/manifest/*.xml \
+        "$VINTF_ROOT"/vendor/manifest.xml "$VINTF_ROOT"/apex/*/etc/vintf/*.xml; then
+    set_prop -n persist.bluetooth.finder.supported true
+fi
 # Every boot: NoMount may have been installed, enabled or removed since the companion was installed.
 . "$MODDIR/mount-google.sh"
 if apply_google_mount_choice "$MODDIR" && [ -d "$MODDIR/system/priv-app/GoogleQuickSearchBox" ]; then
-    prepare_google_mount "$MODDIR"
+    if command -v stat >/dev/null 2>&1 &&
+       ! apk_copy_intact "$MODDIR/system/priv-app/GoogleQuickSearchBox" "$MODDIR/google-app.sizes"; then
+        rm -rf "${MODDIR:?}/google-app-damaged"
+        mv "$MODDIR/system/priv-app/GoogleQuickSearchBox" "$MODDIR/google-app-damaged" 2>/dev/null ||
+            rm -rf "${MODDIR:?}/system/priv-app/GoogleQuickSearchBox"
+    else
+        prepare_google_mount "$MODDIR"
+    fi
+fi
+# Live Caption: verify both staged priv-app copies and their XMLs together before mounting.
+# Unlike Google app, Live Caption has no legacy installs without .sizes lists; any missing/damaged
+# file removes both APK dirs and both XMLs so privapp-permissions never mismatches mounted APKs.
+_cap_asi="$MODDIR/system/priv-app/AndroidSystemIntelligence"
+_cap_pcs="$MODDIR/system/priv-app/PrivateComputeServices"
+_cap_perm="$MODDIR/system/etc/permissions/privapp-permissions-xapps-caption.xml"
+_cap_sys="$MODDIR/system/etc/sysconfig/xapps-caption.xml"
+_cap_asi_sizes="$MODDIR/caption-asi.sizes"
+_cap_pcs_sizes="$MODDIR/caption-pcs.sizes"
+if [ -e "$_cap_asi" ] || [ -e "$_cap_pcs" ] || [ -e "$_cap_perm" ] || [ -e "$_cap_sys" ]; then
+    _cap_ok=0
+    if [ -d "$_cap_asi" ] && [ ! -L "$_cap_asi" ] &&
+       [ -d "$_cap_pcs" ] && [ ! -L "$_cap_pcs" ] &&
+       [ -f "$_cap_perm" ] && [ ! -L "$_cap_perm" ] &&
+       [ -f "$_cap_sys" ] && [ ! -L "$_cap_sys" ] &&
+       [ -s "$_cap_asi_sizes" ] && [ ! -L "$_cap_asi_sizes" ] &&
+       [ -s "$_cap_pcs_sizes" ] && [ ! -L "$_cap_pcs_sizes" ] &&
+       command -v stat >/dev/null 2>&1 &&
+       apk_copy_intact "$_cap_asi" "$_cap_asi_sizes" &&
+       apk_copy_intact "$_cap_pcs" "$_cap_pcs_sizes"; then
+        _cap_ok=1
+    fi
+    if [ "$_cap_ok" != "1" ]; then
+        rm -rf "$_cap_asi" "$_cap_pcs" "$_cap_perm" "$_cap_sys" "$_cap_asi_sizes" "$_cap_pcs_sizes"
+        rmdir "$MODDIR/system/etc/sysconfig" 2>/dev/null || true
+    fi
 fi
 # Skip staging /data/xapps_fw when the ROM ships stock hotword util library XML
 # or customize.sh already removed xgoogle-hotword-library.xml on EEA/Global ROMs.
@@ -160,49 +207,70 @@ CUR_FP=$(getprop ro.build.fingerprint 2>/dev/null | tr -d '\r')
 if [ -n "$CUR_FP" ] && [ -f "$MODDIR/audio-fp" ]; then
     AUDIO_FP=$(cat "$MODDIR/audio-fp" 2>/dev/null | tr -d '\r')
     if [ "$AUDIO_FP" != "$CUR_FP" ]; then
-        rm -rf "$MODDIR/system/vendor/etc/audio" "$MODDIR/system/odm/etc/audio" \
-               "$MODDIR/system/odm/etc/resourcemanager"*.xml "$MODDIR/system/vendor/etc/resourcemanager"*.xml \
-               "$MODDIR/audio-originals" "$MODDIR/audio-patched" \
+        rm -rf "$MODDIR/audio-originals" "$MODDIR/audio-patched" \
                "$ADB_DIR/xapps_gpp_stock_fp" "$ADB_DIR/xapps_gpp_stock_list" 2>/dev/null
         cleanup_gpp_overlays
         [ -f "$MODDIR/prepare-audio.sh" ] && /system/bin/sh "$MODDIR/prepare-audio.sh" > /dev/null 2>&1
     fi
 fi
-# Bind-mount patched /odm/etc[/audio] resourcemanager XMLs directly onto /odm so both
-# Hybrid Mount (when /odm is not in extra partitions) and NoMount v2.4.0 serve them to audio HAL.
-mount_odm_audio_file() {
-    odm_src="$1"
-    [ -f "$odm_src" ] && [ ! -L "$odm_src" ] || return 0
-    odm_rel=${odm_src#"$MODDIR/system/"}
-    [ "$odm_rel" != "$odm_src" ] || return 0
-    odm_dst="/$odm_rel"
-    [ -f "$odm_dst" ] && [ ! -L "$odm_dst" ] || return 0
-    grep -Fq " $odm_dst " /proc/mounts 2>/dev/null && return 0
+# Mount every patched PAL audio file over its stock file, one by one, before the audio service starts.
+# They used to sit in $MODDIR/system/{vendor,odm}; overlay mount modules then covered both partitions
+# completely, GPU driver included, and Chrome kept crashing on a phone with meta-overlayfsx (#6).
+same_bytes() {
     if command -v cmp > /dev/null 2>&1; then
-        cmp -s "$odm_src" "$odm_dst" 2>/dev/null && return 0
-    elif [ -n "$BB" ]; then
-        "$BB" cmp -s "$odm_src" "$odm_dst" 2>/dev/null && return 0
-    fi
-    odm_ctx=$(/system/bin/ls -dZ "$odm_dst" 2>/dev/null || ls -dZ "$odm_dst" 2>/dev/null)
-    odm_ctx=${odm_ctx%% *}
-    case "$odm_ctx" in
-        u:object_r:*:s0*) ;;
-        *) odm_ctx="u:object_r:vendor_configs_file:s0" ;;
-    esac
-    chown 0:0 "$odm_src" 2>/dev/null || true
-    chmod 0644 "$odm_src" 2>/dev/null || true
-    chcon "$odm_ctx" "$odm_src" 2>/dev/null || { [ -n "$BB" ] && "$BB" chcon "$odm_ctx" "$odm_src" 2>/dev/null; } || true
-    if mount -o bind "$odm_src" "$odm_dst" 2>/dev/null; then
-        mount -o remount,bind,ro "$odm_dst" 2>/dev/null || true
+        cmp -s "$1" "$2" 2>/dev/null
+    else
+        [ -n "$BB" ] && "$BB" cmp -s "$1" "$2" 2>/dev/null
     fi
 }
-if [ -d "$MODDIR/system/odm/etc" ]; then
-    for odm_xml in "$MODDIR/system/odm/etc"/resourcemanager*.xml \
-                   "$MODDIR/system/odm/etc/audio"/resourcemanager*.xml \
-                   "$MODDIR/system/odm/etc/audio"/*/resourcemanager*.xml; do
-        mount_odm_audio_file "$odm_xml"
+sha256_of() {
+    if command -v sha256sum > /dev/null 2>&1; then
+        sum=$(sha256sum "$1" 2>/dev/null)
+    else
+        sum=$([ -n "$BB" ] && "$BB" sha256sum "$1" 2>/dev/null)
+    fi
+    printf '%s\n' "${sum%% *}"
+}
+mount_audio_file() {
+    audio_src="$1"
+    [ -f "$audio_src" ] && [ ! -L "$audio_src" ] || return 0
+    audio_rel=${audio_src#"$MODDIR/audio-patched/"}
+    audio_dst=$(readlink -f "/$audio_rel" 2>/dev/null)
+    [ -n "$audio_dst" ] && [ -f "$audio_dst" ] || return 0
+    grep -Fq " $audio_dst " /proc/mounts 2>/dev/null && return 0
+    # A broken or foreign config would leave the phone without sound: mount only an intact copy, and only
+    # over the very file it was made from.
+    audio_sum=$(cat "$audio_src.sha256" 2>/dev/null)
+    [ -n "$audio_sum" ] && [ "$(sha256_of "$audio_src")" = "$audio_sum" ] || return 0
+    same_bytes "$MODDIR/audio-originals/$audio_rel" "$audio_dst" || return 0
+    audio_ctx=$(/system/bin/ls -dZ "$audio_dst" 2>/dev/null || ls -dZ "$audio_dst" 2>/dev/null)
+    audio_ctx=${audio_ctx%% *}
+    case "$audio_ctx" in
+        u:object_r:*:s0*) ;;
+        *) audio_ctx="u:object_r:vendor_configs_file:s0" ;;
+    esac
+    chown 0:0 "$audio_src" 2>/dev/null || true
+    chmod 0644 "$audio_src" 2>/dev/null || true
+    chcon "$audio_ctx" "$audio_src" 2>/dev/null ||
+        { [ -n "$BB" ] && "$BB" chcon "$audio_ctx" "$audio_src" 2>/dev/null; } || return 0
+    if mount -o bind "$audio_src" "$audio_dst" 2>/dev/null; then
+        # BusyBox only: toybox applies "remount,bind,ro" to the whole file system, which is /data here.
+        [ -n "$BB" ] && "$BB" mount -o remount,bind,ro "$audio_dst" 2>/dev/null
+        # KernelSU: hide it from the apps that module mounts are hidden from. Older versions lack the commands.
+        if [ -x "$ADB_DIR/ksud" ]; then
+            "$ADB_DIR/ksud" kernel umount add "$audio_dst" --flags 2 > /dev/null 2>&1
+            "$ADB_DIR/ksud" kernel notify-module-mounted > /dev/null 2>&1
+        fi
+    fi
+    return 0
+}
+for part in odm vendor; do
+    for audio_xml in "$MODDIR/audio-patched/$part/etc"/resourcemanager*.xml \
+                     "$MODDIR/audio-patched/$part/etc/audio"/resourcemanager*.xml \
+                     "$MODDIR/audio-patched/$part/etc/audio"/*/resourcemanager*.xml; do
+        mount_audio_file "$audio_xml"
     done
-fi
+done
 if [ -n "$CUR_FP" ] && [ -f "$ADB_DIR/xapps_gpp_stock_fp" ]; then
     GPP_FP=$(cat "$ADB_DIR/xapps_gpp_stock_fp" 2>/dev/null | tr -d '\r')
     if [ "$GPP_FP" != "$CUR_FP" ]; then

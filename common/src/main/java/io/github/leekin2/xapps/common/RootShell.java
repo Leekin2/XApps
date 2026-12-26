@@ -69,7 +69,8 @@ public final class RootShell {
             process = new ProcessBuilder(
                     "su",
                     "-c",
-                    "[ \"$(id -u)\" = 0 ] || exit 1; printf '" + READY_TOKEN + "\\n'; " + command
+                    "[ \"$(id -u)\" = 0 ] || exit 1; printf '" + READY_TOKEN + "\\n'; "
+                            + bounded(command, timeoutSeconds)
             ).redirectErrorStream(false).start();
         } catch (IOException unavailable) {
             throw new Failure(Reason.UNAVAILABLE);
@@ -114,6 +115,26 @@ public final class RootShell {
             closeQuietly(process.getInputStream());
             closeQuietly(process.getErrorStream());
         }
+    }
+
+    /**
+     * Bounds a root command on the root side. Destroying the su client does not stop what su
+     * started, so a hung command would keep burning CPU as root; timeout(1) ends its whole process
+     * group instead. A ROM without timeout(1) runs the command as it is.
+     */
+    public static String bounded(String command, int timeoutSeconds) {
+        return "xapps_cmd=" + quote(command)
+                + "; if command -v timeout > /dev/null 2>&1; then timeout -k 5 " + rootLimitSeconds(timeoutSeconds)
+                + " sh -c \"$xapps_cmd\"; else eval \"$xapps_cmd\"; fi";
+    }
+
+    /** Longer than the app waits, so a slow module install still finishes after the app gave up. */
+    static int rootLimitSeconds(int timeoutSeconds) {
+        return Math.max(1, timeoutSeconds) * 2 + 30;
+    }
+
+    static String quote(String text) {
+        return "'" + text.replace("'", "'\\''") + "'";
     }
 
     /**

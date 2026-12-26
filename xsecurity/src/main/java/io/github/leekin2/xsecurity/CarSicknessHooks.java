@@ -6,10 +6,22 @@ import android.hardware.SensorManager;
 import android.provider.Settings;
 import java.lang.reflect.Method;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
+import org.luckypray.dexkit.query.enums.OpCodeMatchType;
+import org.luckypray.dexkit.query.matchers.ClassMatcher;
+import org.luckypray.dexkit.query.matchers.MethodMatcher;
 
 /** Device-list compatibility; retain the ROM's required sensors and its actual enabled state. */
 final class CarSicknessHooks {
+    static final String SETTINGS_FRAGMENT =
+            "com.miui.carsickness.ui.CarSicknessReliefSettingsActivity$MotionSicknessReliefSettingsFragment";
+    static final String SERVICE_CLASS = "com.miui.carsickness.service.CarSicknessService";
+    static final String REMIND_TIME_SETTING = "motion_sickness_relief_remind_time";
+    static final int DRIVING_SENSOR_TYPE = 33171091;
+    static final int REMIND_WHILE_DRIVING = 0;
+    static final int REMIND_ALWAYS = 1;
+
     private final Hooks hooks;
     private final ClassLoader loader;
     CarSicknessHooks(Hooks hooks, ClassLoader loader) { this.hooks = hooks; this.loader = loader; }
@@ -18,7 +30,7 @@ final class CarSicknessHooks {
         if (!Features.enabled(Features.CAR_SICKNESS)) return;
         // A capability hook cannot supply an implementation removed from a port ROM.
         loader.loadClass("com.miui.carsickness.ui.CarSicknessReliefSettingsActivity");
-        loader.loadClass("com.miui.carsickness.service.CarSicknessService");
+        loader.loadClass(SERVICE_CLASS);
         loader.loadClass("com.miui.carsick.services.AntiCarsickManager");
         Set<Method> support = new LinkedHashSet<>();
         Set<Method> state = new LinkedHashSet<>();
@@ -56,6 +68,106 @@ final class CarSicknessHooks {
             hooks.deoptimizeReported(method);
         }
         hooks.info("car sickness: verified support checks=" + support.size() + "; required sensors retained");
+        installRemindTimingHooks(targets);
+    }
+
+    private void installRemindTimingHooks(DexTargets targets) {
+        boolean timingReaderHooked = false;
+        try {
+            Method getTiming = selectUniqueMethod(targets.matching(
+                    "carsick_remind_timing_get_os4_v1", CarSicknessHooks::getRemindTimingMatcher));
+            if (getTiming == null) {
+                hooks.info("car sickness remind timing getter absent on this build; stock behaviour kept");
+            } else {
+                hooks.install(getTiming, chain -> {
+                    if (!Features.enabled(Features.CAR_SICKNESS)
+                            || !(chain.getArg(0) instanceof Context context)
+                            || !supportsDrivingReminder(context)) {
+                        return chain.proceed();
+                    }
+                    var resolver = context.getContentResolver();
+                    if (resolver == null) return chain.proceed();
+                    int stored = Settings.System.getInt(resolver, REMIND_TIME_SETTING, REMIND_ALWAYS);
+                    return resolveRemindTiming(stored);
+                });
+                hooks.deoptimizeReported(getTiming);
+                timingReaderHooked = true;
+                hooks.info("car sickness remind timing getter ready");
+            }
+        } catch (Throwable failure) {
+            hooks.info("car sickness remind timing getter skipped: " + failure.getMessage());
+        }
+
+        if (!timingReaderHooked) return;
+        try {
+            Method unlockTiming = selectUniqueMethod(targets.matching(
+                    "carsick_remind_timing_unlock_os4_v1", CarSicknessHooks::unlockRemindTimingMatcher));
+            if (unlockTiming == null) {
+                hooks.info("car sickness remind timing setting check absent on this build; stock behaviour kept");
+            } else {
+                hooks.install(unlockTiming, chain -> {
+                    Object original = chain.proceed();
+                    boolean originalResult = Boolean.TRUE.equals(original);
+                    if (originalResult || !Features.enabled(Features.CAR_SICKNESS)) return original;
+                    boolean hasSensor = chain.getArg(0) instanceof Context context
+                            && supportsDrivingReminder(context);
+                    return shouldShowRemindTimingSetting(originalResult, true, hasSensor);
+                });
+                hooks.deoptimizeReported(unlockTiming);
+                hooks.info("car sickness remind timing setting ready");
+            }
+        } catch (Throwable failure) {
+            hooks.info("car sickness remind timing setting skipped: " + failure.getMessage());
+        }
+    }
+
+    static ClassMatcher carSicknessUtilsClassMatcher() {
+        return ClassMatcher.create().usingStrings(List.of("CarSicknessUtils", REMIND_TIME_SETTING));
+    }
+
+    static MethodMatcher getRemindTimingMatcher() {
+        return MethodMatcher.create()
+                .declaredClass(carSicknessUtilsClassMatcher())
+                .addCaller(MethodMatcher.create()
+                        .declaredClass(SETTINGS_FRAGMENT)
+                        .name("onPreferenceChange")
+                        .usingStrings(List.of("miui.carsickness.remind_always", "miui.carsickness.remind_driving")))
+                .addCaller(MethodMatcher.create()
+                        .declaredClass(SERVICE_CLASS))
+                .opNames(List.of("const/4", "return"), OpCodeMatchType.Equals)
+                .usingNumbers(REMIND_ALWAYS)
+                .returnType("int")
+                .paramTypes("android.content.Context");
+    }
+
+    static MethodMatcher unlockRemindTimingMatcher() {
+        return MethodMatcher.create()
+                .declaredClass(carSicknessUtilsClassMatcher())
+                .addCaller(MethodMatcher.create()
+                        .declaredClass(SETTINGS_FRAGMENT)
+                        .name("onCreatePreferences")
+                        .usingStrings(List.of("remind_time_setting")))
+                .returnType("boolean")
+                .paramTypes("android.content.Context");
+    }
+
+    static int resolveRemindTiming(int storedSetting) {
+        return storedSetting == REMIND_WHILE_DRIVING ? REMIND_WHILE_DRIVING : REMIND_ALWAYS;
+    }
+
+    static boolean shouldShowRemindTimingSetting(boolean original, boolean featureEnabled, boolean hasDrivingSensor) {
+        return original || (featureEnabled && hasDrivingSensor);
+    }
+
+    static boolean supportsDrivingReminder(Context context) {
+        if (context == null) return false;
+        Object service = context.getSystemService(Context.SENSOR_SERVICE);
+        return service instanceof SensorManager sensors
+                && sensors.getDefaultSensor(DRIVING_SENSOR_TYPE, true) != null;
+    }
+
+    static Method selectUniqueMethod(List<Method> methods) {
+        return methods != null && methods.size() == 1 ? methods.get(0) : null;
     }
 
     static boolean hasRequiredSensors(Context context) {

@@ -81,6 +81,8 @@ public final class TabletCompatibilityTest {
             Features.AOD_KITS_HIDE_NOTIF,
             Features.AOD_KITS_Y,
             Features.AOD_KITS_GRID,
+            Features.AOD_KITS_CELLS,
+            Features.AOD_KITS_STYLES,
             Features.AOD_KITS_SQUARE,
     };
 

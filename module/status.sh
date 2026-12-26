@@ -3,6 +3,7 @@ MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=.
 [ -f "$MODDIR/common.sh" ] && . "$MODDIR/common.sh"
 google='WARN: Google is not a system app'
+[ -e "$MODDIR/google-app-damaged" ] && google='WARN: Google copy is damaged, install XApps again'
 enrollment='WARN: Enrollment components not ready'
 dsp='WARN: DSP not working'
 MI_OS=$(getprop ro.mi.os.version.name 2>/dev/null | tr -d '\r')
@@ -83,7 +84,17 @@ if [ -r "$MODDIR/freepps-ctl.sh" ]; then
         ACTIVE\ *|ACTIVE) freepps_note=" | INFO: FreePPS active" ;;
     esac
 fi
-description="[$google | $enrollment | $dsp$tablet_note$freepps_note]"
+caption_note=""
+ADB_DIR=${XAPPS_ADB_DIR:-/data/adb}
+# "stock": the ROM ships Android System Intelligence itself, so XApps keeps no copy.
+if [ -f "$ADB_DIR/xapps_live_caption" ] && [ ! -L "$ADB_DIR/xapps_live_caption" ] &&
+   [ "$(head -n 1 "$MODDIR/caption-state" 2>/dev/null | tr -d '\r')" != stock ]; then
+    if [ ! -f "$MODDIR/system/priv-app/AndroidSystemIntelligence/base.apk" ] ||
+       [ ! -f "$MODDIR/system/priv-app/PrivateComputeServices/base.apk" ]; then
+        caption_note=" | WARN: Live Caption copy missing, install XApps again"
+    fi
+fi
+description="[$google | $enrollment | $dsp$tablet_note$freepps_note$caption_note]"
 # Newer KernelSU builds mount module files only through a mount metamodule; without one none of the
 # above can work, so say what is missing first.
 if [ ! -f /product/etc/permissions/xgoogle-hyperos.xml ] && [ ! -f /proc/1/root/product/etc/permissions/xgoogle-hyperos.xml ]; then

@@ -113,7 +113,18 @@ internal object XiaoAiNavRedirectHooks {
     internal fun shouldAttemptHaptic(context: android.content.Context?): Boolean =
         context != null && (!DeviceCapabilities.isTablet() || DeviceCapabilities.hasVibrator(context))
 
-    private fun tick(context: android.content.Context?) {
+    /**
+     * VibratorManager keeps the service it finds when it is created. The one cached in system_server's
+     * application context can be older than that service, and then every vibration is dropped without
+     * an error. A new context has no such cache, so the service is looked up again.
+     */
+    internal fun freshVibrator(context: android.content.Context): android.os.Vibrator? {
+        val manager = context.createAttributionContext(null)
+            .getSystemService(android.content.Context.VIBRATOR_MANAGER_SERVICE)
+        return (manager as? android.os.VibratorManager)?.defaultVibrator
+    }
+
+    internal fun tick(context: android.content.Context?) {
         if (!shouldAttemptHaptic(context)) return
         val ctx = context ?: return
         val token = Binder.clearCallingIdentity()
@@ -122,7 +133,7 @@ internal object XiaoAiNavRedirectHooks {
                 val always = LspConfig.isEnabled(FeaturePolicy.CIRCLE_VIBRATE)
                 if (!always && android.provider.Settings.System.getInt(ctx.contentResolver,
                         "haptic_feedback_enabled", 1) == 0) return
-                val vibrator = ctx.getSystemService(android.os.VibratorManager::class.java)?.defaultVibrator ?: return
+                val vibrator = freshVibrator(ctx) ?: return
                 val effect = android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_HEAVY_CLICK)
                 if (always) vibrator.vibrate(effect, android.os.VibrationAttributes.createForUsage(android.os.VibrationAttributes.USAGE_HARDWARE_FEEDBACK))
                 else vibrator.vibrate(effect)

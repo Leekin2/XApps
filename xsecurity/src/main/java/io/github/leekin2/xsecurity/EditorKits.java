@@ -11,6 +11,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -35,8 +36,12 @@ import android.widget.Toast;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -73,6 +78,8 @@ final class EditorKits {
 
     private static List<String> order = new ArrayList<>();
     private static int chosenY;
+    private static String generalCells = "";
+    private static String styles = "";
     private static boolean tipShown;
     /** A gesture that turned into a pinch or a page swipe, passed to the editor to its end. */
     private static boolean handedOff;
@@ -84,7 +91,7 @@ final class EditorKits {
     private static volatile int edits;
     private static View.OnLayoutChangeListener layouts;
     private static WeakReference<View> layoutsOn = new WeakReference<>(null);
-    private static WeakReference<Frame> current = new WeakReference<>(null);
+    private static final Set<Frame> ATTACHED_FRAMES = Collections.newSetFromMap(new WeakHashMap<>());
     private static final WeakHashMap<View, Boolean> TEMPLATE_IN_EDITOR = new WeakHashMap<>();
     private static final WeakHashMap<View, Boolean> CLOCK_INIT_LISTENER_SET = new WeakHashMap<>();
 
@@ -119,10 +126,19 @@ final class EditorKits {
     }
 
     static void install(Hooks hooks, ClassLoader loader) throws Throwable {
+        Class<?> combine;
+        try {
+            combine = Class.forName("com.miui.keyguard.editor.edit.base.CombineEditView", false, loader);
+        } catch (ClassNotFoundException missing) {
+            hooks.info("editor kits: this HyperOS editor has no kit area; kits are arranged in XApps");
+            return;
+        }
         SharedPreferences prefs = Features.preferences();
         order = LockKits.filterSupported(Features.currentApplication(), LockKits.stored(prefs));
-        chosenY = Features.intValue(Features.AOD_KITS_Y, 0);
+        chosenY = Math.max(0, Math.min(KitLayout.MAX_Y, Features.intValue(Features.AOD_KITS_Y, 0)));
         LockKits.grid = LockKits.Grid.read(prefs == null ? null : prefs.getString(Features.AOD_KITS_GRID, null));
+        generalCells = prefs == null ? "" : safeString(prefs.getString(Features.AOD_KITS_CELLS, ""));
+        styles = prefs == null ? "" : safeString(prefs.getString(Features.AOD_KITS_STYLES, ""));
         LockKits.square = Features.flag(Features.AOD_KITS_SQUARE, false);
         // Primary HyperOS 3/4/Android 17 attachment: every lock screen template extends
         // BaseTemplateView and hosts its clock inside getClockLayer() (BaseClockView).
@@ -180,7 +196,6 @@ final class EditorKits {
             });
         } catch (Throwable ignored) { }
         // The editor handles touches over the preview itself; touches on the kits go to them.
-        Class<?> combine = Class.forName("com.miui.keyguard.editor.edit.base.CombineEditView", false, loader);
         Method dispatch = combine.getDeclaredMethod("dispatchTouchEvent", MotionEvent.class);
         hooks.install(dispatch, chain -> {
             Object selfObj = chain.getThisObject();
@@ -211,7 +226,7 @@ final class EditorKits {
                 frame.cancelTouch();
                 frame = null;
             }
-            if (frame != null && !frame.dragging && firstDown != null
+            if (frame != null && !frame.isBusyGesture() && firstDown != null
                     && (action == MotionEvent.ACTION_POINTER_DOWN || (action == MotionEvent.ACTION_MOVE && frame.movedPastSlop(event)))) {
                 // A second finger, or a finger that moves before the long press: a pinch or a
                 // page swipe for the editor. It gets the gesture's own DOWN now, then the rest.
@@ -283,6 +298,7 @@ final class EditorKits {
             // If legacy fallback already placed a Frame on this template's overlay layer, avoid duplicates.
             View existing = template.findViewWithTag(TAG);
             Frame frame;
+            boolean created = false;
             if (existing instanceof Frame && existing.getParent() == clockLayer) {
                 frame = (Frame) existing;
             } else {
@@ -293,14 +309,12 @@ final class EditorKits {
                 frame.setTag(TAG);
                 clockLayer.addView(frame, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-                frame.rebuild();
+                created = true;
             }
             frame.bindClockView(miuiClock);
+            frame.syncStyleAndLayout(created);
             frame.place();
-            if (!tipShown && frame.getHeight() > 0) {
-                tipShown = true;
-                frame.post(frame::tip);
-            }
+            showTipOnce(frame);
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -364,19 +378,32 @@ final class EditorKits {
         if (!(layer instanceof FrameLayout) || layer.getWidth() <= 0) return;
         View mine = layer.findViewWithTag(TAG);
         Frame frame;
+        boolean created = false;
         if (mine instanceof Frame) {
             frame = (Frame) mine;
         } else {
             frame = new Frame(layer.getContext(), (FrameLayout) layer);
             frame.setTag(TAG);
             ((FrameLayout) layer).addView(frame, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            frame.rebuild();
+            created = true;
         }
+        frame.syncStyleAndLayout(created);
         frame.place();
-        if (!tipShown && frame.getHeight() > 0) {
+        showTipOnce(frame);
+    }
+
+    /** Shown once the frame has been laid out, so the hint finds its place next to it. */
+    private static void showTipOnce(Frame frame) {
+        if (tipShown) return;
+        frame.post(() -> {
+            if (tipShown || frame.getHeight() <= 0) return;
             tipShown = true;
-            frame.post(frame::tip);
-        }
+            frame.tip();
+        });
+    }
+
+    private static String safeString(String value) {
+        return value == null ? "" : value;
     }
 
     /**
@@ -399,64 +426,105 @@ final class EditorKits {
                     if (LockKits.isKitSupported(app, id) && !list.contains(id)) list.add(id);
                 }
             }
-            int y = Math.max(0, Math.min(900, out.getInt("y", 0)));
+            int y = Math.max(0, Math.min(KitLayout.MAX_Y, out.getInt("y", 0)));
             LockKits.Grid grid = LockKits.Grid.read(out.getString("grid"));
             boolean square = out.getBoolean("square", LockKits.square);
+            String cells = safeString(out.getString("cells", ""));
+            String stylesText = safeString(out.getString("styles", ""));
             mainHandler().post(() -> {
                 if (edits != before) return;
-                Frame frame = current.get();
-                if (frame != null && (frame.dragging || Frame.tracking == frame)) {
-                    // Busy with a kit: look again once the finger is up.
-                    frame.scheduleReload(app);
-                    return;
+                List<Frame> frames = new ArrayList<>(ATTACHED_FRAMES);
+                for (Frame f : frames) {
+                    if (f != null && (f.isBusyGesture() || Frame.tracking == f)) {
+                        // Busy with a kit: look again once the finger is up.
+                        f.scheduleReload(app);
+                        return;
+                    }
                 }
-                if (list.equals(order) && y == chosenY && grid == LockKits.grid && square == LockKits.square) return;
+                boolean changed = !list.equals(order) || y != chosenY || grid != LockKits.grid
+                        || square != LockKits.square || !cells.equals(generalCells)
+                        || !stylesText.equals(styles);
                 LockKits.grid = grid;
                 LockKits.square = square;
                 order = list;
                 chosenY = y;
-                if (frame != null && frame.isAttachedToWindow()) {
-                    frame.rebuild();
-                    frame.place();
+                generalCells = cells;
+                styles = stylesText;
+                for (Frame f : frames) {
+                    if (f != null && f.isAttachedToWindow()) {
+                        f.syncStyleAndLayout(changed);
+                    }
                 }
             });
         });
     }
 
     /** System UI shows the change at once; XApps keeps it (see KitsProvider). */
-    private static void save(Context context, boolean withY) {
+    private static void save(Context context, Frame source, boolean withY) {
         edits++;
         String text = String.join(",", order);
-        int y = chosenY;
-        String grid = LockKits.grid.name();
+        String key = source != null ? source.styleKey : null;
+        boolean hasStyle = KitLayout.isValidStyleKey(key);
+        KitLayout curLayout = source != null ? source.layout : KitLayout.flow(LockKits.grid, chosenY);
+        String gridName = curLayout.grid.name();
+        String cellsText = KitLayout.writeCells(curLayout.cells);
+        int y = curLayout.y;
+        final String updatedStyles;
+        if (hasStyle) {
+            styles = KitLayout.putStyle(styles, key, curLayout.grid, withY ? Integer.valueOf(y) : null, curLayout.cells);
+            updatedStyles = styles;
+        } else {
+            LockKits.grid = curLayout.grid;
+            generalCells = cellsText;
+            if (withY) chosenY = y;
+            updatedStyles = null;
+        }
+        // Keep sibling attached preview frames in sync with the new shared order / styles.
+        for (Frame other : new ArrayList<>(ATTACHED_FRAMES)) {
+            if (other != null && other != source && other.isAttachedToWindow()) {
+                other.syncStyleAndLayout(true);
+            }
+        }
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         SAVER.execute(() -> {
             boolean saved = false;
             boolean onAod = false;
             boolean hideNotif = false;
+            String broadcastStyles = updatedStyles;
             try {
                 Bundle extras = new Bundle();
                 extras.putString("order", text);
-                extras.putString("grid", grid);
+                extras.putString("grid", gridName);
+                extras.putString("cells", cellsText);
                 // The place only when it was changed here, so a stale copy never overwrites it.
                 if (withY) extras.putInt("y", y);
+                if (hasStyle) extras.putString("style", key);
                 Bundle out = app.getContentResolver().call(providerUri(), KitsProvider.SAVE, null, extras);
                 if (out != null && out.getBoolean("saved")) {
                     saved = true;
                     onAod = out.getBoolean("on_aod", Features.flag(Features.AOD_KITS_ON_AOD, false));
                     hideNotif = out.getBoolean("hide_notif", Features.flag(Features.AOD_KITS_HIDE_NOTIF, false));
+                    if (hasStyle) {
+                        String returned = out.getString("styles");
+                        if (returned != null) broadcastStyles = returned;
+                    }
                 }
             } catch (Throwable ignored) { }
             for (String targetPkg : new String[] {"com.android.systemui", "com.miui.aod"}) {
                 try {
                     Intent tell = new Intent(AodOverlay.ACTION_KITS).setPackage(targetPkg)
-                            .putExtra("order", text).putExtra("grid", grid);
+                            .putExtra("order", text);
+                    if (hasStyle) {
+                        if (broadcastStyles != null) tell.putExtra("styles", broadcastStyles);
+                    } else {
+                        tell.putExtra("grid", gridName).putExtra("cells", cellsText);
+                        if (withY) tell.putExtra("y", y);
+                    }
                     // Only include on_aod/hide_notif when KitsProvider.SAVE succeeded so stale
                     // :keyguardeditor prefs never clobber live choices made in KitsActivity.
                     if (saved) {
                         tell.putExtra("on_aod", onAod).putExtra("hide_notif", hideNotif);
                     }
-                    if (withY) tell.putExtra("y", y);
                     app.sendBroadcast(tell);
                 } catch (Throwable ignored) { }
             }
@@ -468,19 +536,38 @@ final class EditorKits {
         static Frame tracking;
         private final FrameLayout layer;
         private final LinearLayout kits;
-        private final Paint badge = new Paint(Paint.ANTI_ALIAS_FLAG), minus = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint badge = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint minus = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint handlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint slotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final List<LockKits.Kit> workKits = new ArrayList<>();
         private final float[] workBox = new float[4];
         private final int[] workLoc = new int[2];
         private final float[] workLocal = new float[2];
         private final Rect workRect = new Rect();
+        private final RectF workRectF = new RectF();
         private final float density;
         private float scale = 1f;
         private Context scaled;
+        private String styleKey;
+        private KitLayout layout = KitLayout.flow(LockKits.grid, chosenY);
         private float downX, downY, startTy;
-        private boolean moved, dragging;
-        private int removeAt = -1, dragAt = -1;
-        private final Runnable longPress = this::startDrag;
+        private float lastLocalX, lastLocalY;
+        private boolean moved, dragging, dragByHandle, resizing, draggingKit;
+        private boolean resizeFullToastShown;
+        private KitLayout resizeStart = layout;
+        private boolean layerClips = true;
+        private boolean syncLater, rebuildLater;
+        private int removeAt = -1;
+        private String dragKitId;
+        private View dragKitView;
+        private float dragKitOrigX, dragKitOrigY;
+        private float dragKitStartLocalX, dragKitStartLocalY;
+        /** The cell under the held kit, and the same cell once it is known that the kit can take it. */
+        private int askedCell = -1, hoverCell = -1;
+        /** The kits' cells when one was picked up, and those they stand on while it is held. */
+        private Map<String, Integer> heldCells = Collections.emptyMap(), standing = heldCells;
+        private final Runnable longPress = this::onLongPressTimeout;
         private Runnable reloadTask;
         private WeakReference<View> timeFrameRef = new WeakReference<>(null);
         private WeakReference<View> miuiClockRef = new WeakReference<>(null);
@@ -489,7 +576,10 @@ final class EditorKits {
         private WeakReference<ViewTreeObserver> watchedVto = new WeakReference<>(null);
         private boolean watchRegistered;
         private final View.OnLayoutChangeListener clockRelayout = (v, l, t, r, b, ol, ot, or, ob) -> {
-            if (t != ot || b != ob) post(this::place);
+            if (t != ot || b != ob) post(() -> {
+                syncStyleAndLayout(false);
+                place();
+            });
         };
 
         Frame(Context context, FrameLayout layer) {
@@ -497,12 +587,22 @@ final class EditorKits {
             this.layer = layer;
             this.density = context.getResources().getDisplayMetrics().density;
             resolveIds(context.getResources());
+            setClipChildren(false);
+            setClipToPadding(false);
             kits = new LinearLayout(context);
+            kits.setClipChildren(false);
+            kits.setClipToPadding(false);
             addView(kits, new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
             setWillNotDraw(false);
             badge.setColor(Color.WHITE);
             minus.setColor(Color.BLACK);
             minus.setStrokeCap(Paint.Cap.ROUND);
+            handlePaint.setColor(Color.WHITE);
+            handlePaint.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        boolean isBusyGesture() {
+            return dragging || resizing || draggingKit;
         }
 
         void scheduleReload(Context app) {
@@ -520,6 +620,47 @@ final class EditorKits {
             if (prev != null) prev.removeOnLayoutChangeListener(clockRelayout);
             miuiClockRef = new WeakReference<>(miuiClock);
             if (miuiClock != null) miuiClock.addOnLayoutChangeListener(clockRelayout);
+        }
+
+        private String readClockStyleKey() {
+            View clock = miuiClockRef.get();
+            if (clock == null) clock = getMiuiClockView(layer);
+            return LockKits.clockStyleKey(clock);
+        }
+
+        /** Takes the layout of the clock style this template shows now, or the general one. */
+        void syncStyleAndLayout(boolean forceRebuild) {
+            if (tracking == this) {
+                // Not under the finger: again once it lifts.
+                syncLater = true;
+                rebuildLater |= forceRebuild;
+                return;
+            }
+            String nextKey = readClockStyleKey();
+            KitLayout resolved = KitLayout.resolve(order, LockKits.grid, chosenY, generalCells, styles, nextKey);
+            boolean changed = forceRebuild || !Objects.equals(nextKey, styleKey) || !resolved.equals(layout);
+            styleKey = nextKey;
+            layout = resolved;
+            if (changed) {
+                rebuild();
+                place();
+            }
+        }
+
+        private void syncAfterTouch() {
+            if (!syncLater) return;
+            boolean force = rebuildLater;
+            syncLater = false;
+            rebuildLater = false;
+            post(() -> syncStyleAndLayout(force));
+        }
+
+        /** An edit made here: shown at once and kept for this clock style. */
+        private void apply(KitLayout next) {
+            layout = next;
+            rebuild();
+            place();
+            save(getContext(), this, false);
         }
 
         private View timeFrame() {
@@ -550,7 +691,7 @@ final class EditorKits {
         @Override
         protected void onAttachedToWindow() {
             super.onAttachedToWindow();
-            current = new WeakReference<>(this);
+            ATTACHED_FRAMES.add(this);
             if (!watchRegistered) {
                 ViewTreeObserver vto = getViewTreeObserver();
                 if (vto.isAlive()) {
@@ -563,6 +704,7 @@ final class EditorKits {
 
         @Override
         protected void onDetachedFromWindow() {
+            ATTACHED_FRAMES.remove(this);
             if (watchRegistered) {
                 ViewTreeObserver oldVto = watchedVto.get();
                 if (oldVto != null && oldVto.isAlive()) oldVto.removeOnPreDrawListener(watch);
@@ -580,7 +722,9 @@ final class EditorKits {
                 tracking = null;
                 clearFirstDown();
             }
+            if (draggingKit) releaseKit();
             dragging = false;
+            resizing = false;
             if (activeSheet != null) {
                 try { if (activeSheet.isShowing()) activeSheet.dismiss(); } catch (Throwable ignored) { }
                 activeSheet = null;
@@ -593,7 +737,6 @@ final class EditorKits {
             View prevClock = miuiClockRef.get();
             if (prevClock != null) prevClock.removeOnLayoutChangeListener(clockRelayout);
             miuiClockRef = new WeakReference<>(null);
-            if (current.get() == this) current = new WeakReference<>(null);
             super.onDetachedFromWindow();
         }
 
@@ -611,7 +754,10 @@ final class EditorKits {
         }
 
         void rebuild() {
-            LockKits.build(scaledContext(), kits, order, true);
+            LockKits.build(scaledContext(), kits, order, layout, true);
+            // The frame is as large as the chosen layout, also where its second row is still empty.
+            kits.setMinimumHeight(order.isEmpty() ? 0 : rowsHeight(layout.grid.maxRows));
+            disableChildClipping(kits);
             Drawable frame = null;
             View sample = idSigFrame <= 0 ? null : layer.findViewById(idSigFrame);
             if (sample != null && sample.getBackground() != null && sample.getBackground().getConstantState() != null) {
@@ -626,9 +772,19 @@ final class EditorKits {
             }
             setBackground(order.isEmpty() ? empty() : frame);
             int pad = Math.round(10 * density * scale);
-            setPadding(pad, pad, pad, pad);
+            int topPad = Math.round(14 * density * scale);
+            setPadding(pad, topPad, pad, pad);
             setMinimumHeight(Math.round(56 * density * scale));
             invalidate();
+        }
+
+        private static void disableChildClipping(ViewGroup group) {
+            group.setClipChildren(false);
+            group.setClipToPadding(false);
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View child = group.getChildAt(i);
+                if (child instanceof ViewGroup) disableChildClipping((ViewGroup) child);
+            }
         }
 
         /** An empty list still shows a frame to tap, with a plus. */
@@ -705,15 +861,34 @@ final class EditorKits {
         }
 
         void place() {
-            if (dragging || layer.getWidth() <= 0 || layer.getHeight() <= 0) return;
+            if (dragging || draggingKit || layer.getWidth() <= 0 || layer.getHeight() <= 0) return;
             if (!(getLayoutParams() instanceof LayoutParams)) return;
             int[] side = sides();
+            int avail = Math.max(0, side[1] - side[0]);
             int auto = autoTop();
-            int top = AodOverlay.computeKitsTop(layer.getHeight(), auto, getHeight(), chosenY);
+            int filled = rowsHeight(kits.getChildCount());
+            int top = layout.y > 0
+                    // The chosen place is where the kits themselves start, as on the lock screen; kits
+                    // dropped on the fingerprint sensor show up above it here too.
+                    ? AodOverlay.clearOfFingerprint(
+                            AodOverlay.computeKitsTop(layer.getHeight(), auto, filled, layout.y),
+                            filled, layer.getHeight(), 0, Math.round(24 * density)) - getPaddingTop()
+                    : AodOverlay.computeKitsTop(layer.getHeight(), auto,
+                            filled + getPaddingTop() + getPaddingBottom(), 0);
+            int width;
+            int left;
+            if (order.isEmpty()) {
+                width = avail;
+                left = side[0];
+            } else {
+                int blockW = LockKits.blockWidthPx(scaledContext(), layout.grid);
+                int pad = Math.round(10 * density * scale);
+                width = Math.min(avail, blockW + 2 * pad);
+                left = side[0] + Math.max(0, (avail - width) / 2);
+            }
             LayoutParams lp = (LayoutParams) getLayoutParams();
-            int width = Math.max(0, side[1] - side[0]);
-            if (lp.leftMargin != side[0] || lp.topMargin != top || lp.width != width) {
-                lp.leftMargin = side[0];
+            if (lp.leftMargin != left || lp.topMargin != top || lp.width != width) {
+                lp.leftMargin = left;
                 lp.topMargin = top;
                 lp.width = width;
                 setLayoutParams(lp);
@@ -779,6 +954,59 @@ final class EditorKits {
 
         private float badgeRadius() { return 9 * density * scale; }
 
+        private float kitSizePx() {
+            return Math.round(64 * scaledContext().getResources().getDisplayMetrics().density);
+        }
+
+        private float kitGapPx() {
+            return Math.round(12 * scaledContext().getResources().getDisplayMetrics().density);
+        }
+
+        private float cellStepPx() {
+            return kitSizePx() + kitGapPx();
+        }
+
+        private int rowsHeight(int rows) {
+            return rows <= 0 ? 0 : Math.round(rows * kitSizePx() + (rows - 1) * kitGapPx());
+        }
+
+        private float gridOriginX() {
+            int blockW = LockKits.blockWidthPx(scaledContext(), layout.grid);
+            return (getWidth() - blockW) / 2f;
+        }
+
+        private float gridOriginY() {
+            return getPaddingTop();
+        }
+
+        private int cellForPoint(float x, float y, boolean wide) {
+            LockKits.Grid g = layout.grid;
+            float size = kitSizePx();
+            float gap = kitGapPx();
+            float step = size + gap;
+            float ox = gridOriginX();
+            float oy = gridOriginY();
+            int col = Math.round((x - ox - size / 2f) / step);
+            int row = Math.round((y - oy - size / 2f) / step);
+            int maxCol = wide ? Math.max(0, g.columns - 2) : Math.max(0, g.columns - 1);
+            col = Math.max(0, Math.min(maxCol, col));
+            row = Math.max(0, Math.min(g.maxRows - 1, row));
+            return row * g.columns + col;
+        }
+
+        private boolean hitResizeHandle(float x, float y) {
+            if (order.isEmpty()) return false;
+            float hit = 26f * density;
+            return x >= getWidth() - hit && y >= getHeight() - hit;
+        }
+
+        private boolean hitMoveHandle(float x, float y) {
+            float halfW = 30f * density;
+            return Math.abs(x - getWidth() / 2f) <= halfW
+                    && y >= -10f * density
+                    && y <= 14f * density;
+        }
+
         @Override
         public void draw(Canvas canvas) {
             boolean edit = editing();
@@ -787,11 +1015,47 @@ final class EditorKits {
         }
 
         @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            if (!draggingKit || !editing()) return;
+            drawGridSlots(canvas, false);
+        }
+
+        @Override
         protected void dispatchDraw(Canvas canvas) {
             super.dispatchDraw(canvas);
             if (!editing()) return;
             int alpha = Math.round(255 * frameAlpha());
             if (alpha <= 0) return;
+
+            if (draggingKit) {
+                drawGridSlots(canvas, true);
+            }
+
+            // Top drag handle pill (28 x 4 dp, centered on the top edge).
+            float barW = 28f * density * scale;
+            float barH = 4f * density * scale;
+            float barTop = Math.max(2f * density * scale, (getPaddingTop() - barH) * 0.45f);
+            float cxBar = getWidth() / 2f;
+            handlePaint.setStyle(Paint.Style.FILL);
+            handlePaint.setColor(Color.WHITE);
+            handlePaint.setAlpha(alpha);
+            workRectF.set(cxBar - barW / 2f, barTop, cxBar + barW / 2f, barTop + barH);
+            canvas.drawRoundRect(workRectF, barH / 2f, barH / 2f, handlePaint);
+
+            // Bottom-right corner resize arc (3 dp stroke, ~14 dp radius).
+            if (!order.isEmpty()) {
+                float arcR = 14f * density * scale;
+                float stroke = Math.max(1.5f, 3f * density * scale);
+                float inset = stroke * 0.5f + 2f * density * scale;
+                handlePaint.setStyle(Paint.Style.STROKE);
+                handlePaint.setStrokeWidth(stroke);
+                handlePaint.setAlpha(alpha);
+                workRectF.set(getWidth() - inset - 2f * arcR, getHeight() - inset - 2f * arcR,
+                        getWidth() - inset, getHeight() - inset);
+                canvas.drawArc(workRectF, 0f, 90f, false, handlePaint);
+            }
+
             float r = badgeRadius();
             badge.setAlpha(alpha);
             minus.setColor(Color.BLACK);
@@ -799,7 +1063,9 @@ final class EditorKits {
             minus.setStrokeWidth(Math.max(1.5f, 2f * density * scale));
             List<LockKits.Kit> views = kitViews();
             for (int i = 0; i < views.size(); i++) {
-                float[] b = box(views.get(i));
+                LockKits.Kit kv = views.get(i);
+                if (draggingKit && kv == dragKitView) continue;
+                float[] b = box(kv);
                 float cx = b[2] - r * 0.6f, cy = b[1] + r * 0.6f;
                 canvas.drawCircle(cx, cy, r, badge);
                 canvas.drawLine(cx - r * 0.45f, cy, cx + r * 0.45f, cy, minus);
@@ -811,6 +1077,52 @@ final class EditorKits {
                 canvas.drawLine(cx - s, cy, cx + s, cy, minus);
                 canvas.drawLine(cx, cy - s, cx, cy + s, minus);
                 minus.setColor(Color.BLACK);
+            }
+        }
+
+        private void drawGridSlots(Canvas canvas, boolean highlightOnly) {
+            LockKits.Grid g = layout.grid;
+            float size = kitSizePx();
+            float gap = kitGapPx();
+            float step = size + gap;
+            float ox = gridOriginX();
+            float oy = gridOriginY();
+            float corner = LockKits.square ? size * 0.28f : size / 2f;
+            if (!highlightOnly) {
+                int total = g.columns * g.maxRows;
+                boolean[] occupied = new boolean[total];
+                for (Map.Entry<String, Integer> e : standing.entrySet()) {
+                    if (e.getKey().equals(dragKitId)) continue;
+                    int c = e.getValue();
+                    int span = LockKits.slots(e.getKey());
+                    for (int k = 0; k < span && c + k < total; k++) occupied[c + k] = true;
+                }
+                slotPaint.setStyle(Paint.Style.STROKE);
+                slotPaint.setStrokeWidth(Math.max(1f, 1.2f * density * scale));
+                slotPaint.setColor(0x55FFFFFF);
+                for (int r = 0; r < g.maxRows; r++) {
+                    for (int c = 0; c < g.columns; c++) {
+                        int idx = r * g.columns + c;
+                        if (occupied[idx]) continue;
+                        float left = ox + c * step;
+                        float top = oy + r * step;
+                        workRectF.set(left, top, left + size, top + size);
+                        canvas.drawRoundRect(workRectF, corner, corner, slotPaint);
+                    }
+                }
+            } else if (hoverCell >= 0 && dragKitId != null) {
+                boolean wide = LockKits.wide(dragKitId);
+                int r = hoverCell / g.columns;
+                int c = hoverCell % g.columns;
+                if (wide && c + 2 > g.columns) c = Math.max(0, g.columns - 2);
+                float left = ox + c * step;
+                float top = oy + r * step;
+                float w = wide ? size * 2f + gap : size;
+                slotPaint.setStyle(Paint.Style.STROKE);
+                slotPaint.setStrokeWidth(Math.max(1.5f, 2f * density * scale));
+                slotPaint.setColor(0xE6FFFFFF);
+                workRectF.set(left, top, left + w, top + size);
+                canvas.drawRoundRect(workRectF, corner, corner, slotPaint);
             }
         }
 
@@ -844,16 +1156,75 @@ final class EditorKits {
             return Math.hypot(e.getRawX() - downX, e.getRawY() - downY) > slop;
         }
 
+        /** Draws a kit above the others; bringToFront() would move it to the end of its row. */
+        private static void raise(View kit, float z) {
+            kit.setTranslationZ(z);
+            if (kit.getParent() instanceof View) ((View) kit.getParent()).setTranslationZ(z);
+        }
+
+        /** Lets go of the held kit: it is back in its own place. */
+        private void releaseKit() {
+            View kit = dragKitView;
+            draggingKit = false;
+            dragKitView = null;
+            dragKitId = null;
+            askedCell = -1;
+            hoverCell = -1;
+            if (kit != null) {
+                kit.animate().cancel();
+                kit.setTranslationX(0f);
+                kit.setTranslationY(0f);
+                kit.setScaleX(1f);
+                kit.setScaleY(1f);
+                kit.setAlpha(1f);
+                raise(kit, 0f);
+                standOn(Collections.emptyMap());
+                layer.setClipChildren(layerClips);
+            }
+            invalidate();
+        }
+
+        /**
+         * Moves the other kits to these cells, or back to their own places when there are none.
+         * Centred rows stand between the cells, so while a kit is held the others show theirs.
+         */
+        private void standOn(Map<String, Integer> cells) {
+            standing = cells;
+            int columns = layout.grid.columns;
+            for (LockKits.Kit kit : kitViews()) {
+                if (kit == dragKitView) continue;
+                Integer cell = cells.get(kit.id);
+                float x = 0f, y = 0f;
+                if (cell != null) {
+                    float[] b = box(kit);
+                    x = gridOriginX() + cell % columns * cellStepPx() - (b[0] - kit.getTranslationX());
+                    y = gridOriginY() + cell / columns * cellStepPx() - (b[1] - kit.getTranslationY());
+                }
+                // The badges are drawn here and follow their kits.
+                kit.animate().translationX(x).translationY(y).setDuration(120)
+                        .setUpdateListener(a -> invalidate()).start();
+            }
+        }
+
+        private LockKits.Kit findKitView(String id) {
+            if (id == null) return null;
+            List<LockKits.Kit> views = kitViews();
+            for (int i = 0; i < views.size(); i++) {
+                if (id.equals(views.get(i).id)) return views.get(i);
+            }
+            return null;
+        }
+
         void cancelTouch() {
             mainHandler().removeCallbacks(longPress);
             if (tracking == this) tracking = null;
-            if (dragging) {
-                dragging = false;
-                setTranslationY(0);
-                animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120).start();
-            }
+            if (dragging) dropBlock();
+            if (draggingKit) releaseKit();
+            if (resizing) endResize(false);
             moved = true;
             removeAt = -1;
+            dragKitId = null;
+            syncAfterTouch();
         }
 
         @Override
@@ -872,40 +1243,45 @@ final class EditorKits {
                     downY = e.getRawY();
                     moved = false;
                     dragging = false;
+                    dragByHandle = false;
+                    resizing = false;
+                    removeAt = -1;
+                    if (draggingKit) releaseKit();
+                    dragKitId = null;
                     startTy = getTranslationY();
                     float[] p = local(e);
-                    removeAt = indexAt(p[0], p[1], true);
-                    dragAt = indexAt(p[0], p[1], false);
+                    lastLocalX = p[0];
+                    lastLocalY = p[1];
                     mainHandler().removeCallbacks(longPress);
+                    if (hitResizeHandle(p[0], p[1])) {
+                        resizing = true;
+                        resizeStart = layout;
+                        resizeFullToastShown = false;
+                        break;
+                    }
+                    removeAt = indexAt(p[0], p[1], true);
+                    if (removeAt < 0 && hitMoveHandle(p[0], p[1])) {
+                        dragByHandle = true;
+                        startBlockDrag(false);
+                        break;
+                    }
+                    int hit = indexAt(p[0], p[1], false);
+                    List<LockKits.Kit> views = kitViews();
+                    if (hit >= 0 && hit < views.size()) dragKitId = views.get(hit).id;
                     mainHandler().postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
                     break;
                 }
                 case MotionEvent.ACTION_MOVE: {
                     float k = screenScale();
                     float dx = (e.getRawX() - downX) / k, dy = (e.getRawY() - downY) / k;
-                    if (!dragging) {
-                        if (Math.abs(dx) > slop || Math.abs(dy) > slop) {
-                            moved = true;
-                            mainHandler().removeCallbacks(longPress);
-                        }
-                        break;
-                    }
-                    if (!(getLayoutParams() instanceof LayoutParams)) break;
-                    LayoutParams lp = (LayoutParams) getLayoutParams();
-                    float min = Math.round(layer.getHeight() * 0.06f) - lp.topMargin;
-                    float max = Math.max(min, layer.getHeight() * 0.9f - getHeight() - lp.topMargin);
-                    setTranslationY(Math.max(min, Math.min(max, startTy + dy)));
-                    // Sideways: the held kit takes the place of the kit under the finger.
                     float[] p = local(e);
-                    int over = indexAt(p[0], p[1] - getTranslationY() + startTy, false);
-                    if (dragAt >= 0 && over >= 0 && over != dragAt && dragAt < order.size() && over < order.size()) {
-                        String id = order.remove(dragAt);
-                        order.add(over, id);
-                        int total = 0;
-                        for (List<String> r : LockKits.rows(order)) total += r.size();
-                        if (total != order.size()) { order.remove(over); order.add(dragAt, id); }
-                        else { dragAt = over; rebuild(); performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); }
-                    }
+                    lastLocalX = p[0];
+                    lastLocalY = p[1];
+                    if (Math.abs(dx) > slop || Math.abs(dy) > slop) moved = true;
+                    if (resizing) resize(dx, dy);
+                    else if (draggingKit) dragKit(p[0], p[1], e.getRawY());
+                    else if (dragging) dragBlock(dy);
+                    else if (moved) mainHandler().removeCallbacks(longPress);
                     break;
                 }
                 case MotionEvent.ACTION_UP:
@@ -913,19 +1289,32 @@ final class EditorKits {
                     mainHandler().removeCallbacks(longPress);
                     if (tracking == this) tracking = null;
                     boolean up = e.getActionMasked() == MotionEvent.ACTION_UP;
-                    if (dragging) {
-                        endDrag();
-                    } else if (up && !moved) {
-                        if (removeAt >= 0 && removeAt < order.size()) {
-                            order.remove(removeAt);
-                            rebuild();
-                            place();
-                            save(getContext(), false);
-                        } else {
-                            sheet();
+                    boolean tap = up && !moved;
+                    if (resizing) {
+                        endResize(up);
+                    } else if (draggingKit) {
+                        String id = dragKitId;
+                        int target = up && moved ? hoverCell : -1;
+                        releaseKit();
+                        Map<String, Integer> cells = target < 0 ? null
+                                : KitLayout.move(order, layout.grid, layout.cells, id, target);
+                        if (cells != null) apply(new KitLayout(layout.grid, layout.y, cells));
+                        tap = false;
+                    } else if (dragging) {
+                        if (moved) endDrag();
+                        else dropBlock();
+                        tap &= dragByHandle;
+                    } else if (tap && removeAt >= 0) {
+                        List<LockKits.Kit> views = kitViews();
+                        if (removeAt < views.size()) {
+                            order.remove(views.get(removeAt).id);
+                            apply(new KitLayout(layout.grid, layout.y,
+                                    KitLayout.reconcile(order, layout.grid, layout.cells)));
                         }
+                        tap = false;
                     }
-                    dragging = false;
+                    if (tap) sheet();
+                    syncAfterTouch();
                     break;
                 }
                 default:
@@ -933,27 +1322,126 @@ final class EditorKits {
             }
         }
 
-        private void startDrag() {
+        /** The corner follows the finger a whole column or row at a time. */
+        private void resize(float dx, float dy) {
+            float step = Math.max(1f, cellStepPx());
+            LockKits.Grid target = KitLayout.resizeTarget(resizeStart.grid, dx / step, dy / step);
+            if (target == layout.grid) return;
+            if (!LockKits.fitsGrid(order, target)) {
+                if (!resizeFullToastShown) {
+                    resizeFullToastShown = true;
+                    Toast.makeText(getContext(), LockKits.gridFullText(), Toast.LENGTH_SHORT).show();
+                }
+                return;
+            }
+            // Counted from where the pull began, so pulling back brings the kits' own places back.
+            layout = new KitLayout(target, layout.y, KitLayout.remap(resizeStart.grid, target, resizeStart.cells));
+            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            rebuild();
+            place();
+        }
+
+        private void endResize(boolean keep) {
+            resizing = false;
+            if (layout.equals(resizeStart)) return;
+            if (keep) {
+                save(getContext(), this, false);
+            } else {
+                layout = resizeStart;
+                rebuild();
+                place();
+            }
+        }
+
+        private void onLongPressTimeout() {
             if (moved || !isAttachedToWindow() || tracking != this) return;
-            dragging = true;
+            LockKits.Kit held = findKitView(dragKitId);
+            if (held == null) {
+                startBlockDrag(true);
+                return;
+            }
+            draggingKit = true;
+            dragKitView = held;
+            float[] b = box(held);
+            dragKitOrigX = b[0];
+            dragKitOrigY = b[1];
+            dragKitStartLocalX = lastLocalX;
+            dragKitStartLocalY = lastLocalY;
+            // The held kit may leave the frame a little without being cut at its edge.
+            layerClips = layer.getClipChildren();
+            layer.setClipChildren(false);
+            heldCells = layout.cells.isEmpty() ? KitLayout.fromFlow(order, layout.grid) : layout.cells;
+            standOn(heldCells);
+            raise(held, 1f);
+            held.animate().scaleX(1.08f).scaleY(1.08f).alpha(0.82f).setDuration(120).start();
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            invalidate();
+        }
+
+        private void dragKit(float x, float y, float rawY) {
+            float step = cellStepPx();
+            if (y < -step || y > getHeight() + step) {
+                // Well above or below the block: from here on the whole block moves.
+                releaseKit();
+                downY = rawY;
+                startTy = getTranslationY();
+                startBlockDrag(true);
+                return;
+            }
+            if (!moved || dragKitView == null || dragKitId == null) return;
+            float tx = x - dragKitStartLocalX, ty = y - dragKitStartLocalY;
+            dragKitView.setTranslationX(tx);
+            dragKitView.setTranslationY(ty);
+            float half = kitSizePx() / 2f;
+            int cell = cellForPoint(dragKitOrigX + tx + half, dragKitOrigY + ty + half, LockKits.wide(dragKitId));
+            if (cell != askedCell) {
+                askedCell = cell;
+                // Only a place the kit can really take is marked, and the kits in it already make room.
+                Map<String, Integer> next = KitLayout.move(order, layout.grid, layout.cells, dragKitId, cell);
+                boolean takes = next != null;
+                hoverCell = takes ? cell : -1;
+                standOn(takes && Objects.equals(next.get(dragKitId), cell) ? next : heldCells);
+                if (takes) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            }
+            invalidate();
+        }
+
+        private void startBlockDrag(boolean longPressHaptic) {
+            if (!isAttachedToWindow() || tracking != this) return;
+            dragging = true;
+            performHapticFeedback(longPressHaptic ? HapticFeedbackConstants.LONG_PRESS : HapticFeedbackConstants.CLOCK_TICK);
             animate().scaleX(1.04f).scaleY(1.04f).alpha(0.9f).setDuration(120).start();
         }
 
-        private void endDrag() {
-            animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120).start();
-            if (getLayoutParams() instanceof LayoutParams) {
-                LayoutParams lp = (LayoutParams) getLayoutParams();
-                int top = Math.round(lp.topMargin + getTranslationY());
-                int auto = autoTop();
-                chosenY = Math.abs(top - auto) <= Math.round(6 * density)
-                        ? 0
-                        : Math.max(60, Math.min(900, Math.round(top * 1000f / Math.max(1, layer.getHeight()))));
-            }
-            setTranslationY(0);
+        private void dragBlock(float dy) {
+            if (!(getLayoutParams() instanceof LayoutParams)) return;
+            LayoutParams lp = (LayoutParams) getLayoutParams();
+            float min = layer.getHeight() * 0.06f - getPaddingTop() - lp.topMargin;
+            float max = Math.max(min, layer.getHeight() * 0.9f - rowsHeight(kits.getChildCount())
+                    - getPaddingTop() - lp.topMargin);
+            setTranslationY(Math.max(min, Math.min(max, startTy + dy)));
+        }
+
+        /** Puts the block down where it was. */
+        private void dropBlock() {
             dragging = false;
+            setTranslationY(0);
+            animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120).start();
+        }
+
+        private void endDrag() {
+            int nextY = layout.y;
+            if (getLayoutParams() instanceof LayoutParams) {
+                float top = ((LayoutParams) getLayoutParams()).topMargin + getTranslationY();
+                nextY = Math.abs(top - autoTop()) <= 6 * density
+                        ? 0
+                        : Math.max(60, Math.min(KitLayout.MAX_Y,
+                                Math.round((top + getPaddingTop()) * 1000f / Math.max(1, layer.getHeight()))));
+            }
+            layout = new KitLayout(layout.grid, nextY, layout.cells);
+            dropBlock();
             place();
-            save(getContext(), true);
+            save(getContext(), this, true);
         }
 
         /** A short hint the first time, as in kashi's editor. */
@@ -969,10 +1457,18 @@ final class EditorKits {
             bg.setColor(0xE6202124);
             bg.setCornerRadius(10 * density);
             hint.setBackground(bg);
-            LayoutParams own = (LayoutParams) getLayoutParams();
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(own.width, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.leftMargin = own.leftMargin;
-            lp.topMargin = Math.max(0, own.topMargin - Math.round(52 * density));
+            int[] side = sides();
+            int width = Math.max(1, side[1] - side[0]);
+            hint.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.leftMargin = side[0];
+            // Under the kits, where it leaves the clock free; above them when they stand low.
+            int gap = Math.round(8 * density);
+            int top = ((LayoutParams) getLayoutParams()).topMargin;
+            int below = top + getHeight() + gap;
+            lp.topMargin = below + hint.getMeasuredHeight() <= layer.getHeight() * 0.8f
+                    ? below : Math.max(0, top - hint.getMeasuredHeight() - gap);
             layer.addView(hint, lp);
             activeTip = new WeakReference<>(hint);
             hint.postDelayed(() -> {
@@ -1025,19 +1521,17 @@ final class EditorKits {
             hp.bottomMargin = Math.round(8 * dp);
             box.addView(head, hp);
 
-            TextView layout = new TextView(context);
-            layout.setText(LockKits.gridTitle() + "  " + LockKits.grid.label);
-            layout.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-            layout.setTextColor(Color.WHITE);
-            layout.setPadding(0, 0, 0, Math.round(10 * dp));
-            layout.setOnClickListener(v -> LockKits.chooseGrid(context, order, selected -> {
-                LockKits.grid = selected;
-                layout.setText(LockKits.gridTitle() + "  " + selected.label);
-                rebuild();
-                place();
-                save(context, false);
+            TextView layoutLabel = new TextView(context);
+            layoutLabel.setText(LockKits.gridTitle() + "  " + Frame.this.layout.grid.label);
+            layoutLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            layoutLabel.setTextColor(Color.WHITE);
+            layoutLabel.setPadding(0, 0, 0, Math.round(10 * dp));
+            layoutLabel.setOnClickListener(v -> LockKits.chooseGrid(context, order, Frame.this.layout.grid, selected -> {
+                layoutLabel.setText(LockKits.gridTitle() + "  " + selected.label);
+                // Choosing a layout also tidies: the kits are centred in their order again.
+                apply(KitLayout.flow(selected, Frame.this.layout.y));
             }));
-            box.addView(layout);
+            box.addView(layoutLabel);
             LinearLayout catalog = new LinearLayout(context);
             catalog.setOrientation(LinearLayout.VERTICAL);
             catalog.setPadding(0, 0, 0, Math.round(22 * dp));
@@ -1077,11 +1571,10 @@ final class EditorKits {
                 }
                 cell.setOnClickListener(v -> {
                     if (order.contains(id)) { Toast.makeText(context, words()[2], Toast.LENGTH_SHORT).show(); return; }
-                    if (!LockKits.fits(order, id)) { Toast.makeText(context, words()[3], Toast.LENGTH_SHORT).show(); return; }
+                    if (!LockKits.fits(order, id, Frame.this.layout.grid)) { Toast.makeText(context, words()[3], Toast.LENGTH_SHORT).show(); return; }
                     order.add(id);
-                    rebuild();
-                    place();
-                    save(context, false);
+                    KitLayout old = Frame.this.layout;
+                    apply(new KitLayout(old.grid, old.y, KitLayout.reconcile(order, old.grid, old.cells)));
                     dim(cells, ids);
                     v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
                 });
@@ -1125,15 +1618,15 @@ final class EditorKits {
         /** Tip, title, already added, no space. */
         private static String[] words() {
             switch (Locale.getDefault().getLanguage()) {
-                case "tr": return new String[] {"Bir kite uzun basın, sonra kitleri yerleştirmek için yukarı ya da aşağı sürükleyin. Sıralamak için yana sürükleyin.",
+                case "tr": return new String[] {"Köşeden çekerek boyutlandırın. Bir kite uzun basıp istediğiniz yere taşıyın; üstteki çizgiden tutup hepsini yukarı ya da aşağı kaydırın.",
                         "Kit ekle", "Bu kit zaten ekli", "Yer kalmadı, önce bir kit kaldırın"};
-                case "ru": return new String[] {"Удерживайте виджет, затем перетащите вверх или вниз, чтобы разместить виджеты. Перетащите вбок, чтобы изменить порядок.",
+                case "ru": return new String[] {"Потяните за угол, чтобы изменить размер. Удерживайте виджет, чтобы перенести его в любое место; тяните верхнюю линию, чтобы двигать все виджеты вверх или вниз.",
                         "Добавить виджет", "Этот виджет уже добавлен", "Нет места, сначала удалите виджет"};
-                case "es": return new String[] {"Mantén pulsado un kit y arrastra arriba o abajo para colocar los kits. Arrastra de lado para reordenar.",
+                case "es": return new String[] {"Arrastra la esquina para cambiar el tamaño. Mantén pulsado un kit para moverlo donde quieras; arrastra la barra superior para subir o bajar todos.",
                         "Añadir kit", "Este kit ya está añadido", "No hay espacio, quita un kit primero"};
-                case "zh": return new String[] {"长按小组件，然后上下拖动以放置小组件。左右拖动可调整顺序。",
+                case "zh": return new String[] {"拖动右下角可调整大小。长按小组件可拖到任意位置；拖动顶部横条可整体上下移动。",
                         "添加小组件", "已添加此小组件", "没有空间了，请先移除一个"};
-                default: return new String[] {"Long-press a kit, then drag up or down to place the kits. Drag sideways to reorder.",
+                default: return new String[] {"Drag the corner to resize. Long-press a kit to move it anywhere; drag the top bar to move all kits up or down.",
                         "Add kit", "This kit is already added", "No space left, remove a kit first"};
             }
         }

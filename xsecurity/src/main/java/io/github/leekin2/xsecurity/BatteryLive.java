@@ -208,7 +208,7 @@ final class BatteryLive {
     }
 
     /** 0:Section, 1:Current, 2:Voltage, 3:Power, 4:Time to full, 5:charging, 6:discharging, 7:Health & history, 8:Design cap, 9:Actual cap, 10:Temp, 11:Cycles. */
-    private static String[] words() {
+    static String[] words() {
         switch (Locale.getDefault().getLanguage()) {
             case "tr": return new String[] {"Canlı pil bilgisi", "Akım", "Voltaj", "Güç", "Dolmasına kalan", "şarj oluyor", "boşalıyor", "Sağlık göstergesi ve geçmiş", "Tasarım kapasitesi", "Gerçek kapasite", "Sıcaklık", "Döngü"};
             case "ru": return new String[] {"Батарея сейчас", "Ток", "Напряжение", "Мощность", "До полной зарядки", "заряжается", "разряжается", "Здоровье и история", "Проектная ёмкость", "Текущая ёмкость", "Температура", "Циклы"};
@@ -225,7 +225,8 @@ final class BatteryLive {
         double milliAmps = normalizeMicroAmpsToMilliAmps(microAmps);
         int rawVolts = sticky == null ? 0 : sticky.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
         double milliVolts = normalizeMilliVolts(rawVolts);
-        int tempTenths = sticky == null ? 0 : sticky.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0);
+        int tempTenths = sticky == null ? Integer.MIN_VALUE
+                : sticky.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
         int status = sticky == null ? 0 : sticky.getIntExtra(BatteryManager.EXTRA_STATUS, 0);
         boolean charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL;
         String current;
@@ -243,7 +244,7 @@ final class BatteryLive {
             power = "-";
         }
         String voltage = milliVolts > 0 ? String.format(Locale.getDefault(), "%.3f V", milliVolts / 1000.0) : "-";
-        String temp = tempTenths > 0 ? String.format(Locale.getDefault(), "%.1f °C", tempTenths / 10.0) : "-";
+        String temp = tempTenths != Integer.MIN_VALUE ? String.format(Locale.getDefault(), "%.1f °C", tempTenths / 10.0) : "-";
         String full = "-";
         if (charging && battery != null) {
             try {
@@ -325,13 +326,39 @@ final class BatteryLive {
         return raw > 100_000 ? raw / 1000L : raw;
     }
 
+    /**
+     * Security's main process only lives while its window is open, so the once-a-day entry is written from
+     * {@code .remote}. The delay counts awake time only: it never wakes a sleeping phone.
+     */
+    static void recordDaily(Hooks hooks) {
+        DailyDataLimit.whenAppReady(hooks, app -> {
+            Handler handler = new Handler(Looper.getMainLooper());
+            handler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    new Thread(() -> {
+                        try {
+                            recordToday(app);
+                        } catch (Throwable ignored) { } // storage is still locked; the next hour tries again
+                    }, "xsecurity-battery").start();
+                    handler.postDelayed(this, 3_600_000L);
+                }
+            }, 60_000L);
+        });
+    }
+
+    /** The page and .remote both use this file; the flag rereads it when the other process has written. */
+    @SuppressWarnings("deprecation")
+    private static SharedPreferences history(Context ctx) {
+        return ctx.getSharedPreferences(HISTORY, Context.MODE_MULTI_PROCESS);
+    }
+
     /** One entry per day: "day|capacity mAh|design mAh|cycles". */
     private static void recordToday(Context ctx) {
+        long day = System.currentTimeMillis() / 86_400_000L;
+        SharedPreferences prefs = history(ctx);
+        if (prefs.getLong("last_day", -1) == day) return;
         long full = normalizeMah(readBatterySysfs("charge_full"));
         if (full <= 0) return;
-        long day = System.currentTimeMillis() / 86_400_000L;
-        SharedPreferences prefs = ctx.getSharedPreferences(HISTORY, Context.MODE_PRIVATE);
-        if (prefs.getLong("last_day", -1) == day) return;
         String entry = day + "|" + full + "|" + normalizeMah(readBatterySysfs("charge_full_design")) + "|" + readCycleCount(ctx);
         String all = prefs.getString("entries", "");
         String[] lines = all.isEmpty() ? new String[0] : all.split("\n");
@@ -342,7 +369,7 @@ final class BatteryLive {
     }
 
     private static List<long[]> entries(Context ctx) {
-        String all = ctx.getSharedPreferences(HISTORY, Context.MODE_PRIVATE).getString("entries", "");
+        String all = history(ctx).getString("entries", "");
         return parseHistoryEntries(all);
     }
 

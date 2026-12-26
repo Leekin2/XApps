@@ -18,7 +18,9 @@ public final class FeaturePolicy {
             // Network location and geocoding from Google Play services instead of the ROM's provider.
             LOCATION="location",
             // Route third-party text-to-speech through Google Text-to-Speech instead of Xiaomi's engine.
-            GOOGLE_TTS="google_tts";
+            GOOGLE_TTS="google_tts",
+            // Stage user-installed ASI/PCS as privileged apps and enable the system captions service.
+            LIVE_CAPTION="live_caption";
 
     private static volatile Method currentApplicationMethod;
 

@@ -658,7 +658,7 @@ public final class XNotifyModule extends XposedModule {
             Object value = chain.proceed();
             if (!Boolean.TRUE.equals(judging.get()) || !Integer.valueOf(regionKey).equals(chain.getArg(1))) return value;
             if (!"cn".equalsIgnoreCase(String.valueOf(value)) && reportOnce("region:" + chain.getArg(0) + ":" + value))
-                info("Device " + chain.getArg(0) + " reports region '" + value + "', accepted as cn");
+                info("Device " + logId(chain.getArg(0)) + " reports " + regionForLog(value) + ", accepted as cn");
             return "cn";
         });
         hook(add).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
@@ -670,9 +670,9 @@ public final class XNotifyModule extends XposedModule {
             Object rawData = service == null ? null : call(service, "getServiceData");
             byte[] data = rawData instanceof byte[] b ? b : null;
             if ((data == null || data.length == 0) && reportOnce("nodata:" + name))
-                info("Seen " + name + " (type " + type + ") without notification data yet");
+                info("Seen device " + logId(name) + " (type " + type + ") without notification data yet");
             if (data != null && data.length > 0 && reportOnce("data:" + name + ":" + data[0]))
-                info("Found " + name + " (type " + type + "), notification data flags 0x" + Integer.toHexString(data[0] & 0xff));
+                info("Found device " + logId(name) + " (type " + type + "), notification data flags 0x" + Integer.toHexString(data[0] & 0xff));
             // Phones (1) and tablets (2): the MiLink bit only gates the old screen-cast path.
             if ((type == 1 || type == 2) && data != null && data.length > 0 && (data[0] & 0x10) == 0) data[0] |= 0x10;
             Boolean prev = judging.get();
@@ -719,7 +719,7 @@ public final class XNotifyModule extends XposedModule {
         hook(region).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object value = chain.proceed();
             if (!Boolean.TRUE.equals(starting.get()) || "cn".equalsIgnoreCase(String.valueOf(value))) return value;
-            if (reportOnce("account:" + value)) info("Xiaomi account region '" + value + "', accepted as cn for discovery");
+            if (reportOnce("account:" + value)) info("Xiaomi account has " + regionForLog(value) + ", accepted as cn for discovery");
             return "cn";
         });
         if (local != null) {
@@ -991,7 +991,7 @@ public final class XNotifyModule extends XposedModule {
         if (deviceSwitch != 1) {
             synchronized (DEFERRED_CATALOG_AT) { DEFERRED_CATALOG_AT.put(deviceId, System.currentTimeMillis()); }
             if (reportOnce("switch:" + deviceId + ":" + deviceSwitch))
-                info("App list not sent: " + deviceId + " has notifications switched off (" + deviceSwitch + ")");
+                info("App list not sent: device " + logId(deviceId) + " has notifications switched off (" + deviceSwitch + ")");
             return;
         }
         Method nearby = nearbySupportedMethod;
@@ -1005,7 +1005,7 @@ public final class XNotifyModule extends XposedModule {
         if (!Boolean.TRUE.equals(nearby.invoke(null, type))) {
             synchronized (DEFERRED_CATALOG_AT) { DEFERRED_CATALOG_AT.put(deviceId, System.currentTimeMillis()); }
             if (reportOnce("nearby:" + deviceId))
-                info("App list not sent: " + deviceId + " (type " + type + ") is not a nearby device");
+                info("App list not sent: device " + logId(deviceId) + " (type " + type + ") is not a nearby device");
             return;
         }
         long now = System.currentTimeMillis();
@@ -1065,7 +1065,17 @@ public final class XNotifyModule extends XposedModule {
         markCatalogSent(deviceId, currentHash);
         AppCatalog.save(context, "sentfor_" + deviceId, currentHash);
         synchronized (DEFERRED_CATALOG_AT) { DEFERRED_CATALOG_AT.remove(deviceId); }
-        info("Sent the app list (" + parsed.size() + " apps" + (address != null ? ", icons offered" : "") + ") to " + deviceId);
+        info("Sent the app list (" + parsed.size() + " apps" + (address != null ? ", icons offered" : "") + ") to device " + logId(deviceId));
+    }
+
+    /** Logs get shared in bug reports: tells devices apart without naming them. */
+    static String logId(Object nameOrId) {
+        return nameOrId == null ? "?" : "#" + sha256Prefix(String.valueOf(nameOrId)).substring(0, 6);
+    }
+
+    static String regionForLog(Object region) {
+        String text = region == null ? "" : region.toString().trim();
+        return text.isEmpty() ? "no region" : "a region other than cn";
     }
 
     private static String sha256Prefix(String text) {
@@ -1079,7 +1089,7 @@ public final class XNotifyModule extends XposedModule {
             }
             return hex.toString();
         } catch (Exception e) {
-            return Integer.toHexString(text.hashCode());
+            return String.format(java.util.Locale.ROOT, "%08x", text.hashCode());
         }
     }
 
@@ -1147,7 +1157,7 @@ public final class XNotifyModule extends XposedModule {
             String deviceId = (String) chain.getArg(0);
             Object entity = chain.getArg(2);
             Object method = entity == null ? null : call(entity, "getMethodName");
-            if (deviceId != null && reportOnce("req:" + deviceId + ":" + method)) info("Request '" + method + "' from " + deviceId);
+            if (deviceId != null && reportOnce("req:" + deviceId + ":" + method)) info("Request '" + method + "' from device " + logId(deviceId));
             if (deviceId != null && ("query".equals(method) || "sub".equals(method))) {
                 boolean explicitQuery = "query".equals(method);
                 long cooldown = explicitQuery ? 10_000L : 5_000L;
@@ -1179,7 +1189,7 @@ public final class XNotifyModule extends XposedModule {
                                     }
                                 }
                             }
-                            if (!known) info("App list not sent: " + deviceId + " has no subscription on this phone yet");
+                            if (!known) info("App list not sent: device " + logId(deviceId) + " has no subscription on this phone yet");
                         } catch (Throwable t) {
                             error("App list request not answered", t);
                         }
@@ -1454,7 +1464,7 @@ public final class XNotifyModule extends XposedModule {
                                 fetcher.setDaemon(true);
                                 fetcher.start();
                             }
-                            info("Received the app list of " + deviceId + " (" + parsed.size() + " apps)");
+                            info("Received the app list of device " + logId(deviceId) + " (" + parsed.size() + " apps)");
                         } catch (Throwable t) {
                             error("Receiving app list failed", t);
                         }

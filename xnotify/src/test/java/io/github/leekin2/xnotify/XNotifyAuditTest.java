@@ -887,6 +887,18 @@ public class XNotifyAuditTest {
     }
 
     @Test
+    public void logLinesTellDevicesApartWithoutNamingThem() {
+        String first = XNotifyModule.logId("My own phone");
+        assertEquals(first, XNotifyModule.logId("My own phone"));
+        assertFalse(first.equals(XNotifyModule.logId("My other tablet")));
+        assertTrue(first, first.matches("#[0-9a-f]{6}"));
+        assertEquals("?", XNotifyModule.logId(null));
+        assertEquals("no region", XNotifyModule.regionForLog(null));
+        assertEquals("no region", XNotifyModule.regionForLog(" "));
+        assertFalse(XNotifyModule.regionForLog("tr").contains("tr"));
+    }
+
+    @Test
     public void replyHooksResolvesSendListenerWithoutHardcodedDollarOne() {
         Class<?> task = ReplyHooks.resolveSendRemoteInputTaskClass(
                 FakeSendController.class, FakeSendController.class.getClassLoader());

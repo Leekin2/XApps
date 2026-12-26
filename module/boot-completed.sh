@@ -24,6 +24,27 @@ wait_google_background() {
 # (does not depend on pm/settings; exits immediately when disabled).
 [ -r "$MODDIR/freepps-ctl.sh" ] && /system/bin/sh "$MODDIR/freepps-ctl.sh" boot > /dev/null 2>&1 || true
 
+# The audio service read its config while it started, so the files post-fs-data.sh mounted over the
+# stock ones have done their job. Android 17 starts some apps from a second zygote whose mounts
+# KernelSU does not clean up: take ours away again there. A crash of the audio service brings the stock
+# config back until the next boot, which only costs Hey Google with the screen off.
+release_audio_mounts() {
+    pidof zygote_next > /dev/null 2>&1 || return 0
+    [ "$(getprop init.svc.audioserver 2>/dev/null | tr -d '\r')" = running ] || return 0
+    for part in odm vendor; do
+        for audio_src in "$MODDIR/audio-patched/$part/etc"/resourcemanager*.xml \
+                         "$MODDIR/audio-patched/$part/etc/audio"/resourcemanager*.xml \
+                         "$MODDIR/audio-patched/$part/etc/audio"/*/resourcemanager*.xml; do
+            [ -f "$audio_src" ] || continue
+            audio_dst=$(readlink -f "/${audio_src#"$MODDIR/audio-patched/"}" 2>/dev/null)
+            [ -n "$audio_dst" ] || continue
+            grep -Fq " $audio_dst " /proc/mounts 2>/dev/null || continue
+            umount "$audio_dst" 2>/dev/null || umount -l "$audio_dst" 2>/dev/null
+        done
+    done
+}
+release_audio_mounts
+
 # Wait briefly for PackageManager and SettingsProvider to become responsive right after boot_completed.
 svc_wait=0
 while [ "$svc_wait" -lt 30 ]; do
@@ -270,6 +291,48 @@ elif pm path com.google.android.projection.gearhead > /dev/null 2>&1; then
     cmd role get-role-holders --user 0 "$role" 2>/dev/null | grep -Fq com.google.android.projection.gearhead ||
         cmd role add-role-holder --user 0 "$role" com.google.android.projection.gearhead 0 > /dev/null 2>&1
 fi
+# Live Caption: assign SYSTEM_AUDIO_INTELLIGENCE role when opted in and both ASI and PCS are
+# privileged/updated system apps, without touching any stock ROM assignment.
+_cap_adb=${XAPPS_ADB_DIR:-/data/adb}
+_cap_marker="$_cap_adb/xapps_live_caption"
+_cap_role_rec="$_cap_adb/xapps_live_caption_role"
+_cap_role=android.app.role.SYSTEM_AUDIO_INTELLIGENCE
+caption_pkg_system_ready() {
+    if pm path "$1" 2>/dev/null | tr -d '\r' | grep -Fq '/system/priv-app/'; then
+        return 0
+    fi
+    dumpsys -t 10 package "$1" 2>/dev/null |
+        grep -E '^[[:space:]]+(pkgF|f)lags=\[' | head -n 1 |
+        grep -Eq '(^|[[:space:]]|\[)UPDATED_SYSTEM_APP([[:space:]]|\]|$)'
+}
+if [ -f "$_cap_marker" ] && [ ! -L "$_cap_marker" ]; then
+    if caption_pkg_system_ready com.google.android.as &&
+       caption_pkg_system_ready com.google.android.as.oss; then
+        _cap_holders=$(cmd role get-role-holders --user 0 "$_cap_role" 2>/dev/null | tr -d '\r' | tr -d '[:space:]')
+        if [ -z "$_cap_holders" ]; then
+            if cmd role add-role-holder --user 0 "$_cap_role" com.google.android.as 0 > /dev/null 2>&1; then
+                if printf 'com.google.android.as\n' > "$_cap_role_rec.tmp.$$" 2>/dev/null; then
+                    mv -f "$_cap_role_rec.tmp.$$" "$_cap_role_rec" 2>/dev/null || rm -f "$_cap_role_rec.tmp.$$"
+                else
+                    rm -f "$_cap_role_rec.tmp.$$"
+                fi
+            fi
+        elif [ "$_cap_holders" = "com.google.android.as" ] &&
+             [ -d "$MODDIR/system/priv-app/AndroidSystemIntelligence" ] &&
+             [ ! -f "$_cap_role_rec" ]; then
+            if printf 'com.google.android.as\n' > "$_cap_role_rec.tmp.$$" 2>/dev/null; then
+                mv -f "$_cap_role_rec.tmp.$$" "$_cap_role_rec" 2>/dev/null || rm -f "$_cap_role_rec.tmp.$$"
+            else
+                rm -f "$_cap_role_rec.tmp.$$"
+            fi
+        fi
+    fi
+elif [ -f "$_cap_role_rec" ] && [ ! -L "$_cap_role_rec" ]; then
+    if cmd role get-role-holders --user 0 "$_cap_role" 2>/dev/null | grep -Fq com.google.android.as; then
+        cmd role remove-role-holder --user 0 "$_cap_role" com.google.android.as 0 > /dev/null 2>&1 || true
+    fi
+    rm -f "$_cap_role_rec"
+fi
 # Google's permissions, and HyperOS's own permission prompts for Google apps.
 /system/bin/sh "$MODDIR/grant-google.sh" > /dev/null 2>&1
 # Sync installed games into Qualcomm GPP whitelist only when explicitly opted in;
@@ -462,4 +525,8 @@ fi
     elif [ "$status_ready" = "0" ]; then
         /system/bin/sh "$MODDIR/status.sh" > /dev/null 2>&1
     fi
+
+    # While it starts, HyperOS's PowerKeeper drops the Doze exemptions of apps it restricts, ours too.
+    # It has settled by now, so an exemption put back here stays.
+    [ -n "$MI_OS" ] && /system/bin/sh "$MODDIR/grant-google.sh"
 ) > /dev/null 2>&1 &

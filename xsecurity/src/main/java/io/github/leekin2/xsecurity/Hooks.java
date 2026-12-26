@@ -18,7 +18,22 @@ final class Hooks {
 
     void install(Executable method, XposedInterface.Hooker hooker) {
         method.setAccessible(true);
-        module.hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(hooker);
+        module.hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(guarded(method, hooker));
+    }
+
+    /**
+     * Some targets are matched by name only, and another HyperOS version may return a boolean where
+     * this one returns nothing. A null answer would crash the app while it is unboxed; a failing hook
+     * keeps the stock result instead (PROTECTIVE).
+     */
+    static XposedInterface.Hooker guarded(Executable method, XposedInterface.Hooker hooker) {
+        Class<?> type = method instanceof Method ? ((Method) method).getReturnType() : void.class;
+        if (!type.isPrimitive() || type == void.class) return hooker;
+        return chain -> {
+            Object result = hooker.intercept(chain);
+            if (result == null) throw new IllegalStateException("No " + type + " result for " + method);
+            return result;
+        };
     }
 
     /** The method no longer runs and always answers {@code value} (a "supported" check turned on). */

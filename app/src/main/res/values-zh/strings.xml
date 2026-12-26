@@ -19,6 +19,10 @@
     <string name="xapps_version">版本 %1$s</string>
     <string name="xapps_hide_icon">隐藏桌面图标</string>
     <string name="xapps_hide_icon_summary">隐藏后可从 LSPosed 的模块设置中打开 XApps。</string>
+    <string name="auto_update_check">启动时检查更新</string>
+    <string name="auto_update_check_summary">每天最多从 GitHub 检查一次</string>
+    <string name="update_available_title">新版本：%1$s</string>
+    <string name="update_available_summary">点按打开下载页面</string>
     <string name="aod_summary">息屏显示：定时、低电量关闭、边缘光、充电信息、正在播放、小组件和隐藏样式</string>
     <string name="aod_summary_no_hw">此设备无息屏显示硬件，仅支持锁屏编辑器和小组件</string>
     <string name="group_backup">备份与恢复</string>
@@ -33,9 +37,13 @@
     <string name="backup_invalid">恢复失败：备份文件无效。</string>
     <string name="group_links">更新与社区</string>
     <string name="link_github">GitHub</string>
-    <string name="link_github_summary">官方发布与源代码（github.com/Leekin2/XApps）</string>
+    <string name="link_github_summary">官方发布与源代码</string>
     <string name="link_telegram">Telegram 交流群</string>
-    <string name="link_telegram_summary">获取更新、支持与反馈（t.me/Xgooogle）</string>
+    <string name="link_telegram_summary">获取更新、支持与反馈</string>
+    <string name="link_coffee">如果想请我喝杯咖啡</string>
+    <string name="link_coffee_summary">完全自愿。我的地址在这里，点击即可复制。</string>
+    <string name="link_coffee_warning">请仅通过以太坊 (ERC20) 网络发送 USDT，其他网络或币种可能会丢失。</string>
+    <string name="link_coffee_copied">地址已复制。</string>
     <string name="link_open_failed">无法打开链接：%1$s</string>
     <string name="freepps_state_on">已启用</string>
     <string name="freepps_state_off">未启用</string>
@@ -47,4 +55,9 @@
     <string name="freepps_toast_no_root">需要 Root 权限，请在管理器中授予 XApps 超级用户权限。</string>
     <string name="freepps_toast_module_missing">XApps Root 模块尚未更新，请在 XGoogle 中更新或重新刷入 ZIP。</string>
     <string name="freepps_toast_failed">无法切换 FreePPS 状态。</string>
+    <string name="freepps_intro_title">启用 FreePPS？</string>
+    <string name="freepps_intro_message">其他品牌的充电器在小米设备上可能无法达到满速。如果充电器支持通用的 PPS 快充标准，FreePPS 可为其开启快充。\n\n• 如果您仅使用小米原装充电器，则无需开启。部分机型上开启后可能会影响原装快充。\n• 充电时设备发热可能会增加，请使用质量可靠的充电器和数据线。\n• 您可以随时通过同一按钮将其关闭。\n\n确定要启用吗？</string>
+    <string name="freepps_intro_yes">是</string>
+    <string name="freepps_intro_no">否</string>
+    <string name="freepps_intro_hide">不再提示</string>
 </resources>

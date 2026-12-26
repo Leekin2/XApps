@@ -7,11 +7,14 @@ import java.lang.reflect.Modifier;
  * Supplies native system feature declarations queried by the Google App (from Coogle 1.4.0):
  * - GEMINI_POWER_MENU so Gemini can invoke the system power menu.
  * - CAMERA_INTEGRATION / IMAGE_INTEGRATION + OEM package properties for Xiaomi Camera & Gallery Lens.
+ * - CONTEXTUAL_SEARCH_LIVE_TRANSLATE for scroll translation in Circle to Search (from Coogle 1.6.0).
  */
 final class GoogleAppFeatureHooks {
     private static final String CAMERA_INTEGRATION = "com.google.lens.feature.CAMERA_INTEGRATION";
     private static final String IMAGE_INTEGRATION = "com.google.lens.feature.IMAGE_INTEGRATION";
     private static final String GEMINI_POWER_MENU = "com.google.android.feature.GEMINI_POWER_MENU";
+    /** Also declared by the module's xgoogle-hyperos.xml; this covers a module that is not mounted. */
+    private static final String LIVE_TRANSLATE = "com.google.android.feature.CONTEXTUAL_SEARCH_LIVE_TRANSLATE";
     private static final String CAMERA_PROPERTY = "ro.com.google.lens.oem_camera_package";
     private static final String IMAGE_PROPERTY = "ro.com.google.lens.oem_image_package";
     private static final String OPA_ELIGIBLE = "ro.opa.eligible_device";
@@ -42,6 +45,7 @@ final class GoogleAppFeatureHooks {
                         case IMAGE_INTEGRATION -> FeatureConfig.enabled(FeaturePolicy.LENS);
                         case GEMINI_POWER_MENU -> FeatureConfig.enabled(FeaturePolicy.NAVIGATION)
                                 || FeatureConfig.enabled(FeaturePolicy.POWER_KEY);
+                        case LIVE_TRANSLATE -> FeatureConfig.enabled(FeaturePolicy.LIVE_TRANSLATE);
                         default -> false;
                     };
                     if (enabled) return true;

@@ -78,6 +78,8 @@ public final class XGoogleModule extends XposedModule {
         if ("com.android.systemui".equals(packageName) || "com.android.settings".equals(packageName)
                 || "com.google.android.apps.walletnfcrel".equals(packageName)
                 || "com.miui.voiceassist".equals(packageName)
+                || "com.miui.home".equals(packageName)
+                || "com.mi.android.globallauncher".equals(packageName)
                 || "com.miui.aod".equals(packageName)
                 || "com.miui.securitycore".equals(packageName)
                 || "com.google.android.googlequicksearchbox".equals(packageName)) {

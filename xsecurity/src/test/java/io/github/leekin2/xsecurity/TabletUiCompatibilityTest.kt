@@ -324,4 +324,58 @@ class TabletUiCompatibilityTest {
             assertTrue("Blank summary for $lang", line.summary.isNotBlank())
         }
     }
+
+    @Test
+    fun recorderSectionDefaultsScopesAndFiveLanguageTexts() {
+        val recorderKeys = listOf(
+            Features.REC_PAUSE,
+            Features.REC_FPS_120,
+            Features.REC_DRAW,
+            Features.REC_HIDE_STATUS_BAR,
+            Features.REC_HIDE_NOTIFICATIONS,
+        )
+        val section = SECTIONS.first { it.id == "recorder" }
+        assertEquals(recorderKeys, section.items.map { it.key })
+
+        for (key in recorderKeys) {
+            assertTrue("$key must be in Features.ALL", key in Features.ALL)
+            assertFalse("$key must default to off", Features.defaultValue(key))
+            assertFalse("$key must be off in legacyDefault", Features.legacyDefault(key))
+        }
+
+        val offScopes = MainActivity.requiredScopes(
+            aodOnly = false,
+            values = emptyMap(),
+            hasTelephony = true,
+            hasMms = true,
+            hasAod = true,
+        )
+        assertFalse("com.miui.screenrecorder must not be required when recorder switches and flagship are off",
+            "com.miui.screenrecorder" in offScopes)
+
+        for (key in recorderKeys) {
+            val onScopes = MainActivity.requiredScopes(
+                aodOnly = false,
+                values = mapOf(key to true),
+                hasTelephony = true,
+                hasMms = true,
+                hasAod = true,
+            )
+            assertTrue("com.miui.screenrecorder must be required when $key is enabled",
+                "com.miui.screenrecorder" in onScopes)
+        }
+
+        for (lang in AppLanguage.entries) {
+            val t = textsFor(lang)
+            val secTitle = t.sections["recorder"]
+            assertNotNull("Missing recorder section title for $lang", secTitle)
+            assertTrue("Blank recorder section title for $lang", secTitle!!.isNotBlank())
+            for (key in recorderKeys) {
+                val line = t.features[key]
+                assertNotNull("Missing $key text for $lang", line)
+                assertTrue("Blank title for $key in $lang", line!!.title.isNotBlank())
+                assertTrue("Blank summary for $key in $lang", line.summary.isNotBlank())
+            }
+        }
+    }
 }

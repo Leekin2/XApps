@@ -14,7 +14,7 @@
     <string name="assistant_current">Asistente actual: %1$s</string>
     <string name="hey_google">Activar Hey Google</string>
     <string name="hey_google_dsp">Hey Google con pantalla apagada (DSP)</string>
-    <string name="hey_google_dsp_summary">Usa Qualcomm ADSP con la pantalla apagada. Desactívalo para pasar al modo por software (solo pantalla encendida) si tu dispositivo no responde</string>
+    <string name="hey_google_dsp_summary">Escucha con el ADSP de Qualcomm con la pantalla apagada. Si tu dispositivo no responde, desactívalo para usar el modo por software: solo funciona con la pantalla encendida, mantiene el micrófono activo y consume más batería</string>
     <string name="lens">Google Lens</string>
     <string name="lens_summary">Activa las funciones de Lens que faltan en la ROM china</string>
     <string name="live_translate">Traducción en vivo</string>
@@ -180,8 +180,18 @@
     <string name="unsupported_section_title">No compatible en este dispositivo (%1$d)</string>
     <string name="unsupported_reason_no_nfc">Este dispositivo no tiene hardware NFC</string>
     <string name="unsupported_reason_no_vibrator">Este dispositivo no tiene motor de vibración</string>
-    <string name="unsupported_reason_no_adsp">Este dispositivo no tiene DSP de hardware (ADSP) para activación por voz</string>
+    <string name="unsupported_reason_no_adsp">Sin DSP de hardware (ADSP); Hey Google escucha por software con el micrófono siempre activo con la pantalla encendida y consume más batería</string>
     <string name="unsupported_reason_no_telephony">Este dispositivo no tiene módem celular</string>
     <string name="unsupported_reason_no_aod">La pantalla siempre activa no es compatible con esta pantalla</string>
     <string name="unsupported_reason_generic">No compatible con el hardware de este dispositivo</string>
+    <string name="live_caption">Subtítulos automáticos</string>
+    <string name="live_caption_summary">Subtitula el audio que se reproduce en el teléfono. Instala primero Android System Intelligence y Private Compute Services. Los idiomas se descargan en sus ajustes. Ocupa unos 150 MB</string>
+    <string name="live_caption_settings">Ajustes de Subtítulos automáticos</string>
+    <string name="live_caption_settings_summary">Descarga idiomas y ajusta las preferencias; también puedes añadir el mosaico de Ajustes rápidos</string>
+    <string name="caption_install_title">Faltan aplicaciones necesarias</string>
+    <string name="caption_install_message">Subtítulos automáticos requiere tener instalados Android System Intelligence y Private Compute Services. ¿Abrir la app que falta en Play Store?\n\nDespués de instalar ambas, vuelve a activar este interruptor.</string>
+    <string name="err_live_caption_settings">Los ajustes de Subtítulos automáticos aún no están listos. Reinicia el teléfono e inténtalo de nuevo.</string>
+    <string name="err_live_caption_disable_reinstall">Subtítulos automáticos se desactivó, pero no se pudo reinstalar el módulo complementario. Reinstala el módulo y reinicia el dispositivo.</string>
+    <string name="err_live_caption_store">No se pudo abrir la página de Play Store. Instala Android System Intelligence y Private Compute Services e inténtalo de nuevo.</string>
+    <string name="err_live_caption_prepare">No se pudo preparar Subtítulos automáticos. Libera almacenamiento, comprueba que Android System Intelligence y Private Compute Services estén instalados y vuelve a activar el interruptor.</string>
 </resources>

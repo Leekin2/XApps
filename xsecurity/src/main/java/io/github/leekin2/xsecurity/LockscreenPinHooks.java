@@ -17,6 +17,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * preserving their labels, input callbacks, IDs and values. Verification is never hooked.
  */
 final class LockscreenPinHooks {
+    static final String MIUI_PIN_VIEW = "com.android.keyguard.widget.MiuiKeyguardPINView";
+    static final String LEGACY_PIN_VIEW = "com.android.keyguard.KeyguardPINView";
+    static final String NUM_PAD_KEY = "com.android.keyguard.NumPadKey";
+
     private final Hooks hooks;
     private final ClassLoader loader;
     private final AtomicBoolean reported = new AtomicBoolean();
@@ -26,40 +30,100 @@ final class LockscreenPinHooks {
     void install() {
         if (!Features.enabled(Features.LOCKSCREEN_PIN_SCRAMBLE)) return;
         try {
-            Class<?> pin = loader.loadClass("com.android.keyguard.KeyguardPINView");
-            Class<?> key = loader.loadClass("com.android.keyguard.NumPadKey");
-            if (!View.class.isAssignableFrom(pin) || !View.class.isAssignableFrom(key)) {
-                throw new IllegalStateException("Unknown SystemUI PIN types");
+            // A build can carry both classes and use only one of them for its keypad, so every one present is hooked.
+            List<Class<?>> pins = resolvePinViewClasses(loader, MIUI_PIN_VIEW, LEGACY_PIN_VIEW);
+            Class<?> key = loadViewClass(loader, NUM_PAD_KEY);
+            if (pins.isEmpty() || key == null) {
+                hooks.info("lockscreen PIN: target view classes absent on this build; original keypad retained");
+                return;
             }
-            Field views = optionalField(pin, "mViews", View[][].class);
-            Field numbers = optionalField(pin, "mNumViews", View[][].class);
-            Field digit = field(key, "mDigit", int.class);
-            Method inflate = pin.getDeclaredMethod("onFinishInflate");
-            Method appear = pin.getDeclaredMethod("startAppearAnimation");
-            if (inflate.getReturnType() != void.class || appear.getReturnType() != void.class
-                    || Modifier.isStatic(inflate.getModifiers()) || Modifier.isStatic(appear.getModifiers())) {
-                throw new IllegalStateException("Unknown PIN lifecycle methods");
+            Field digit = optionalField(key, "mDigit", int.class);
+            if (digit == null) {
+                hooks.info("lockscreen PIN: NumPadKey.mDigit absent on this build; original keypad retained");
+                return;
             }
-            hooks.install(inflate, chain -> {
-                Object result = chain.proceed();
-                shuffleSafely(chain.getThisObject(), pin, key, views, numbers, digit);
-                return result;
-            });
-            hooks.install(appear, chain -> {
-                // New order before the entry animation, never during digit entry.
-                shuffleSafely(chain.getThisObject(), pin, key, views, numbers, digit);
-                return chain.proceed();
-            });
-            hooks.deoptimizeReported(inflate);
-            hooks.deoptimizeReported(appear);
-            hooks.info("lockscreen PIN: layout hooks ready; credential verification unchanged");
+            for (Class<?> pin : pins) hookPinView(pin, pins, key, digit);
         } catch (Throwable failure) {
-            hooks.error("lockscreen PIN unavailable; original keypad retained", failure);
+            hooks.info("lockscreen PIN unavailable (" + failure.getMessage() + "); original keypad retained");
         }
     }
 
-    private void shuffleSafely(Object self, Class<?> pin, Class<?> key, Field views, Field numbers, Field digit) {
-        if (!Features.enabled(Features.LOCKSCREEN_PIN_SCRAMBLE) || self == null || !pin.isInstance(self)) return;
+    private void hookPinView(Class<?> pin, List<Class<?>> pins, Class<?> key, Field digit) {
+        try {
+            Field views = optionalField(pin, "mViews", View[][].class);
+            Field numbers = optionalField(pin, "mNumViews", View[][].class);
+            Method inflate = findLifecycleMethod(pin, "onFinishInflate");
+            hooks.install(inflate, chain -> {
+                Object result = chain.proceed();
+                if (ownerOf(chain.getThisObject(), pins) == pin) {
+                    shuffleSafely(chain.getThisObject(), key, views, numbers, digit);
+                }
+                return result;
+            });
+            hooks.deoptimizeReported(inflate);
+
+            try {
+                Method appear = findLifecycleMethod(pin, "startAppearAnimation");
+                if (appear != null) {
+                    hooks.install(appear, chain -> {
+                        // New order before the entry animation, never during digit entry.
+                        if (ownerOf(chain.getThisObject(), pins) == pin) {
+                            shuffleSafely(chain.getThisObject(), key, views, numbers, digit);
+                        }
+                        return chain.proceed();
+                    });
+                    hooks.deoptimizeReported(appear);
+                }
+            } catch (Throwable appearFailure) {
+                hooks.info("lockscreen PIN: startAppearAnimation hook skipped (" + appearFailure.getMessage() + ")");
+            }
+
+            hooks.info("lockscreen PIN: layout hooks ready (" + pin.getName() + "); credential verification unchanged");
+        } catch (Throwable failure) {
+            hooks.info("lockscreen PIN: " + pin.getName() + " unavailable (" + failure.getMessage() + "); original keypad retained");
+        }
+    }
+
+    /** The first listed class {@code view} belongs to, so a view that is both is shuffled once. */
+    static Class<?> ownerOf(Object view, List<Class<?>> pins) {
+        for (Class<?> pin : pins) if (pin.isInstance(view)) return pin;
+        return null;
+    }
+
+    static Class<?> loadViewClass(ClassLoader loader, String className) {
+        if (loader == null || className == null || className.isEmpty()) return null;
+        try {
+            Class<?> cls = loader.loadClass(className);
+            return View.class.isAssignableFrom(cls) ? cls : null;
+        } catch (Throwable absent) {
+            return null;
+        }
+    }
+
+    static List<Class<?>> resolvePinViewClasses(ClassLoader loader, String... candidateNames) {
+        List<Class<?>> found = new ArrayList<>();
+        if (loader == null || candidateNames == null) return found;
+        for (String name : candidateNames) {
+            Class<?> cls = loadViewClass(loader, name);
+            if (cls != null && findLifecycleMethod(cls, "onFinishInflate") != null) found.add(cls);
+        }
+        return found;
+    }
+
+    static Method findLifecycleMethod(Class<?> owner, String name) {
+        for (Class<?> cur = owner; cur != null && cur != View.class && cur != Object.class; cur = cur.getSuperclass()) {
+            try {
+                Method m = cur.getDeclaredMethod(name);
+                if (m.getReturnType() == void.class && !Modifier.isStatic(m.getModifiers())) {
+                    return m;
+                }
+            } catch (NoSuchMethodException ignored) { }
+        }
+        return null;
+    }
+
+    private void shuffleSafely(Object self, Class<?> key, Field views, Field numbers, Field digit) {
+        if (!Features.enabled(Features.LOCKSCREEN_PIN_SCRAMBLE)) return;
         try {
             View[][] viewMatrix = views == null ? null : (View[][]) views.get(self);
             View[][] numberMatrix = numbers == null ? null : (View[][]) numbers.get(self);
@@ -68,15 +132,6 @@ final class LockscreenPinHooks {
                 hooks.info(changed ? "lockscreen PIN: digit views shuffled" : "lockscreen PIN: unsupported layout; original keypad retained");
             }
         } catch (Throwable failure) { hooks.error("lockscreen PIN layout; original order restored where possible", failure); }
-    }
-
-    private static Field field(Class<?> owner, String name, Class<?> type) throws NoSuchFieldException {
-        Field field = owner.getDeclaredField(name);
-        if (field.getType() != type || Modifier.isStatic(field.getModifiers())) {
-            throw new IllegalStateException("Unknown PIN field: " + name);
-        }
-        field.setAccessible(true);
-        return field;
     }
 
     private static Field optionalField(Class<?> owner, String name, Class<?> type) {

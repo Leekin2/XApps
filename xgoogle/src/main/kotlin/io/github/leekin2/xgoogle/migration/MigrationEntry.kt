@@ -65,6 +65,12 @@ object MigrationEntry {
             }
             return
         }
+        if (packageName in HomeDoubleTapHooks.PACKAGES) {
+            if (LspConfig.isEnabled(FeaturePolicy.NAVIGATION)) {
+                runHook("HomeDoubleTapHooks.install") { HomeDoubleTapHooks.install(loader) }
+            }
+            return
+        }
         if (packageName == "com.google.android.apps.walletnfcrel") {
             val app = AssistantRuntime.currentApplication()
             if (!WalletPowerHooks.isPackageManagerReady(app) || LspConfig.isEnabled(app, FeaturePolicy.WALLET)) {
@@ -181,6 +187,9 @@ object MigrationEntry {
         // Quick Share works only with the GMS restriction removed; its downloads link is fixed with it.
         if (LspConfig.isEnabled(FeaturePolicy.GMS)) {
             runHook("QuickShareTileHooks.hookSystem") { QuickShareTileHooks.hookSystem(loader) }
+        }
+        if (LspConfig.isEnabled(FeaturePolicy.LIVE_CAPTION)) {
+            runHook("LiveCaptionHooks") { LiveCaptionHooks.install(loader) }
         }
     }
 

@@ -13,15 +13,20 @@ import org.luckypray.dexkit.query.matchers.MethodMatcher;
  * collection packages to Xiaomi's servers. This turns those upload paths into safe no-ops.
  *
  * Ported from HyperCeiler (AGPL-3.0) rule guardprovider/DisableUploadAppListNew, rewritten against
- * this module's hook API and split across HyperOS 4.1's separated HTTP/manager classes. See NOTICE.
+ * this module's hook API across HyperOS 4's MiEngineNG automatic-update path, HyperOS 4.1's
+ * separated HTTP/manager classes, and EEA/Global ReportStore. See NOTICE.
  */
 final class GuardHooks {
     static final String UPLOAD_HTTP_ANCHOR = "https://flash.sec.miui.com/detect/app";
     static final String UPLOAD_MGR_TAG = "AntiDefraudAppManager";
     static final String UPLOAD_MGR_ERR = "getAllUnSystemAppsStatus error, ";
+    static final String MI_ENGINE_NG = "com.miui.guardprovider.engine.mi.MiEngineNG";
+    static final String UPDATE_ALL_DETECT_APPS_ERR = "updateAllDetectApps error";
     static final String REPORT_STORE_TAG = "ReportStore";
     static final String REPORT_STORE_PERSIST_ERR = "Failed to persist report";
     static final String REPORT_STORE_UPLOAD_ERR = ": unexpected upload error, drop";
+    static final String ROOT_MANAGER_ANCHOR = "root manager found: ";
+    static final String ROOT_LEGACY_ANCHOR = "/system/bin/";
     private static final String COLLECT_PACKAGES_ACTION = "com.miui.guardprovider.action.impl.CollectPackagesAction";
 
     private final Hooks hooks;
@@ -30,28 +35,177 @@ final class GuardHooks {
     GuardHooks(Hooks hooks, ClassLoader loader) { this.hooks = hooks; this.loader = loader; }
 
     void install(String apkPath, String dataDir) {
-        if (!Features.enabled(Features.APPLIST_UPLOAD_OFF)) return;
+        boolean blockUpload = Features.enabled(Features.APPLIST_UPLOAD_OFF);
+        boolean blockRootCheck = Features.enabled(Features.ROOT_CHECK_OFF);
+        if (!blockUpload && !blockRootCheck) return;
         try (DexTargets targets = new DexTargets(loader, apkPath, dataDir)) {
+            if (blockUpload) {
+                installAppListUploadOff(targets);
+            }
+            if (blockRootCheck) {
+                installRootCheckOff(targets);
+            }
+        } catch (Throwable failure) {
+            hooks.error("guard provider hooks unavailable; stock behaviour kept", failure);
+        }
+    }
+
+    private void installAppListUploadOff(DexTargets targets) {
+        try {
             Set<Method> uploadMethods = new LinkedHashSet<>();
             // Primary (CN): HTTP upload method using the detect/app endpoint (e.g. on1.d in 3.1.11).
-            uploadMethods.addAll(targets.usingStrings("guard_upload_http_v2", "java.lang.String", UPLOAD_HTTP_ANCHOR));
+            try {
+                uploadMethods.addAll(targets.usingStrings("guard_upload_http_v2", "java.lang.String", UPLOAD_HTTP_ANCHOR));
+            } catch (Throwable ignored) { }
             // Complementary (CN): AntiDefraudAppManager app-list collection helper.
-            uploadMethods.addAll(targets.usingStrings("guard_upload_mgr_v2", "java.lang.String", UPLOAD_MGR_TAG, UPLOAD_MGR_ERR));
+            try {
+                uploadMethods.addAll(targets.usingStrings("guard_upload_mgr_v2", "java.lang.String", UPLOAD_MGR_TAG, UPLOAD_MGR_ERR));
+            } catch (Throwable ignored) { }
+            int uploadBlocked = 0;
             for (Method method : uploadMethods) {
-                Object value = defaultValue(method.getReturnType());
-                hooks.constant(method, value);
+                if (method == null) continue;
+                try {
+                    Object value = defaultValue(method.getReturnType());
+                    hooks.constant(method, value);
+                    uploadBlocked++;
+                } catch (Throwable ignored) { }
             }
+            // HyperOS 4 CN: MiEngineNG automatic app-list update scoped via ThreadLocal so user-initiated scans still work.
+            int autoUpdateBlocked = blockAutoUpdateUpload(targets);
             // Fallback (EEA/Global): GuardProvider Global uses ReportStore for persist + coroutine upload.
-            int reportBlocked = uploadMethods.isEmpty() ? blockGlobalReportStore(targets) : 0;
+            int reportBlocked = (uploadBlocked == 0 && autoUpdateBlocked == 0) ? blockGlobalReportStore(targets) : 0;
             int collectBlocked = blockCollectPackagesAction();
-            if (uploadMethods.isEmpty() && reportBlocked == 0 && collectBlocked == 0) {
+            if (uploadBlocked == 0 && autoUpdateBlocked == 0 && reportBlocked == 0 && collectBlocked == 0) {
                 hooks.info("app list upload target absent on this build; stock behaviour kept");
                 return;
             }
-            hooks.info("app list upload off ready (upload=" + uploadMethods.size()
+            hooks.info("app list upload off ready (upload=" + uploadBlocked
+                    + ", autoUpdate=" + autoUpdateBlocked
                     + ", report=" + reportBlocked + ", collect=" + collectBlocked + ")");
         } catch (Throwable failure) {
             hooks.error("app list upload hook unavailable; stock behaviour kept", failure);
+        }
+    }
+
+    private void installRootCheckOff(DexTargets targets) {
+        try {
+            List<Method> managerMatches = List.of();
+            try {
+                managerMatches = targets.usingStrings("guard_root_manager_v1", "boolean", ROOT_MANAGER_ANCHOR);
+            } catch (Throwable ignored) { }
+            List<Method> legacyMatches = List.of();
+            if (selectUniqueMethod(managerMatches) == null) {
+                try {
+                    legacyMatches = targets.usingStrings("guard_root_legacy_v1", "boolean", ROOT_LEGACY_ANCHOR);
+                } catch (Throwable ignored) { }
+            }
+            List<Method> selected = selectGuardRootCheckMethods(managerMatches, legacyMatches);
+            if (selected.isEmpty()) {
+                hooks.info("guard root check targets absent on this build; stock behaviour kept");
+                return;
+            }
+            int hooked = 0;
+            for (Method method : selected) {
+                try {
+                    hooks.constant(method, false);
+                    hooked++;
+                } catch (Throwable ignored) { }
+            }
+            if (hooked == 0) {
+                hooks.info("guard root check targets could not be hooked; stock behaviour kept");
+            } else {
+                hooks.info("guard root check off ready (hooks=" + hooked + ")");
+            }
+        } catch (Throwable failure) {
+            hooks.info("guard root check off skipped: " + failure.getMessage());
+        }
+    }
+
+    static List<Method> selectGuardRootCheckMethods(List<Method> managerMatches, List<Method> legacyMatches) {
+        Method uniqueManager = selectUniqueMethod(managerMatches);
+        if (uniqueManager != null) return List.of(uniqueManager);
+        if (legacyMatches == null || legacyMatches.isEmpty()) return List.of();
+        List<Method> result = new java.util.ArrayList<>();
+        for (Method method : legacyMatches) {
+            if (method != null) result.add(method);
+        }
+        return result;
+    }
+
+    static MethodMatcher os4UpdateAppListMatcher() {
+        return MethodMatcher.create()
+                .usingStrings(List.of(UPLOAD_MGR_TAG, UPDATE_ALL_DETECT_APPS_ERR))
+                .addCaller(MethodMatcher.create().declaredClass(MI_ENGINE_NG))
+                .paramTypes("android.content.Context")
+                .returnType("void");
+    }
+
+    static MethodMatcher os4AutoUpdateMatcher(Method updateMethod) {
+        return MethodMatcher.create()
+                .declaredClass(MI_ENGINE_NG)
+                .addInvoke(MethodMatcher.create()
+                        .declaredClass(updateMethod.getDeclaringClass().getName())
+                        .name(updateMethod.getName())
+                        .paramTypes("android.content.Context")
+                        .returnType("void"))
+                .paramCount(1)
+                .returnType("void");
+    }
+
+    static Method selectUniqueMethod(List<Method> methods) {
+        return methods != null && methods.size() == 1 ? methods.get(0) : null;
+    }
+
+    /** Thread-local scope guarding HyperOS 4's shared update method during MiEngineNG auto-updates. */
+    static final class AutoUpdateScope {
+        private final ThreadLocal<Boolean> active = new ThreadLocal<>();
+
+        boolean enter() {
+            if (Boolean.TRUE.equals(active.get())) return false;
+            active.set(Boolean.TRUE);
+            return true;
+        }
+
+        void exit() {
+            active.remove();
+        }
+
+        boolean shouldSuppress(boolean featureEnabled) {
+            return featureEnabled && Boolean.TRUE.equals(active.get());
+        }
+    }
+
+    private int blockAutoUpdateUpload(DexTargets targets) {
+        try {
+            Method updateMethod = selectUniqueMethod(targets.matching(
+                    "guard_upload_os4_update_v1", GuardHooks::os4UpdateAppListMatcher));
+            if (updateMethod == null) {
+                hooks.info("MiEngineNG automatic app-list upload absent on this build; skipped");
+                return 0;
+            }
+            Method autoUpdateMethod = selectUniqueMethod(targets.matching(
+                    "guard_upload_os4_auto_v1", () -> os4AutoUpdateMatcher(updateMethod)));
+            if (autoUpdateMethod == null) {
+                hooks.info("MiEngineNG automatic update trigger absent on this build; skipped");
+                return 0;
+            }
+            AutoUpdateScope scope = new AutoUpdateScope();
+            hooks.install(updateMethod, chain ->
+                    scope.shouldSuppress(Features.enabled(Features.APPLIST_UPLOAD_OFF)) ? null : chain.proceed());
+            hooks.install(autoUpdateMethod, chain -> {
+                if (!Features.enabled(Features.APPLIST_UPLOAD_OFF) || !scope.enter()) {
+                    return chain.proceed();
+                }
+                try {
+                    return chain.proceed();
+                } finally {
+                    scope.exit();
+                }
+            });
+            return 1;
+        } catch (Throwable failure) {
+            hooks.info("MiEngineNG automatic app-list upload skipped: " + failure.getMessage());
+            return 0;
         }
     }
 

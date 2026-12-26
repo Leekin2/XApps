@@ -3,5 +3,3 @@ ro.opa.eligible_device=true
 # Official EEA Global Lens OEM camera and gallery integration targets.
 ro.com.google.lens.oem_camera_package=com.android.camera
 ro.com.google.lens.oem_image_package=com.miui.gallery
-# Official EEA Global Find My Device Network (Offline Finding) Bluetooth beacon support.
-persist.bluetooth.finder.supported=true

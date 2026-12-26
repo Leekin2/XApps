@@ -51,6 +51,7 @@ public final class CompanionInstaller {
         return state;
     }
     private static final String GOOGLE_MOUNT_OFF = "/data/adb/xapps_google_mount_off";
+    private static final String LIVE_CAPTION_MARKER = "/data/adb/xapps_live_caption";
     private static final String GOOGLE_MOUNT_AVAILABLE = """
             d=%s
             mount_available() {
@@ -80,6 +81,35 @@ public final class CompanionInstaller {
     public static void setGoogleMountEnabled(boolean enabled) throws Exception {
         run(GOOGLE_MOUNT_AVAILABLE + "mount_available || exit 1\n"
                 + (enabled ? "rm -f " : "touch ") + GOOGLE_MOUNT_OFF, 20);
+    }
+
+    /** Creates or removes the opt-in marker read by systemize-caption.sh during module install. */
+    public static void setLiveCaption(boolean enabled) throws Exception {
+        if (enabled) {
+            run("[ ! -L " + LIVE_CAPTION_MARKER + " ] || rm -f " + LIVE_CAPTION_MARKER + "; "
+                    + "tmp=" + LIVE_CAPTION_MARKER + ".$$.tmp; "
+                    + "printf '1\\n' > \"$tmp\" && chmod 0600 \"$tmp\" && mv -f \"$tmp\" " + LIVE_CAPTION_MARKER
+                    + " || { rm -f \"$tmp\"; exit 1; }", 20);
+        } else {
+            run("rm -f " + LIVE_CAPTION_MARKER, 20);
+        }
+    }
+
+    /**
+     * Whether the last module install left Live Caption ready: both copies staged, or a ROM that has
+     * its own. The installer itself succeeds without them, so this has to be asked separately.
+     */
+    public static boolean liveCaptionPrepared() throws Exception {
+        return isLiveCaptionPrepared(run("for d in " + UPDATE_DIR + " " + DIR + "; do "
+                + "[ -f \"$d/module.prop\" ] || continue; "
+                + "cat \"$d/caption-state\" 2>/dev/null; break; done", 20));
+    }
+
+    static boolean isLiveCaptionPrepared(String output) {
+        if (output == null) return false;
+        String text = output.trim();
+        String state = text.substring(text.lastIndexOf('\n') + 1).trim();
+        return "ok".equals(state) || "stock".equals(state);
     }
 
     /** versionCode of the companion module packed into the APK. */
@@ -113,7 +143,7 @@ public final class CompanionInstaller {
             run("if [ -x /data/adb/ksu/bin/ksud ]; then /data/adb/ksu/bin/ksud module install "+quoted+"; "
                     +"elif [ -x /data/adb/ksud ]; then /data/adb/ksud module install "+quoted+"; "
                     +"elif [ -x /data/adb/apd ]; then /data/adb/apd module install "+quoted+"; "
-                    +"else magisk --install-module "+quoted+"; fi",120);
+                    +"else magisk --install-module "+quoted+"; fi",240);
         } finally {
             try { Files.deleteIfExists(zip); } catch (java.io.IOException ignored) { }
         }
@@ -206,7 +236,9 @@ public final class CompanionInstaller {
                 + "st=$(cat " + DIR + "/audio-state 2>/dev/null); "
                 + "dump=$(dumpsys -t 5 soundtrigger_middleware 2>/dev/null); "
                 + "real_sthal=0; "
-                + "if printf '%s\\n' \"$dump\" | grep -E 'supportedModelArch[[:space:]]*[:=][[:space:]]*[^[:space:],]+' | grep -Eviq '12345678-1234-1234-1234-123456789012|injection|supportedModelArch[[:space:]]*[:=][[:space:]]*(null|none|\"\"|\\x27\\x27)([[:space:],]|$)'; then real_sthal=1; fi; "
+                // Same test as check_sthal_status in boot-completed.sh. No \x escapes: Android's grep rejects
+                // the whole pattern, which made every phone look like it still needed a reboot.
+                + "if printf '%s\\n' \"$dump\" | grep -E 'supportedModelArch[[:space:]]*[:=][[:space:]]*[^[:space:],}]+' | grep -Eviq '12345678-1234-1234-1234-123456789012|injection|supportedModelArch[[:space:]]*[:=][[:space:]]*(null|none|\"\")([[:space:],}]|$)'; then real_sthal=1; fi; "
                 + "ok=0; mtk_riscv=0; "
                 + "case \"$st\" in prepared:*|already-enabled) "
                 + "  if { [ \"$adsp\" = 0 ] || [ \"$adsp\" = 1 ]; } && [ \"$real_sthal\" = 1 ]; then ok=1; fi ;; "

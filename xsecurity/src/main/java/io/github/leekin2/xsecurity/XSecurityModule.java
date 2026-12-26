@@ -70,6 +70,7 @@ public final class XSecurityModule extends XposedModule {
             runIsolated("ClockSecondsHooks", () -> new ClockSecondsHooks(hooks, loader).install());
             runIsolated("ImsIconHooks", () -> new ImsIconHooks(hooks, loader).install());
             runIsolated("FlagshipAppHooks.installSystemUi", () -> new FlagshipAppHooks(hooks, loader).installSystemUi());
+            runIsolated("RecorderScreenHider", () -> new RecorderScreenHider(hooks, loader).install());
         } else if (PHONE.equals(name) && (process == null || process.equals(PHONE))) {
             runIsolated("PhoneHooks", () -> new PhoneHooks(hooks, loader).install());
         } else if ("com.miui.securityadd".equals(name) && (process == null || process.equals(name))
@@ -87,6 +88,8 @@ public final class XSecurityModule extends XposedModule {
             runIsolated("ScreenshotHooks", () -> new ScreenshotHooks(hooks, loader).install());
         } else if ("com.miui.backup".equals(name) && (process == null || process.equals(name))) {
             runIsolated("BackupSearchHooks", () -> new BackupSearchHooks(hooks, loader).install());
+        } else if ("com.miui.screenrecorder".equals(name) && (process == null || process.equals(name))) {
+            runIsolated("RecorderHooks", () -> new RecorderHooks(hooks, loader).install(sourceDir, dataDir));
         } else if (Features.enabled(Features.ENHANCED_KEYBOARD)
                 && EnhancedKeyboardHooks.isCandidateIme(name)
                 && (process == null || process.equals(name))) {

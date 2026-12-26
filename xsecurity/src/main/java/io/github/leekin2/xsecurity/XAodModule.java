@@ -1,10 +1,11 @@
 package io.github.leekin2.xsecurity;
 
+import io.github.leekin2.xapps.common.PluginLoaders;
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface;
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -110,25 +111,42 @@ public final class XAodModule extends XposedModule {
         checkCachedPluginLoaders(systemUi);
         boolean hooked = false;
         try {
-            Class<?> factory = Class.forName("com.android.systemui.shared.plugins.PluginInstance$PluginFactory", false, systemUi);
-            Method create = factory.getDeclaredMethod("createClassLoader");
-            hooks.install(create, chain -> {
-                Object result = chain.proceed();
-                if (result instanceof ClassLoader) {
-                    tryInstallPluginLoader((ClassLoader) result, systemUi);
+            Class<?> factory = Class.forName(PluginLoaders.FACTORY, false, systemUi);
+            Method create = PluginLoaders.createClassLoader(factory);
+            if (create != null) {
+                hooks.install(create, chain -> {
+                    Object result = chain.proceed();
+                    if (result instanceof ClassLoader) {
+                        tryInstallPluginLoader((ClassLoader) result, systemUi);
+                    }
+                    return result;
+                });
+                // On Android 16/17 ART, final createClassLoader() can be inlined into createPlugin / createPluginContext.
+                deoptimizeByName(factory, "createPlugin", "createPluginContext");
+                hooked = true;
+                hooks.info("AOD plugin watch ready");
+            } else {
+                List<Method> users = PluginLoaders.users(factory);
+                if (users.isEmpty()) throw new NoSuchMethodException("createClassLoader");
+                for (Method user : users) {
+                    hooks.install(user, chain -> {
+                        ClassLoader made = PluginLoaders.ofFactory(chain.getThisObject());
+                        if (made != null) tryInstallPluginLoader(made, systemUi);
+                        return chain.proceed();
+                    });
                 }
-                return result;
-            });
-            // On Android 16/17 ART, final createClassLoader() can be inlined into createPlugin / createPluginContext.
-            deoptimizeByName(factory, "createPlugin", "createPluginContext");
-            hooked = true;
-            hooks.info("AOD plugin watch ready");
+                try {
+                    deoptimizeByName(Class.forName(PluginLoaders.INSTANCE, false, systemUi), "loadPlugin");
+                } catch (Throwable ignored) { }
+                hooked = true;
+                hooks.info("AOD plugin watch ready (HyperOS 2)");
+            }
         } catch (Throwable failure) {
             hooks.error("AOD plugin factory watch unavailable", failure);
         }
         // Secondary safety net: observe PluginInstance.loadPlugin() in case PluginFactory changes or was inlined.
         try {
-            Class<?> instance = Class.forName("com.android.systemui.shared.plugins.PluginInstance", false, systemUi);
+            Class<?> instance = Class.forName(PluginLoaders.INSTANCE, false, systemUi);
             Method load = instance.getDeclaredMethod("loadPlugin");
             hooks.install(load, chain -> {
                 Object result = chain.proceed();
@@ -146,12 +164,8 @@ public final class XAodModule extends XposedModule {
     }
 
     private void checkCachedPluginLoaders(ClassLoader systemUi) {
-        try {
-            Class<?> injector = Class.forName("com.miui.systemui.plugin.PluginInstanceInjector", false, systemUi);
-            Field mapField = injector.getDeclaredField("sClassLoaders");
-            mapField.setAccessible(true);
-            Object mapObj = mapField.get(null);
-            if (mapObj instanceof Map<?, ?> map) {
+        for (Map<?, ?> map : PluginLoaders.caches(systemUi)) {
+            try {
                 Object aodLoader = map.get(AOD);
                 if (aodLoader instanceof ClassLoader) {
                     tryInstallPluginLoader((ClassLoader) aodLoader, systemUi);
@@ -160,26 +174,13 @@ public final class XAodModule extends XposedModule {
                         if (v instanceof ClassLoader) tryInstallPluginLoader((ClassLoader) v, systemUi);
                     }
                 }
-            }
-        } catch (Throwable ignored) { }
+            } catch (Throwable ignored) { }
+        }
     }
 
     private void inspectPluginInstance(Object instance, ClassLoader systemUi) {
-        try {
-            Field dataField = instance.getClass().getDeclaredField("pluginData");
-            dataField.setAccessible(true);
-            Object data = dataField.get(instance);
-            if (data != null) {
-                Field ctxField = data.getClass().getDeclaredField("context");
-                ctxField.setAccessible(true);
-                Object ctx = ctxField.get(data);
-                if (ctx != null) {
-                    Method getCl = ctx.getClass().getMethod("getClassLoader");
-                    Object cl = getCl.invoke(ctx);
-                    if (cl instanceof ClassLoader) tryInstallPluginLoader((ClassLoader) cl, systemUi);
-                }
-            }
-        } catch (Throwable ignored) { }
+        ClassLoader cl = PluginLoaders.ofInstance(instance);
+        if (cl != null) tryInstallPluginLoader(cl, systemUi);
     }
 
     private void deoptimizeByName(Class<?> owner, String... names) {

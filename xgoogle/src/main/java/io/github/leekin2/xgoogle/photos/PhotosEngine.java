@@ -1201,7 +1201,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
     public static String f1050() throws Throwable {
         String str = !Objects.isNull(PhotosState.sfFmtKey) ? " AND fmt=?" : " ";
         String strF683 = f683(PhotosState.sfCamKey, " AND dedup_key IN (SELECT dk FROM sf_cam WHERE cam=?)");
-        String strF684 = f683(PhotosState.sfQ, " AND (filename LIKE ? ESCAPE '!' OR strftime('%Y-%m-%d',capture_timestamp/1000,'unixepoch') LIKE ? ESCAPE '!' OR dedup_key IN (SELECT dk FROM sf_alb WHERE ck IN (SELECT collection_media_key FROM collections WHERE title LIKE ? ESCAPE '!' UNION SELECT media_key FROM envelopes WHERE title LIKE ? ESCAPE '!')) OR dedup_key IN (SELECT dk FROM sf_cam WHERE cam LIKE ? ESCAPE '!'))");
+        String strF684 = f683(PhotosState.sfQ, " AND (filename LIKE ? ESCAPE '!' OR strftime('%Y-%m-%d',capture_timestamp/1000,'unixepoch') LIKE ? ESCAPE '!' OR dedup_key IN (SELECT dk FROM sf_alb WHERE ck IN (SELECT collection_media_key FROM collections WHERE COALESCE(NULLIF(title_text,''),title) LIKE ? ESCAPE '!' UNION SELECT media_key FROM envelopes WHERE title LIKE ? ESCAPE '!')) OR dedup_key IN (SELECT dk FROM sf_cam WHERE cam LIKE ? ESCAPE '!'))");
         String strF85 = f85(PhotosState.sfStor);
         String strF303 = f303(PhotosState.sfSize);
         String strF489 = f489(PhotosState.sfKind);
@@ -4202,7 +4202,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         String[] strArrF467 = f467(context, cursor, str, str2, r18);
         strArrF467[8] = String.valueOf(cursor.getLong(8));
         strArrF467[9] = String.valueOf(cursor.getLong(9));
-        int columnIndex = cursor.getColumnIndex("xgp_loc");
+        int columnIndex = cursor.getColumnIndex("ppe_loc");
         if (columnIndex >= 0) {
             strArrF467[10] = Objects.toString(cursor.getString(columnIndex), " ");
             return strArrF467;
@@ -4719,8 +4719,9 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
 
     public static void f1301() throws Throwable {
         if (PhotosState.reclaimActive) {
-            if (!Objects.isNull(PhotosState.autoStatusView)) {
-                ((TextView) PhotosState.autoStatusView.get()).setText(PhotosState.autoStatus);
+            Object statusView = f1416(PhotosState.autoStatusView);
+            if (!Objects.isNull(statusView)) {
+                ((TextView) statusView).setText(PhotosState.autoStatus);
             }
             f1422();
         }
@@ -4771,7 +4772,10 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
 
     public static void f1309() throws Throwable {
         if (PhotosState.reclaimActive) {
-            LinearLayout linearLayout = (LinearLayout) PhotosState.reclaimListView.get();
+            LinearLayout linearLayout = (LinearLayout) f1416(PhotosState.reclaimListView);
+            if (Objects.isNull(linearLayout)) {
+                return;
+            }
             LinearLayout linearLayout2 = linearLayout;
             linearLayout2.removeAllViews();
             Context context = linearLayout.getContext();
@@ -6271,7 +6275,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
             return f1317();
         }
         SQLiteDatabase sQLiteDatabaseOpenDatabase = SQLiteDatabase.openDatabase(PhotosRuntime.currentApplication().getDatabasePath("gphotos".concat(String.valueOf(f1496())).concat(".db")).getAbsolutePath(), (SQLiteDatabase.CursorFactory) f1317(), 1);
-        Cursor cursorRawQuery = sQLiteDatabaseOpenDatabase.rawQuery("SELECT c.collection_media_key,COALESCE(NULLIF(c.title_text,''),c.title,''),(SELECT r.remote_url FROM remote_media r WHERE r.remote_media_key=CAST(c.cover_item_media_key AS TEXT) LIMIT 1) FROM collections c WHERE c.type=1 AND c.is_hidden=0 AND c.is_soft_deleted=0 AND c.audience=1 AND c.collection_media_key NOT IN (SELECT media_key FROM envelopes WHERE media_key IS NOT NULL) ORDER BY c.last_activity_time_ms DESC", (String[]) f1317());
+        Cursor cursorRawQuery = sQLiteDatabaseOpenDatabase.rawQuery("SELECT c.collection_media_key,COALESCE(NULLIF(c.title_text,''),c.title,''),(SELECT r.remote_url FROM remote_media r WHERE r.remote_media_key=CAST(c.cover_item_media_key AS TEXT) LIMIT 1) FROM collections c WHERE c.type=1 AND c.is_hidden=0 AND c.is_soft_deleted=0 AND (c.audience=1 OR EXISTS(SELECT 1 FROM envelopes e WHERE e.media_key=c.associated_envelope_media_key AND (e.owner_actor_id=e.viewer_actor_id OR e.can_add_content=1))) AND c.collection_media_key NOT IN (SELECT media_key FROM envelopes WHERE media_key IS NOT NULL) ORDER BY c.last_activity_time_ms DESC", (String[]) f1317());
         ArrayList arrayList = new ArrayList();
         while (cursorRawQuery.moveToNext()) {
             arrayList.add(new String[]{Objects.toString(cursorRawQuery.getString(0), " "), Objects.toString(cursorRawQuery.getString(1), " "), Objects.toString(cursorRawQuery.getString(2), " ")});
@@ -6951,7 +6955,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
             String strF561;
             Application applicationCurrentApplication = PhotosRuntime.currentApplication();
             PackageInfo packageInfo = applicationCurrentApplication.getPackageManager().getPackageInfo("com.google.android.apps.photos", 0);
-            String strConcat = String.valueOf(packageInfo.getLongVersionCode()).concat("/").concat(String.valueOf(packageInfo.lastUpdateTime)).concat("/rules-734ffdac3ce2");
+            String strConcat = String.valueOf(packageInfo.getLongVersionCode()).concat("/").concat(String.valueOf(packageInfo.lastUpdateTime)).concat("/rules-4cc7eb7c9541");
             SharedPreferences sharedPreferences = applicationCurrentApplication.getSharedPreferences("xgoogle_photos_symbols", 0);
             long jElapsedRealtime = SystemClock.elapsedRealtime();
             HashMap map2 = new HashMap();
@@ -7378,7 +7382,11 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
 
     public static void f1483(JSONObject jSONObject) throws Throwable {
         f843(jSONObject);
-        if (f475() == 0) {
+        String missingSymbol = PhotosPolicy.missingReclaimSymbol(f1472());
+        if (!Objects.isNull(missingSymbol)) {
+            Log.w("XGooglePhotos", "Reclaim not started: this Google Photos version has no ".concat(missingSymbol));
+        }
+        if (f475() == 0 || !Objects.isNull(missingSymbol)) {
             PhotosState.autoError = true;
             PhotosState.autoStatus = f818();
             f1198();
@@ -7825,8 +7833,8 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
             if (r10 >= size) {
                 return r11;
             }
-            r10++;
             r1 = r11 + (((String) list.get(r10)).contains(new StringBuilder().appendCodePoint(9).toString().concat("2").concat(new StringBuilder().appendCodePoint(9).toString())) ? 1 : 0);
+            r10++;
         }
     }
 
@@ -8115,6 +8123,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
             if (!zIsNull && !zIsNull2 && j - j2 <= 60000) {
                 if (Long.bitCount(((Long) obj3).longValue() ^ ((Long) objF1317).longValue()) <= 8) {
                     arrayList3.add(obj2);
+                    continue;
                 }
             }
             if (!Objects.isNull(arrayList3) && arrayList3.size() >= 2) {
@@ -12855,7 +12864,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
                     methodDataListFindMethod = dexKitBridgeCreate.findMethod(FindMethod.create().matcher(MethodMatcher.create().returnType(name).paramCount(1).addUsingField(fieldDataListFindField.get(0).getDescriptor())));
                     if (methodDataListFindMethod.size() == 1) {
                         methodInstance = methodDataListFindMethod.get(0).getMethodInstance(applicationCurrentApplication.getClassLoader());
-                        if (Modifier.isStatic(methodInstance.getModifiers()) && methodInstance.getParameterTypes().length == 1) {
+                        if (!Modifier.isStatic(methodInstance.getModifiers()) && methodInstance.getParameterTypes().length == 1) {
                             ClassMatcher classMatcherCreate = ClassMatcher.create();
                             if (z) {
                                 classMatcherCreate.addInterface(name);
@@ -13649,7 +13658,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
                                 ((TextView) f1416(PhotosState.gPillT)).setText(str);
                                 textView = (TextView) f1416(PhotosState.gPillL);
                                 boolean zEquals = " ".equals(strArr[10]);
-                                if (r5 < 5 || zEquals) {
+                                if (r5 >= 5 || zEquals) {
                                     textView.setVisibility(8);
                                 } else {
                                     textView.setText(strArr[10]);
@@ -13711,7 +13720,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
                             ((TextView) f1416(PhotosState.gPillT)).setText(str);
                             textView = (TextView) f1416(PhotosState.gPillL);
                             boolean zEquals2 = " ".equals(strArr[10]);
-                            if (r5 < 5 || !(!zEquals2)) {
+                            if (r5 >= 5 || zEquals2) {
                                 textView.setVisibility(8);
                             } else {
                                 textView.setText(strArr[10]);
@@ -17875,7 +17884,12 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         Class<?> cls = Float.TYPE;
         Method method = Class.forName("android.media.MediaPlayer").getMethod("setVolume", cls, cls);
         Object objF1485 = f1485((!PhotosState.vMuted ? 1 : 0) * 1000);
-        method.invoke(mediaPlayer, objF1485, objF1485);
+        try {
+            method.invoke(mediaPlayer, objF1485, objF1485);
+        } catch (InvocationTargetException released) {
+            // VideoView frees its player when Photos leaves the screen. The next player takes the
+            // mute setting in onPrepared, which calls this again.
+        }
     }
 
     public static void f70(String str, String str2, String str3, String str4) throws Throwable {
@@ -18355,6 +18369,13 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
     public static void f724() throws Throwable {
         PhotosState.reclaimWatchBusy.set(false);
         if (PhotosState.reclaimActive) {
+            // Rotation, or the system closing the activity, removes the page without the back
+            // button: end the one-second watch then, instead of running it until Photos exits.
+            View pageList = (View) f1416(PhotosState.reclaimListView);
+            if (Objects.isNull(pageList) || !pageList.isAttachedToWindow()) {
+                f1454();
+                return;
+            }
             int r0 = PhotosState.reclaimAccountId;
             int r1 = PhotosState.reclaimEpoch;
             int r2 = PhotosState.reclaimWatchEpoch;
@@ -18500,8 +18521,9 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
             strArr[2] = cursorRawQuery.getString(2);
             strArr[3] = cursorRawQuery.getString(3);
             strArr[4] = cursorRawQuery.getString(4);
-            strArr[5] = cursorRawQuery.getString(5);
-            strArr[6] = cursorRawQuery.getString(6);
+            // Unknown size reads as 0: the Info page parses both, and null there closed Photos.
+            strArr[5] = String.valueOf(cursorRawQuery.getLong(5));
+            strArr[6] = String.valueOf(cursorRawQuery.getLong(6));
             strArr[7] = cursorRawQuery.getString(7);
             strArr[8] = cursorRawQuery.getString(8);
             strArr[9] = cursorRawQuery.getString(9);
@@ -19980,7 +20002,11 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         String str = PhotosState.iData[2];
         Intent intent = new Intent("android.intent.action.VIEW", Uri.parse("geo:0,0?q=".concat(str).concat(",").concat(PhotosState.iData[3])));
         intent.addFlags(268435456);
-        view.getContext().startActivity(intent);
+        try {
+            view.getContext().startActivity(intent);
+        } catch (android.content.ActivityNotFoundException noMapsApp) {
+            // No maps app on the phone: stay on the Info page instead of closing Photos.
+        }
     }
 
     public static Object f825(String str, int r45) throws Throwable {
@@ -20129,7 +20155,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
         batchFindClassUsingStringsCreate.addSearchGroup("pht", Arrays.asList(f1287("Attempt to trash remote media %s without dedup key^cannot move 0 medias to trash.", "^")), stringMatchType, false);
         batchFindClassUsingStringsCreate.addSearchGroup("tmi", Arrays.asList(f1287("SELECTIVE_BACKUP_PROMO_HALF_SHEET_ELIGIBILITY_PROVIDER^User has not seen any AB-off promo.", "^")), stringMatchType, false);
         batchFindClassUsingStringsCreate.addSearchGroup("tqv", Arrays.asList(f1287("Unknown policy^unknown id: ", "^")), stringMatchType, false);
-        batchFindClassUsingStringsCreate.addSearchGroup("trc", Arrays.asList(f1287("CANCELLED_BY_OPTIMISTIC_ACTION^ACCOUNT_STORAGE_FULL", "^")), stringMatchType, false);
+        batchFindClassUsingStringsCreate.addSearchGroup("trc", Arrays.asList(f1287("NOT_CANCELLED^CANCELLED_BY_OPTIMISTIC_ACTION^ACCOUNT_STORAGE_FULL", "^")), stringMatchType, false);
         batchFindClassUsingStringsCreate.addSearchGroup("tvo", Arrays.asList(f1287("ItemUploadDbProcMgr", "^")), stringMatchType, false);
         batchFindClassUsingStringsCreate.addSearchGroup("uxc", Arrays.asList(f1287("NeedsUpload(error=", "^")), stringMatchType, false);
         batchFindClassUsingStringsCreate.addSearchGroup("uxe", Arrays.asList(f1287("PermanentlyFailedProcessing", "^")), stringMatchType, false);
@@ -20531,7 +20557,11 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
                     }
                 }
             }
-            Context context = ((TextView) PhotosState.reclaimSummaryView.get()).getContext();
+            TextView summaryView = (TextView) f1416(PhotosState.reclaimSummaryView);
+            if (Objects.isNull(summaryView)) {
+                return;
+            }
+            Context context = summaryView.getContext();
             String fileSize = Formatter.formatFileSize(context, j);
             String fileSize2 = Formatter.formatFileSize(context, jAddExact);
             String strF228 = f228();
@@ -20563,7 +20593,7 @@ public final class PhotosEngine implements Runnable, DialogInterface.OnClickList
             String strF478 = f478();
             StringBuilder sb6 = new StringBuilder();
             sb6.appendCodePoint(10);
-            ((TextView) PhotosState.reclaimSummaryView.get()).setText(strF228.concat(strValueOf).concat(string).concat(strValueOf2).concat(string2).concat(fileSize).concat(string3).concat(strValueOf3).concat(string4).concat(fileSize2).concat(string5).concat(strF478).concat(sb6.toString()).concat(PhotosState.reclaimStatus));
+            summaryView.setText(strF228.concat(strValueOf).concat(string).concat(strValueOf2).concat(string2).concat(fileSize).concat(string3).concat(strValueOf3).concat(string4).concat(fileSize2).concat(string5).concat(strF478).concat(sb6.toString()).concat(PhotosState.reclaimStatus));
             f1422();
             f1011(r14, fileSize2);
             f1567(r11, fileSize, r14, fileSize2);

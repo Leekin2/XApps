@@ -25,6 +25,7 @@ import android.media.ImageReader;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.util.Range;
 import android.view.Display;
@@ -69,7 +70,25 @@ final class AntiPeepHooks {
     private static final int FEAT_LEN = FEAT_DIM * FEAT_DIM;
     private static final int MAX_POSES = 3;
     private static final long POLL_INTERVAL_MS = 1200L;
+    private static final long[] CAMERA_RETRY_DELAYS_MS = {2_000L, 5_000L, 15_000L, 60_000L};
+    private static final long CAMERA_STABLE_AFTER_MS = 10_000L;
+    private static final Object RETRY_LOCK = new Object();
     private static volatile Handler mainHandler;
+
+    /**
+     * Returns backoff delay (ms) for consecutive camera failure #consecutiveFailures (1-based),
+     * or -1 when retries are exhausted (5th consecutive failure).
+     */
+    static long cameraRetryDelayMs(int consecutiveFailures) {
+        if (consecutiveFailures <= 0) return 0L;
+        if (consecutiveFailures > CAMERA_RETRY_DELAYS_MS.length) return -1L;
+        return CAMERA_RETRY_DELAYS_MS[consecutiveFailures - 1];
+    }
+
+    /** One frame proves little: a camera that breaks right after it would be reopened forever. */
+    static boolean cameraProvedStable(long nowElapsedMs, long sessionStartedMs) {
+        return nowElapsedMs - sessionStartedMs >= CAMERA_STABLE_AFTER_MS;
+    }
 
     private static Handler mainHandler() {
         Handler h = mainHandler;
@@ -99,6 +118,11 @@ final class AntiPeepHooks {
     private static CaptureRequest singleCaptureReq;
     private static int warmupRemaining;
     private static Runnable pollRunnable;
+    private static Runnable retryOpenRunnable;
+    private static volatile int cameraFailureCount;
+    private static volatile long cameraRetryNotBeforeMs;
+    private static volatile boolean cameraRetryExhausted;
+    private static volatile long cameraSessionStartedMs;
     private static String frontCamId;
     private static int sensorOrientation = 270;
     private static Range<Integer> lowFpsRange;
@@ -511,6 +535,7 @@ final class AntiPeepHooks {
         screenOff = false;
         cameraBusyExternal = false;
         strangerStreak = 0;
+        resetCameraRetryState();
 
         ensureCamThread();
 
@@ -523,9 +548,11 @@ final class AntiPeepHooks {
                     if (intent == null) return;
                     if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
                         screenOff = true;
+                        cancelRetryOpen();
                         closeCameraAsync();
                     } else if (Intent.ACTION_USER_PRESENT.equals(intent.getAction())) {
                         screenOff = false;
+                        resetCameraRetryState();
                         Context app = c != null ? c.getApplicationContext() : currentApp();
                         if (active && !cameraBusyExternal && app != null) openCameraAsync(app);
                     }
@@ -558,7 +585,14 @@ final class AntiPeepHooks {
                 @Override public void onCameraAvailable(String cameraId) {
                     if (cameraId.equals(frontCamId)) {
                         cameraBusyExternal = false;
-                        if (active && !screenOff && camDevice == null && !openingCamera) openCameraAsync(ctx);
+                        if (active && !screenOff && camDevice == null && !openingCamera && !cameraRetryExhausted) {
+                            long remaining = cameraRetryNotBeforeMs - SystemClock.elapsedRealtime();
+                            if (remaining > 0L) {
+                                scheduleRetryOpen(ctx, remaining);
+                            } else {
+                                openCameraAsync(ctx);
+                            }
+                        }
                     }
                 }
             };
@@ -574,6 +608,7 @@ final class AntiPeepHooks {
         active = false;
         activeAonManager = null;
         strangerStreak = 0;
+        cancelRetryOpen();
         closeCameraAsync();
         Context ctx = registeredCtx != null ? registeredCtx : currentApp();
         if (ctx != null && availCallback != null) {
@@ -619,12 +654,68 @@ final class AntiPeepHooks {
         return best;
     }
 
+    private static void resetCameraRetryState() {
+        cameraFailureCount = 0;
+        cameraRetryNotBeforeMs = 0L;
+        cameraRetryExhausted = false;
+        cancelRetryOpen();
+    }
+
+    private static void cancelRetryOpen() {
+        Handler h = camHandler;
+        synchronized (RETRY_LOCK) {
+            if (h != null && retryOpenRunnable != null) h.removeCallbacks(retryOpenRunnable);
+            retryOpenRunnable = null;
+        }
+    }
+
+    private static void scheduleRetryOpen(Context ctx, long delayMs) {
+        Handler h = camHandler;
+        if (h == null || ctx == null || !active || screenOff || cameraRetryExhausted) return;
+        Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        synchronized (RETRY_LOCK) {
+            if (!active || screenOff || cameraRetryExhausted) return;
+            if (retryOpenRunnable != null) h.removeCallbacks(retryOpenRunnable);
+            Runnable task = new Runnable() {
+                @Override public void run() {
+                    synchronized (RETRY_LOCK) {
+                        if (retryOpenRunnable != this) return;
+                        retryOpenRunnable = null;
+                    }
+                    openCameraAsync(app);
+                }
+            };
+            retryOpenRunnable = task;
+            h.postDelayed(task, Math.max(0L, delayMs));
+        }
+    }
+
+    private static void onCameraError(Context ctx) {
+        closeCameraInternal();
+        if (!active || screenOff) return;
+        int failures = ++cameraFailureCount;
+        long delayMs = cameraRetryDelayMs(failures);
+        if (delayMs < 0L) {
+            cameraRetryExhausted = true;
+            cancelRetryOpen();
+            Log.w(TAG, "front camera failed " + failures + " times; stopping retries until unlock");
+            return;
+        }
+        cameraRetryNotBeforeMs = SystemClock.elapsedRealtime() + delayMs;
+        scheduleRetryOpen(ctx, delayMs);
+    }
+
     private static void openCameraAsync(Context ctx) {
         Handler h = camHandler;
         if (h == null || ctx == null) return;
         h.post(() -> {
             if (!active || screenOff || camDevice != null || openingCamera
-                    || frontCamId == null || cameraBusyExternal) return;
+                    || frontCamId == null || cameraBusyExternal || cameraRetryExhausted) return;
+            long remaining = cameraRetryNotBeforeMs - SystemClock.elapsedRealtime();
+            if (remaining > 0L) {
+                scheduleRetryOpen(ctx, remaining);
+                return;
+            }
             try {
                 CameraManager cm = ctx.getSystemService(CameraManager.class);
                 if (cm == null) return;
@@ -643,6 +734,10 @@ final class AntiPeepHooks {
                         int rot = computeFrontCameraRotation(sensorOrientation, currentDisplayRotation(ctx));
                         Bitmap bmp = yuvToRgb565(img, rot, true);
                         if (bmp != null) {
+                            if (cameraFailureCount != 0
+                                    && cameraProvedStable(SystemClock.elapsedRealtime(), cameraSessionStartedMs)) {
+                                cameraFailureCount = 0;
+                            }
                             try {
                                 analyzeFrame(bmp);
                             } finally {
@@ -684,16 +779,17 @@ final class AntiPeepHooks {
                                         return;
                                     }
                                     camSession = session;
+                                    cameraSessionStartedMs = SystemClock.elapsedRealtime();
                                     warmupRemaining = 1;
-                                    startPeriodicCapture();
+                                    startPeriodicCapture(ctx);
                                 }
                                 @Override public void onConfigureFailed(CameraCaptureSession session) {
                                     try { session.close(); } catch (Throwable ignored) { }
-                                    closeCameraInternal();
+                                    onCameraError(ctx);
                                 }
                             }, h);
                         } catch (Throwable t) {
-                            closeCameraInternal();
+                            onCameraError(ctx);
                         }
                     }
                     @Override public void onDisconnected(CameraDevice camera) {
@@ -709,18 +805,18 @@ final class AntiPeepHooks {
                         if (camDevice != camera) {
                             try { camera.close(); } catch (Throwable ignored) { }
                         }
-                        closeCameraInternal();
+                        onCameraError(ctx);
                     }
                 }, h);
             } catch (Throwable t) {
                 openingCamera = false;
                 Log.w(TAG, "front camera open failed: " + t.getMessage());
-                closeCameraInternal();
+                onCameraError(ctx);
             }
         });
     }
 
-    private static void startPeriodicCapture() {
+    private static void startPeriodicCapture(Context ctx) {
         Handler h = camHandler;
         if (h == null) return;
         if (pollRunnable != null) h.removeCallbacks(pollRunnable);
@@ -730,7 +826,7 @@ final class AntiPeepHooks {
                 try {
                     camSession.capture(singleCaptureReq, null, h);
                 } catch (Throwable ignored) {
-                    closeCameraInternal();
+                    onCameraError(ctx);
                     return;
                 }
                 long delay = warmupRemaining > 0 ? 180L : POLL_INTERVAL_MS;

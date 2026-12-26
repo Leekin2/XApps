@@ -61,15 +61,20 @@ if [ "$(cat /sys/class/power_supply/battery/status 2>/dev/null | tr -d '\r\n[:sp
         { printf '0' 2>/dev/null > /sys/class/Charging_Adapter/pd_adapter/usbpd_verifed; } 2>/dev/null || true
 fi
 
-# Unmount any live bind-mounted GPP lists or ODM audio configs and remove module state/cache files immediately.
+# Unmount any live bind-mounted GPP lists or audio configs and remove module state/cache files immediately.
 for target in /product/etc/displayconfig/gpp_app_list /system_ext/etc/gpp_app_list \
-              /odm/etc/resourcemanager*.xml /odm/etc/audio/resourcemanager*.xml /odm/etc/audio/*/resourcemanager*.xml; do
+              /odm/etc/resourcemanager*.xml /odm/etc/audio/resourcemanager*.xml /odm/etc/audio/*/resourcemanager*.xml \
+              /vendor/etc/resourcemanager*.xml /vendor/etc/audio/resourcemanager*.xml /vendor/etc/audio/*/resourcemanager*.xml; do
     if [ -f "$target" ] && grep -Fq " $target " /proc/mounts 2>/dev/null; then
         umount "$target" 2>/dev/null || umount -l "$target" 2>/dev/null
     fi
 done
+caption_role_ours=0
+[ -f /data/adb/xapps_live_caption_role ] && [ ! -L /data/adb/xapps_live_caption_role ] && caption_role_ours=1
 rm -rf /data/adb/xapps_gpp_sync.lock /data/adb/xapps_gpp_sync.lock.stale.* /data/adb/.xapps_gpp_sync.lock /data/adb/xapps_gpp_gb.*.tmp /data/adb/.xapps-setup.* /data/xapps_fw /data/adb/xapps_freepps.lock.ctl /data/adb/xapps_freepps.lock.ctl.stale.*
 rm -f /data/adb/xapps_google_mount_off \
+    /data/adb/xapps_live_caption /data/adb/xapps_live_caption.* \
+    /data/adb/xapps_live_caption_role /data/adb/xapps_live_caption_role.* \
     /data/adb/xapps_dsp_off \
     /data/adb/xapps_freepps /data/adb/xapps_freepps.* \
     /data/adb/xapps_adsp_ops.cache /data/adb/xapps_adsp_ops.cache.tmp.* \
@@ -133,8 +138,30 @@ wallet_backup=/data/adb/xgoogle_double_click_power_key
         fi
         settings delete secure xgoogle_saved_lockscreen_show_controls 2>/dev/null
     fi
+    # Put back the native power-menu choices XGoogle's switch in Settings replaced.
+    for key in power_button_long_press key_chord_power_volume_up; do
+        saved_value=$(settings get global "xgoogle_saved_$key" 2>/dev/null | head -n 1 | tr -d '\r')
+        case "$saved_value" in
+            ""|null) continue ;;
+            unset) settings delete global "$key" ;;
+            *) settings put global "$key" "$saved_value" ;;
+        esac
+        settings delete global "xgoogle_saved_$key"
+    done
+    # Heads-up notifications paused for a video that was still playing; the marker is boot:pid:value.
+    saved_value=$(settings get global xsecurity_saved_heads_up 2>/dev/null | head -n 1 | tr -d '\r')
+    case "$saved_value" in
+        *:[0-9])
+            settings put global heads_up_notifications_enabled "${saved_value##*:}"
+            settings delete global xsecurity_saved_heads_up
+            ;;
+    esac
     # Remove Android Auto projection role added by boot-completed.sh.
     cmd role remove-role-holder --user 0 android.app.role.SYSTEM_AUTOMOTIVE_PROJECTION com.google.android.projection.gearhead 0 2>/dev/null || true
+    # Remove Live Caption audio intelligence role only if XApps granted it.
+    if [ "$caption_role_ours" = "1" ]; then
+        cmd role remove-role-holder --user 0 android.app.role.SYSTEM_AUDIO_INTELLIGENCE com.google.android.as 0 2>/dev/null || true
+    fi
     # Remove only Doze whitelist entries added by XApps.
     if [ -f /data/adb/xapps_doze_added ]; then
         while IFS= read -r pkg || [ -n "$pkg" ]; do

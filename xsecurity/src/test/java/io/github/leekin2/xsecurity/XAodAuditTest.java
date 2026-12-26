@@ -682,7 +682,7 @@ public class XAodAuditTest {
         }
         String[] files = {
                 "XAodModule.java", "AodHooks.java", "AodOverlay.java",
-                "AodKits.java", "LockKits.java", "EditorKits.java",
+                "AodKits.java", "LockKits.java", "KitLayout.java", "EditorKits.java",
                 "KitsActivity.java", "KitsProvider.java", "AodStandardSensors.java",
                 "StepPermissionHooks.java"
         };

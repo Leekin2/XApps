@@ -14,12 +14,16 @@ import java.util.Set;
  */
 final class CorePatchHooks {
     static final String[] FEATURES = Features.CORE_PATCH;
+    static final int INSTALL_BYPASS_LOW_TARGET_SDK_BLOCK = 0x01000000;
+    private static final String INSTALL_PACKAGE_HELPER = "com.android.server.pm.InstallPackageHelper";
+    private static final String INSTALL_REQUEST = "com.android.server.pm.InstallRequest";
     private static final StackWalker STACK_WALKER = StackWalker.getInstance();
     private final Hooks hooks;
     private final ClassLoader loader;
     private final Set<Method> hookedMethods = new HashSet<>();
     private static final ThreadLocal<Boolean> ORIGINAL_SIGNING = new ThreadLocal<>();
     private interface Step { void run() throws Throwable; }
+    private interface OptionalStep { boolean run() throws Throwable; }
     interface OriginalStep { Object run() throws Throwable; }
 
     CorePatchHooks(Hooks hooks, ClassLoader loader) { this.hooks = hooks; this.loader = loader; }
@@ -30,8 +34,11 @@ final class CorePatchHooks {
         if (Features.enabled(Features.CP_PERSISTENT)) step("persistent app updates", () ->
                 new PersistentUpdateHooks(hooks, loader).install());
         if (Features.enabled(Features.CP_VERIFY) || Features.enabled(Features.CP_PREVIOUS)) new ApkIntegrityHooks(hooks, loader).install();
-        if (Features.enabled(Features.CP_DOWNGRADE)) step("downgrade", () ->
-                constant("com.android.server.pm.PackageManagerServiceUtils", "checkDowngrade", void.class, null));
+        if (Features.enabled(Features.CP_DOWNGRADE)) {
+            step("downgrade", () ->
+                    constant("com.android.server.pm.PackageManagerServiceUtils", "checkDowngrade", void.class, null));
+            optionalStep("low target SDK install", this::lowTargetSdkInstall);
+        }
         if (Features.enabled(Features.CP_VERIFY)) {
             step("package signature verification", () -> constant("com.android.server.pm.PackageManagerServiceUtils", "verifySignatures", boolean.class, false));
             step("minimum signature scheme", () -> constant("com.android.server.pm.ScanPackageUtils", "assertMinSignatureSchemeIsValid", void.class, null));
@@ -75,6 +82,104 @@ final class CorePatchHooks {
     private void step(String name, Step step) {
         try { step.run(); hooks.info("Core Patch " + name + " ready"); }
         catch (Throwable t) { hooks.error("Core Patch " + name + " unavailable; stock behaviour kept for missing targets", t); }
+    }
+
+    private void optionalStep(String name, OptionalStep step) {
+        try {
+            if (step.run()) hooks.info("Core Patch " + name + " ready");
+        } catch (Throwable t) {
+            hooks.info("Core Patch " + name + " unavailable (" + t.getClass().getSimpleName() + "); stock behaviour kept");
+        }
+    }
+
+    private boolean lowTargetSdkInstall() {
+        Class<?> helper = loadClassIfPresent(INSTALL_PACKAGE_HELPER);
+        Class<?> requestCls = loadClassIfPresent(INSTALL_REQUEST);
+        if (helper == null || requestCls == null) {
+            hooks.info("Core Patch low target SDK install: InstallPackageHelper or InstallRequest absent; stock behaviour kept");
+            return false;
+        }
+        java.util.List<Method> targets = resolvePreparePackageMethods(helper, requestCls);
+        if (targets.isEmpty()) {
+            hooks.info("Core Patch low target SDK install: preparePackage/preparePackageLI absent; stock behaviour kept");
+            return false;
+        }
+        Field installArgsField = findInstanceField(requestCls, "mInstallArgs");
+        if (installArgsField == null) {
+            hooks.info("Core Patch low target SDK install: InstallRequest.mInstallArgs absent; stock behaviour kept");
+            return false;
+        }
+        Field installFlagsField = findIntInstanceField(installArgsField.getType(), "mInstallFlags");
+        for (Method method : targets) {
+            installOnce(method, chain -> {
+                try {
+                    if (!chain.getArgs().isEmpty()) {
+                        addLowTargetSdkBypassFlag(chain.getArg(0), installArgsField, installFlagsField);
+                    }
+                } catch (Throwable ignored) { }
+                return chain.proceed();
+            });
+        }
+        return true;
+    }
+
+    static int withLowTargetSdkBypassFlag(int flags) {
+        return flags | INSTALL_BYPASS_LOW_TARGET_SDK_BLOCK;
+    }
+
+    static java.util.List<Method> resolvePreparePackageMethods(Class<?> helper, Class<?> requestCls) {
+        if (helper == null || requestCls == null) return java.util.List.of();
+        java.util.List<Method> found = new java.util.ArrayList<>(2);
+        for (String name : new String[]{"preparePackageLI", "preparePackage"}) {
+            for (Method m : helper.getDeclaredMethods()) {
+                if (name.equals(m.getName())
+                        && !java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                        && m.getParameterCount() == 1
+                        && m.getParameterTypes()[0] == requestCls) {
+                    found.add(m);
+                }
+            }
+        }
+        return found;
+    }
+
+    static Field findInstanceField(Class<?> owner, String name) {
+        for (Class<?> cur = owner; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            try {
+                Field f = cur.getDeclaredField(name);
+                if (!java.lang.reflect.Modifier.isStatic(f.getModifiers())) {
+                    f.setAccessible(true);
+                    return f;
+                }
+            } catch (NoSuchFieldException ignored) { }
+        }
+        return null;
+    }
+
+    static Field findIntInstanceField(Class<?> owner, String name) {
+        Field f = findInstanceField(owner, name);
+        return (f != null && f.getType() == int.class) ? f : null;
+    }
+
+    static boolean addLowTargetSdkBypassFlag(Object installRequest, Field installArgsField, Field installFlagsField)
+            throws IllegalAccessException {
+        if (installRequest == null || installArgsField == null) return false;
+        Object installArgs = installArgsField.get(installRequest);
+        if (installArgs == null) return false;
+        Field flagsField = installFlagsField != null
+                ? installFlagsField
+                : findIntInstanceField(installArgs.getClass(), "mInstallFlags");
+        if (flagsField == null) return false;
+        int current = flagsField.getInt(installArgs);
+        int updated = withLowTargetSdkBypassFlag(current);
+        if (updated != current) {
+            flagsField.setInt(installArgs, updated);
+        }
+        return true;
+    }
+
+    private Class<?> loadClassIfPresent(String name) {
+        try { return loader.loadClass(name); } catch (Throwable t) { return null; }
     }
 
     private void constant(String owner, String name, Class<?> result, Object value) throws ReflectiveOperationException {

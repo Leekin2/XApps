@@ -14,13 +14,25 @@ import android.os.SystemClock;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.util.HashSet;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.luckypray.dexkit.query.matchers.MethodMatcher;
 
-/** HyperCeiler MMS rules adapted to libxposed; AGPL-3.0, see NOTICE. */
+/**
+ * HyperCeiler MMS rules (DisableAd, DisableRiskTip, ImOldDevice, AutoCopyVerificationCode;
+ * AGPL-3.0) adapted to libxposed; see NOTICE.
+ */
 final class MessageHooks {
+    static final String SMART_CONTACT_CLASS = "com.miui.smsextra.sdk.SmartContact";
+    static final String YELLOWPAGE_PHONE_CLASS = "com.miui.smsextra.internal.sdk.xiaomi.YellowPagePhone";
+    static final String YELLOWPAGE_FETCHER_CLASS = "com.miui.smsextra.internal.sdk.xiaomi.YellowpageContactFetcher";
+    static final String YELLOWPAGE_FETCHER_METHOD = "fillYellowPageContact";
+    static final String SMART_CONTACT_ANCHOR = "fillSmartContactByB2c: old smart contact is not null";
+    static final String YELLOWPAGE_LEGACY_TAG = "ContactFetcher";
     private static final long DEDUPE_WINDOW_MS = 5_000L;
     private static volatile Handler mainHandler;
 
@@ -98,7 +110,7 @@ final class MessageHooks {
     }
 
     private void riskGetters() {
-        for (String name : new String[]{"com.miui.smsextra.sdk.SmartContact", "com.miui.smsextra.internal.sdk.xiaomi.YellowPagePhone"}) {
+        for (String name : new String[]{SMART_CONTACT_CLASS, YELLOWPAGE_PHONE_CLASS}) {
             step("message risk model " + name, () -> {
                 Class<?> type = loader.loadClass(name);
                 for (String getter : new String[]{"isRiskyNumber", "isDefraudNumber"}) {
@@ -118,26 +130,84 @@ final class MessageHooks {
         }
     }
 
-    private void riskContacts(DexTargets targets) throws Throwable {
-        Set<Method> methods = new HashSet<>(targets.matching("mms_smart_contact_v1", () ->
-                org.luckypray.dexkit.query.matchers.MethodMatcher.create().usingStrings("fillSmartContactByB2c: old smart contact is not null")));
-        methods.addAll(targets.matching("mms_yellow_contact_v2", () ->
-                org.luckypray.dexkit.query.matchers.MethodMatcher.create().usingStrings("fillYellowPageContact", "ContactFetcher")
-                        .returnType("void").paramCount(2)));
+    static MethodMatcher smartContactMatcher() {
+        return MethodMatcher.create().usingStrings(SMART_CONTACT_ANCHOR);
+    }
+
+    static MethodMatcher yellowPageStructuralMatcher() {
+        return MethodMatcher.create()
+                .declaredClass(YELLOWPAGE_FETCHER_CLASS)
+                .name(YELLOWPAGE_FETCHER_METHOD)
+                .paramTypes(SMART_CONTACT_CLASS, YELLOWPAGE_PHONE_CLASS)
+                .returnType("void");
+    }
+
+    static MethodMatcher yellowPageLegacyMatcher() {
+        return MethodMatcher.create()
+                .usingStrings(YELLOWPAGE_FETCHER_METHOD, YELLOWPAGE_LEGACY_TAG)
+                .returnType("void")
+                .paramCount(2);
+    }
+
+    static List<Method> selectYellowPageMethods(List<Method> structural, List<Method> legacy) {
+        List<Method> primary = nonNullMethods(structural);
+        if (!primary.isEmpty()) return primary;
+        return nonNullMethods(legacy);
+    }
+
+    private static List<Method> nonNullMethods(List<Method> source) {
+        if (source == null || source.isEmpty()) return List.of();
+        List<Method> out = new ArrayList<>(source.size());
+        for (Method m : source) {
+            if (m != null) out.add(m);
+        }
+        return out;
+    }
+
+    private void riskContacts(DexTargets targets) {
+        Set<Method> methods = new LinkedHashSet<>();
+        try {
+            methods.addAll(nonNullMethods(targets.matching("mms_smart_contact_v1", MessageHooks::smartContactMatcher)));
+        } catch (Throwable failure) {
+            hooks.error("Messages smart contact lookup unavailable", failure);
+        }
+        List<Method> structuralYellow = List.of();
+        try {
+            structuralYellow = targets.matching("mms_yellow_contact_v3", MessageHooks::yellowPageStructuralMatcher);
+        } catch (Throwable failure) {
+            hooks.error("Messages yellow-page structural lookup unavailable", failure);
+        }
+        List<Method> legacyYellow = List.of();
+        if (nonNullMethods(structuralYellow).isEmpty()) {
+            try {
+                legacyYellow = targets.matching("mms_yellow_contact_v2", MessageHooks::yellowPageLegacyMatcher);
+            } catch (Throwable failure) {
+                hooks.error("Messages yellow-page legacy lookup unavailable", failure);
+            }
+        }
+        methods.addAll(selectYellowPageMethods(structuralYellow, legacyYellow));
+
         int count = 0;
         for (Method method : methods) {
-            if (method.getParameterCount() < 1) continue;
-            Field risk = riskField(method.getParameterTypes()[0]);
-            if (risk == null) continue;
-            hooks.install(method, chain -> {
-                Object result = chain.proceed();
-                Object contact = chain.getArg(0);
-                if (contact != null && suppressRisk(risk.get(contact))) risk.set(contact, "");
-                return result;
-            });
-            count++;
+            if (method == null || method.getParameterCount() < 1) continue;
+            try {
+                Field risk = riskField(method.getParameterTypes()[0]);
+                if (risk == null) continue;
+                hooks.install(method, chain -> {
+                    Object result = chain.proceed();
+                    Object contact = chain.getArg(0);
+                    if (contact != null && suppressRisk(risk.get(contact))) risk.set(contact, "");
+                    return result;
+                });
+                count++;
+            } catch (Throwable failure) {
+                hooks.error("Messages risk label hook failed for " + method.getName(), failure);
+            }
         }
-        if (count == 0) throw new NoSuchMethodException("Typed Messages contact risk labels unavailable");
+        if (count == 0) {
+            hooks.info("Messages selected risk labels unavailable on this build; getter hooks retained");
+            return;
+        }
         hooks.info("Messages selected risk labels ready: " + count);
     }
 

@@ -19,6 +19,10 @@
     <string name="xapps_version">Sürüm %1$s</string>
     <string name="xapps_hide_icon">Ana ekran simgesini gizle</string>
     <string name="xapps_hide_icon_summary">Gizlenince uygulamayı LSPosed modül ayarlarından açın.</string>
+    <string name="auto_update_check">Açılışta güncelleme kontrol et</string>
+    <string name="auto_update_check_summary">Günde en fazla bir kez, GitHub\'dan</string>
+    <string name="update_available_title">Yeni sürüm: %1$s</string>
+    <string name="update_available_summary">İndirme sayfasını açmak için dokunun</string>
     <string name="aod_summary">Her zaman açık ekran: zamanlayıcı, düşük pil sınırı, kenar ışığı, şarj bilgisi, çalan şarkı, kitler ve gizli stiller</string>
     <string name="aod_summary_no_hw">Bu cihazda AOD ekranı yok; yalnızca kilit ekranı düzenleyici ve kitler kullanılabilir</string>
     <string name="group_backup">Yedekle ve geri yükle</string>
@@ -33,9 +37,13 @@
     <string name="backup_invalid">Geri yüklenemedi: geçersiz yedek dosyası.</string>
     <string name="group_links">Güncellemeler ve topluluk</string>
     <string name="link_github">GitHub</string>
-    <string name="link_github_summary">Resmî sürümler ve kaynak kodu (github.com/Leekin2/XApps)</string>
+    <string name="link_github_summary">Resmî sürümler ve kaynak kodu</string>
     <string name="link_telegram">Telegram grubu</string>
-    <string name="link_telegram_summary">Güncellemeler, destek ve geri bildirim (t.me/Xgooogle)</string>
+    <string name="link_telegram_summary">Güncellemeler, destek ve geri bildirim</string>
+    <string name="link_coffee">Bana bir kahve ısmarlamak istersen</string>
+    <string name="link_coffee_summary">Tamamen isteğe bağlı. Adresim burada, kopyalamak için dokun.</string>
+    <string name="link_coffee_warning">Yalnızca Ethereum (ERC20) ağında USDT gönder. Başka ağ veya coin kaybolabilir.</string>
+    <string name="link_coffee_copied">Adres kopyalandı.</string>
     <string name="link_open_failed">Bağlantı açılamadı: %1$s</string>
     <string name="freepps_state_on">Açık</string>
     <string name="freepps_state_off">Kapalı</string>
@@ -47,4 +55,9 @@
     <string name="freepps_toast_no_root">Root izni gerekli. XApps için root yetkisi verin.</string>
     <string name="freepps_toast_module_missing">XApps root modülü güncel değil. XGoogle içinden güncelleyin veya ZIP\'i tekrar kurun.</string>
     <string name="freepps_toast_failed">FreePPS durumu değiştirilemedi.</string>
+    <string name="freepps_intro_title">FreePPS açılsın mı?</string>
+    <string name="freepps_intro_message">Başka marka şarj aletleri Xiaomi cihazlarda tam hıza çıkmayabilir. FreePPS, ortak hızlı şarj standardı PPS\'i destekleyen bu şarj aletlerinde hızlı şarjı açar.\n\n• Yalnızca orijinal Xiaomi şarj aleti kullanıyorsanız gerek yoktur. Bazı modellerde onun hızlı şarjını etkileyebilir.\n• Cihaz şarj olurken daha çok ısınabilir. Kaliteli şarj aleti ve kablo kullanın.\n• İstediğiniz zaman aynı düğmeden kapatabilirsiniz.\n\nAçmak istediğinizden emin misiniz?</string>
+    <string name="freepps_intro_yes">Evet</string>
+    <string name="freepps_intro_no">Hayır</string>
+    <string name="freepps_intro_hide">Bir daha gösterme</string>
 </resources>

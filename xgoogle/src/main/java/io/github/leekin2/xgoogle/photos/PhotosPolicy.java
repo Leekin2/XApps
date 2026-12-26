@@ -1,11 +1,41 @@
 package io.github.leekin2.xgoogle.photos;
 
+import java.util.Map;
+
 /**
  * Pure Java implementation of the 11-byte Photos backup/routing policy ABI
  * (adapted from MrxSiN/PixelPhotosEvolved, MIT License).
  * Replaces spawning an external native binary with an exact, zero-overhead evaluation.
  */
 public final class PhotosPolicy {
+
+    /**
+     * Every Google Photos class and member Reclaim uses to remove the cloud copy and then to upload
+     * the file again (PhotosEngine f1167 and f919). The names are PhotosEngine's own lookup keys.
+     */
+    static final String RECLAIM_SYMBOLS =
+            "#aahm.f0 #amud.f0 #bnda.f0 #bney.m0 #cdmo.get #cdmo.of #cnxj.f0 #noz.m0 #pht.f0 #pht.m0 "
+            + "#tpx.m0 #tpx.m1 #ywm.m0 #yxd.f0 #yxq.m0 aahm ajzn amud bnda bnes bney calu caly calz "
+            + "cawc cdmo cnxj noz pgo pht tpx yvp ywm yxd yxq "
+            + "#abiy.m0 #alzs.m0 #cbug.m0 #cbzj.m0 #ccbt.f0 #cccb.m0 #cccb.m1 #cccp.f0 #cccp.f1 "
+            + "#cccp.f2 #cccp.f3 #cccp.f4 #cccp.f5 #cccp.m0 #cccp.m1 #cccp.m2 #cccp.m3 #cccp.m4 "
+            + "#cdmo.optget #cnes.f0 #cnew.f0 #cnfl.f0 #cxa #cxz #tnk.m0 #tqv.f0 #tqv.m0 #tqx.f0 "
+            + "#tqx.f1 #trc.f0 abix abiy alzs cbug cbuy cbzj ccbt ccbz cccb cccp cccq ccxa cnes cnew "
+            + "cnfl cxmy tnk tqv tqx trc";
+
+    /**
+     * The first symbol Reclaim would miss on this Photos version, or null when it has them all.
+     * Asked before an item is touched: on Photos 8.3 the upload lookup failed and the job stopped
+     * only after the cloud copy had been deleted.
+     */
+    static String missingReclaimSymbol(Map<?, ?> symbols) {
+        for (String symbol : RECLAIM_SYMBOLS.split(" ")) {
+            if (symbols == null || symbols.get(symbol) == null) {
+                return symbol;
+            }
+        }
+        return null;
+    }
 
     /**
      * Evaluates the 11-byte policy input vector:

@@ -801,12 +801,13 @@ final class ReplyHooks {
                     break;
                 }
             }
-            if (!empty) continue;
-            if (thumbnail && child.getVisibility() == View.VISIBLE) {
+            if (empty && thumbnail) {
+                if (child.getVisibility() != View.VISIBLE) continue;
                 child.setTag(TAG_STRIP, Boolean.TRUE);
                 child.setVisibility(View.GONE);
-            } else if (!thumbnail && child.getTag(TAG_STRIP) != null) {
-                // The row was reused for a notification without a thumbnail: give the strip back.
+            } else if (child.getTag(TAG_STRIP) != null) {
+                // The row was reused for a notification without a thumbnail, or an update brought
+                // buttons, which Android puts in this very strip: give it back.
                 child.setTag(TAG_STRIP, null);
                 child.setVisibility(View.VISIBLE);
             }

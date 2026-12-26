@@ -35,8 +35,11 @@ internal object ConfigBackup {
     private const val MAX_SET_ITEM_LENGTH = 256
     private const val WALLET_PACKAGE = "com.google.android.apps.walletnfcrel"
     private val GROUPS = listOf(Parts.GROUP, "xgoogle", "xsecurity", "settings")
-    /** Device-local state keys that must not be exported or overwritten from another device's backup. */
-    private val DEVICE_LOCAL_XGOOGLE_KEYS = setOf("companion_ready")
+    /**
+     * Device-local state keys that must not be exported or overwritten from another device's backup.
+     * Live Caption works only with the app copies its switch stages in this device's module.
+     */
+    private val DEVICE_LOCAL_XGOOGLE_KEYS = setOf("companion_ready", FeaturePolicy.LIVE_CAPTION)
 
     private enum class ExpectedType { BOOL, INT, STRING, STRING_SET }
 
@@ -91,6 +94,8 @@ internal object ConfigBackup {
         put(Features.AOD_BURNIN_SECONDS, ExpectedType.INT)
         put(Features.AOD_KITS_Y, ExpectedType.INT)
         put(Features.AOD_KITS_GRID, ExpectedType.STRING)
+        put(Features.AOD_KITS_CELLS, ExpectedType.STRING)
+        put(Features.AOD_KITS_STYLES, ExpectedType.STRING)
         put(Features.CLIPBOARD_APPS, ExpectedType.STRING_SET)
         put(Features.AOD_KIT_LIST, ExpectedType.STRING_SET)
     }
@@ -435,12 +440,29 @@ internal object ConfigBackup {
                 }
             } catch (_: Throwable) {}
         }
-        if (actions.applyHyperOs) {
-            try { CompanionInstaller.applyHyperOsPowerKey(actions.powerOn) } catch (_: Throwable) {}
-            try { CompanionInstaller.applyHyperOsNavigationKey(actions.navOn) } catch (_: Throwable) {}
-            try { CompanionInstaller.applyHyperOsWalletPower(actions.walletOn) } catch (_: Throwable) {}
-            try { CompanionInstaller.applyHyperOsHotwordDsp(actions.dspOn) } catch (_: Throwable) {}
-        }
+        applyHyperOsChoices(actions)
+    }
+
+    /**
+     * The companion module routes the power key, the nav handle, the wallet double press and hardware
+     * "Hey Google" by itself at every boot, so the Google part's own switch has to reach it as well.
+     * Needs root and blocks; never call it on the main thread.
+     */
+    fun applyGooglePart(context: Context, service: XposedService, enabled: Boolean) {
+        if (!SystemCompatibility.isHyperOs()) return
+        // Without the companion these keys are the user's own HyperOS choices.
+        val companion = runCatching { CompanionInstaller.check(context) }.getOrNull()
+        if (companion == null || companion == "MISSING") return
+        val xgoogle = if (enabled) runCatching { service.getRemotePreferences("xgoogle") }.getOrNull() else null
+        applyHyperOsChoices(resolvePostRestoreActions(enabled, xgoogle, isHyperOs = true))
+    }
+
+    private fun applyHyperOsChoices(actions: HyperOsRestoreActions) {
+        if (!actions.applyHyperOs) return
+        try { CompanionInstaller.applyHyperOsPowerKey(actions.powerOn) } catch (_: Throwable) {}
+        try { CompanionInstaller.applyHyperOsNavigationKey(actions.navOn) } catch (_: Throwable) {}
+        try { CompanionInstaller.applyHyperOsWalletPower(actions.walletOn) } catch (_: Throwable) {}
+        try { CompanionInstaller.applyHyperOsHotwordDsp(actions.dspOn) } catch (_: Throwable) {}
     }
 
     private fun encodeValue(value: Any?): JSONObject? {

@@ -913,6 +913,8 @@ final class AodHooks {
             if ("bind".equals(name)) {
                 final boolean hasConnArg = finalConnCallback != null
                         && m.getParameterCount() == 1 && m.getParameterTypes()[0] == finalConnCallback;
+                // HyperOS 2 asks bind() whether the camera service answered.
+                final Object bound = m.getReturnType() == boolean.class ? Boolean.TRUE : null;
                 hooks.install(m, chain -> {
                     Object self = chain.getThisObject();
                     if (!shouldEmulate(self)) return chain.proceed();
@@ -931,7 +933,7 @@ final class AodHooks {
                             } catch (Throwable ignored) { }
                         });
                     }
-                    return null;
+                    return bound;
                 });
             } else if ("unbind".equals(name)) {
                 hooks.install(m, chain -> {
@@ -1014,6 +1016,7 @@ final class AodHooks {
         private Sensor prox;
         private Sensor motion;
         private boolean oneShot;
+        private boolean triggerArmed;
         private volatile boolean near;
         private boolean firstCheck = true;
         private long lastMotion;
@@ -1024,14 +1027,24 @@ final class AodHooks {
 
         private final TriggerEventListener trigger = new TriggerEventListener() {
             @Override public void onTrigger(TriggerEvent event) {
+                synchronized (SmartSession.this) {
+                    triggerArmed = false;
+                }
                 onMotionDetected();
                 synchronized (SmartSession.this) {
-                    if (started && motion != null && oneShot) {
-                        try { sm.requestTriggerSensor(this, motion); } catch (Throwable ignored) { }
-                    }
+                    armTriggerLocked();
                 }
             }
         };
+
+        private void armTriggerLocked() {
+            if (motion == null || !shouldArmOneShotTrigger(started, near, oneShot, triggerArmed)) return;
+            try {
+                if (sm.requestTriggerSensor(trigger, motion)) {
+                    triggerArmed = true;
+                }
+            } catch (Throwable ignored) { }
+        }
 
         SmartSession(Object manager, SensorManager sm, Constructor<?> stubCtor,
                 Method stubOnSuccess, Method directOnSuccess) {
@@ -1051,7 +1064,10 @@ final class AodHooks {
             firstCheck = true;
             near = false;
             lastMotion = SystemClock.elapsedRealtime();
-            if (started) return;
+            if (started) {
+                armTriggerLocked();
+                return;
+            }
             started = true;
             if (prox == null) {
                 prox = sm.getDefaultSensor(Sensor.TYPE_PROXIMITY, true);
@@ -1072,7 +1088,7 @@ final class AodHooks {
             }
             if (motion != null) {
                 try {
-                    if (oneShot) sm.requestTriggerSensor(trigger, motion);
+                    if (oneShot) armTriggerLocked();
                     else sm.registerListener(this, motion, SensorManager.SENSOR_DELAY_NORMAL, h);
                 } catch (Throwable ignored) { }
             }
@@ -1080,6 +1096,7 @@ final class AodHooks {
 
         synchronized void stop() {
             started = false;
+            triggerArmed = false;
             cancelPending();
             try { sm.unregisterListener(this); } catch (Throwable ignored) { }
             if (motion != null && oneShot) {
@@ -1173,12 +1190,198 @@ final class AodHooks {
             if (!Float.isFinite(val) || val < 0f) return;
             float maxRange = event.sensor.getMaximumRange();
             boolean nowNear = val < maxRange && val < MAX_PROXIMITY_CM;
-            boolean wasNear = near;
-            near = nowNear;
-            if (wasNear && !nowNear) onMotionDetected();
+            boolean becameFar;
+            synchronized (this) {
+                boolean wasNear = near;
+                near = nowNear;
+                becameFar = wasNear && !nowNear;
+                if (becameFar) {
+                    armTriggerLocked();
+                }
+            }
+            if (becameFar) onMotionDetected();
         }
 
         @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { }
+    }
+
+    static boolean shouldArmOneShotTrigger(boolean started, boolean near, boolean oneShot, boolean alreadyArmed) {
+        return started && !near && oneShot && !alreadyArmed;
+    }
+
+    /** Decision for {@code MiuiShowStyleController.transitionTo} after stock transition completes. */
+    static final class TransitionDecision {
+        static final TransitionDecision NONE = new TransitionDecision(false, false, false, false, false);
+        static final TransitionDecision CLEANUP = new TransitionDecision(true, false, false, false, false);
+        final boolean cleanup;
+        final boolean hideLowBattery;
+        final boolean watchDark;
+        final boolean hideDark;
+        final boolean armTimer;
+
+        TransitionDecision(boolean cleanup, boolean hideLowBattery, boolean watchDark, boolean hideDark, boolean armTimer) {
+            this.cleanup = cleanup;
+            this.hideLowBattery = hideLowBattery;
+            this.watchDark = watchDark;
+            this.hideDark = hideDark;
+            this.armTimer = armTimer;
+        }
+    }
+
+    static TransitionDecision decideTransition(String newStateName, boolean aodVisible, boolean lowBatteryCutoff,
+            boolean temporaryStyle, boolean darkEnabled, boolean currentlyDark, boolean timerEnabled) {
+        if ("FINISH".equals(newStateName)) {
+            return TransitionDecision.CLEANUP;
+        }
+        if (!"DOZE_AOD".equals(newStateName) || !aodVisible) {
+            return TransitionDecision.NONE;
+        }
+        if (lowBatteryCutoff) {
+            return new TransitionDecision(true, true, false, false, false);
+        }
+        if (temporaryStyle) return TransitionDecision.NONE;
+        return new TransitionDecision(false, false, darkEnabled, darkEnabled && currentlyDark, timerEnabled);
+    }
+
+    /**
+     * Style 0 shows the AOD for a few seconds after a touch and hides it by itself. Darkness must not hold it
+     * back, and its sensors would keep running because stock drops its own hide once the AOD is gone.
+     */
+    static boolean temporaryStyle(Object controller) {
+        return getField(controller, "mShowStyle") instanceof Integer style && style == 0;
+    }
+
+    // --- Panel back to DOZE after an XApps hide --------------------------------------------------
+
+    enum SettleStep { DONE, WAIT, REQUEST_DOZE }
+
+    private static final long SETTLE_DELAY_MS = 5_000L;
+    private static final long SETTLE_MAX_DELAY_MS = 600_000L;
+    private static final int SETTLE_TRIES = 100;
+    /** True from the moment XApps hides the AOD until it shows again or the doze session ends. */
+    private static volatile boolean hiddenByXApps;
+    private static Runnable pendingSettle;
+
+    /** {@code busy}: a notification effect or the fingerprint icon still needs the panel. */
+    static SettleStep settleStep(boolean hiddenByXApps, String machineState, boolean aodVisible, boolean busy) {
+        if (!hiddenByXApps || aodVisible || !"DOZE_AOD".equals(machineState)) return SettleStep.DONE;
+        return busy ? SettleStep.WAIT : SettleStep.REQUEST_DOZE;
+    }
+
+    /** Four checks 5 s apart, then twice as long each time, 10 minutes at most. */
+    static long settleDelay(int tries) {
+        return Math.min(SETTLE_MAX_DELAY_MS, SETTLE_DELAY_MS << Math.max(0, Math.min(7, tries - 3)));
+    }
+
+    /**
+     * A notification effect brings the panel back to DOZE_AOD. Stock returns to DOZE afterwards only when the
+     * AOD is off in the settings, so after an XApps hide the panel would stay in its always-on mode, with an
+     * alarm every minute, showing nothing. This asks for DOZE again once the effect is over. Stock may refuse
+     * while the fingerprint icon is shown, and in a moving pocket that icon stays, so it looks again later.
+     */
+    private static void scheduleSettle(Context ctx, Object controller, Method show, int tries) {
+        if (tries >= SETTLE_TRIES) return;
+        WeakReference<Object> ctrlRef = new WeakReference<>(controller);
+        WeakReference<Context> ctxRef = new WeakReference<>(ctx);
+        final Runnable[] holder = new Runnable[1];
+        Runnable check = () -> {
+            synchronized (AodHooks.class) {
+                if (pendingSettle != holder[0]) return;
+                pendingSettle = null;
+            }
+            Context c = ctxRef.get();
+            if (c == null) c = currentApp();
+            Object target = ctrlRef.get();
+            if (target == null || (c != null && screenOn(c))) return;
+            Enum<?> state = machineState(target);
+            SettleStep step = settleStep(hiddenByXApps, state == null ? null : state.name(),
+                    isHostAodVisible(target), isHostBusy(target));
+            if (step == SettleStep.DONE) return;
+            if (step == SettleStep.REQUEST_DOZE && !requestDoze(target, state)) invokeHide(target, show, inDark);
+            scheduleSettle(c, target, show, tries + 1);
+        };
+        holder[0] = check;
+        cancelSettle();
+        synchronized (AodHooks.class) { pendingSettle = check; }
+        runLater(ctx, check, settleDelay(tries));
+    }
+
+    private static void cancelSettle() {
+        Runnable old;
+        synchronized (AodHooks.class) {
+            old = pendingSettle;
+            pendingSettle = null;
+        }
+        if (old != null) cancelLater(old);
+    }
+
+    /** Hides the AOD the way stock does and makes sure the panel really leaves its always-on mode. */
+    private static void hideAod(Context ctx, Object controller, Method show, boolean forDark) {
+        if (invokeHide(controller, show, forDark)) noteHidden(ctx, controller, show);
+    }
+
+    private static boolean invokeHide(Object controller, Method show, boolean forDark) {
+        if (forDark) HIDING_FOR_DARK.set(Boolean.TRUE);
+        try {
+            show.invoke(controller, false, false);
+            return true;
+        } catch (Throwable t) {
+            Log.w("XSecurity", "AOD hide", t);
+            return false;
+        } finally {
+            if (forDark) HIDING_FOR_DARK.remove();
+        }
+    }
+
+    private static void noteHidden(Context ctx, Object controller, Method show) {
+        hiddenByXApps = true;
+        Enum<?> state = machineState(controller);
+        if (state != null && "DOZE_AOD".equals(state.name())) scheduleSettle(ctx, controller, show, 0);
+    }
+
+    /**
+     * The last step of stock's own hide. Running the whole hide again would fade a wallpaper in and out
+     * behind an AOD that is already gone.
+     */
+    static boolean requestDoze(Object controller, Enum<?> current) {
+        Object service = getField(controller, "mService");
+        if (service == null) return false;
+        try {
+            Class<?> states = current.getDeclaringClass();
+            Method request = service.getClass().getMethod("requestState", states);
+            request.setAccessible(true);
+            for (Object state : states.getEnumConstants()) {
+                if (!"DOZE".equals(((Enum<?>) state).name())) continue;
+                request.invoke(service, state);
+                return true;
+            }
+        } catch (Throwable t) {
+            Log.w("XSecurity", "AOD doze request", t);
+        }
+        return false;
+    }
+
+    /** Main thread only, and never from inside a transition: stock throws there. Null when it cannot be read. */
+    static Enum<?> machineState(Object controller) {
+        try {
+            Object machine = getField(controller, "mMachine");
+            if (machine == null) return null;
+            Method m = machineGetStateMethod;
+            if (m == null || !m.getDeclaringClass().isInstance(machine)) {
+                m = machine.getClass().getMethod("getState");
+                m.setAccessible(true);
+                machineGetStateMethod = m;
+            }
+            return m.invoke(machine) instanceof Enum<?> state ? state : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static boolean isHostBusy(Object controller) {
+        Object host = getField(controller, "mHost");
+        return Boolean.TRUE.equals(getField(host, "mShowAodAnimate"))
+                || Boolean.TRUE.equals(getField(host, "mFodTurnedOnScreen"));
     }
 
     // --- Auto-off timer and battery cutoff ------------------------------------------------------
@@ -1190,6 +1393,8 @@ final class AodHooks {
         return h;
     }
     private static final ThreadLocal<Boolean> HIDING_FOR_DARK = new ThreadLocal<>();
+    private static volatile Method hostIsAodVisibleMethod;
+    private static volatile Method machineGetStateMethod;
     private static Runnable pendingHide;
     private static BroadcastReceiver screenOnReceiver;
     private static Context screenOnContext;
@@ -1214,6 +1419,7 @@ final class AodHooks {
                 cancelPendingHide();
                 if (dark) stopDarkness(true);
             }
+            stopCutoffWatch();
             return chain.proceed();
         });
         hooks.install(show, chain -> {
@@ -1221,13 +1427,13 @@ final class AodHooks {
             Object self = chain.getThisObject();
             Context ctx = controllerContext(self);
             if (!visible) {
-                // Only keep darkness sensors/timeout alive when hideDoze() itself triggered this
-                // onShowDoze(false) under HIDING_FOR_DARK; any external onShowDoze(false) ends the
-                // AOD session and must stop wake-up sensors immediately.
+                // Only keep darkness sensors/timeout alive when we invoked onShowDoze(false, false)
+                // under HIDING_FOR_DARK; any other hide ends the AOD session and stops wake-up sensors.
                 if (!Boolean.TRUE.equals(HIDING_FOR_DARK.get())) {
                     cancelPendingHide();
                     if (dark) stopDarkness(true);
                 }
+                stopCutoffWatch();
                 return chain.proceed();
             }
             if (cutoff && lowBattery(ctx, level)) {
@@ -1235,25 +1441,149 @@ final class AodHooks {
                 if (dark) stopDarkness(true);
                 Object[] args = chain.getArgs().toArray();
                 args[0] = false;
-                return chain.proceed(args);
+                Object result = chain.proceed(args);
+                noteHidden(ctx, self, show);
+                return result;
             }
-            if (dark) watchDarkness(ctx, self, show, hide, true);
-            if (dark && inDark) {
-                if (timer) armTimeoutOnce(self, ctx, hide, true, timeout);
+            boolean temporary = temporaryStyle(self);
+            if (dark && !temporary) watchDarkness(ctx, self, show, true);
+            if (dark && !temporary && inDark) {
+                if (timer) armTimeoutOnce(self, ctx, show, true, timeout);
                 Object[] args = chain.getArgs().toArray();
                 args[0] = false;
-                return chain.proceed(args);
+                Object result = chain.proceed(args);
+                noteHidden(ctx, self, show);
+                return result;
             }
             Object result = chain.proceed();
+            hiddenByXApps = false;
+            cancelSettle();
             // Arm the timeout once per AOD session (do not reset on periodic onShowDoze(true) refreshes).
-            if (timer) {
-                armTimeoutOnce(self, ctx, hide, dark, timeout);
+            if (timer && !temporary) {
+                armTimeoutOnce(self, ctx, show, dark, timeout);
             }
+            if (cutoff) watchCutoff(ctx, self, show, level);
             return result;
         });
+
+        Method transitionTo = findTransitionTo(controller);
+        if (transitionTo == null) {
+            hooks.info("AOD guard: transitionTo unavailable on this build; using onShowDoze hooks only");
+        } else {
+            hooks.install(transitionTo, chain -> {
+                Object result = chain.proceed();
+                try {
+                    Object newState = chain.getArg(1);
+                    String stateName = newState instanceof Enum<?> ? ((Enum<?>) newState).name() : null;
+                    Object self = chain.getThisObject();
+                    boolean aodState = "DOZE_AOD".equals(stateName);
+                    boolean visible = aodState && isHostAodVisible(self);
+                    if (visible || "INITIALIZED".equals(stateName) || "FINISH".equals(stateName)) {
+                        hiddenByXApps = false;
+                        cancelSettle();
+                    } else if (aodState && hiddenByXApps) {
+                        scheduleSettle(controllerContext(self), self, show, 0);
+                    }
+                    Context ctx = visible ? controllerContext(self) : null;
+                    boolean lowBat = visible && cutoff && lowBattery(ctx, level);
+                    TransitionDecision decision = decideTransition(stateName, visible, lowBat,
+                            visible && temporaryStyle(self), dark, inDark, timer);
+                    if (decision.cleanup) {
+                        cancelPendingHide();
+                        if (dark) stopDarkness(true);
+                        stopCutoffWatch();
+                    }
+                    if (decision.hideLowBattery) {
+                        postHideAfterTransition(ctx, self, show, false);
+                    } else {
+                        if (visible && cutoff) watchCutoff(ctx, self, show, level);
+                        if (decision.watchDark) watchDarkness(ctx, self, show, true);
+                        if (decision.hideDark) postHideAfterTransition(ctx, self, show, true);
+                        if (decision.armTimer) armTimeoutOnce(self, ctx, show, dark, timeout);
+                    }
+                } catch (Throwable t) {
+                    Log.w("XSecurity", "AOD transitionTo guard", t);
+                }
+                return result;
+            });
+        }
     }
 
-    private static void armTimeoutOnce(Object self, Context ctx, Method hide, boolean dark, long timeout) {
+    private static Method findTransitionTo(Class<?> controller) {
+        for (Method m : controller.getDeclaredMethods()) {
+            if (!"transitionTo".equals(m.getName()) || m.getParameterCount() != 2) continue;
+            Class<?>[] params = m.getParameterTypes();
+            if (params[0] == params[1] && params[0].isEnum()) {
+                m.setAccessible(true);
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isHostAodVisible(Object controller) {
+        if (controller == null) return false;
+        try {
+            Object host = getField(controller, "mHost");
+            if (host == null) return false;
+            Method m = hostIsAodVisibleMethod;
+            if (m == null || !m.getDeclaringClass().isInstance(host)) {
+                m = host.getClass().getMethod("isAodVisible");
+                m.setAccessible(true);
+                hostIsAodVisibleMethod = m;
+            }
+            return Boolean.TRUE.equals(m.invoke(host));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void postHideAfterTransition(Context ctx, Object controller, Method show, boolean forDark) {
+        WeakReference<Object> ctrlRef = new WeakReference<>(controller);
+        WeakReference<Context> ctxRef = new WeakReference<>(ctx);
+        PowerManager.WakeLock wl = acquireShortWakeLock(ctx, "xapps:aod-guard", 3000L);
+        Runnable task = () -> {
+            try {
+                Context c = ctxRef.get();
+                if (c == null) c = currentApp();
+                if (c != null && screenOn(c)) return;
+                Object target = ctrlRef.get();
+                if (target == null || !isHostAodVisible(target)) return;
+                if (forDark && !inDark) return;
+                hideAod(c, target, show, forDark);
+            } catch (Throwable t) {
+                Log.w("XSecurity", "AOD transition hide", t);
+            } finally {
+                releaseWakeLockQuietly(wl);
+            }
+        };
+        if (!mainHandler().post(task)) {
+            releaseWakeLockQuietly(wl);
+        }
+    }
+
+    private static PowerManager.WakeLock acquireShortWakeLock(Context ctx, String tag, long timeoutMs) {
+        try {
+            Context c = ctx != null ? ctx : currentApp();
+            PowerManager pm = c == null ? null : c.getSystemService(PowerManager.class);
+            if (pm == null) return null;
+            PowerManager.WakeLock wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag);
+            wl.setReferenceCounted(false);
+            wl.acquire(timeoutMs);
+            return wl;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void releaseWakeLockQuietly(PowerManager.WakeLock wl) {
+        if (wl == null) return;
+        try {
+            if (wl.isHeld()) wl.release();
+        } catch (Throwable ignored) { }
+    }
+
+    private static void armTimeoutOnce(Object self, Context ctx, Method show, boolean dark, long timeout) {
         synchronized (AodHooks.class) {
             if (pendingHide != null) return;
         }
@@ -1273,14 +1603,13 @@ final class AodHooks {
                     screenOnContext = null;
                 }
             }
-            unregisterScreenOnQuietly(toUnregCtx, toUnreg);
+            unregisterQuietly(toUnregCtx, toUnreg);
             if (dark) stopDarkness(true);
             Context c = ctxRef.get();
             if (c == null) c = currentApp();
             if (c != null && screenOn(c)) return;
             Object target = selfRef.get();
-            if (target == null) return;
-            try { hide.invoke(target); } catch (Throwable t) { Log.w("XSecurity", "AOD timer", t); }
+            if (target != null) hideAod(c, target, show, false);
         };
         holder[0] = later;
         boolean armed = false;
@@ -1315,7 +1644,7 @@ final class AodHooks {
                 screenOnContext = null;
             }
         }
-        unregisterScreenOnQuietly(toUnregCtx, toUnreg);
+        unregisterQuietly(toUnregCtx, toUnreg);
         if (old != null) cancelLater(old);
     }
 
@@ -1345,10 +1674,10 @@ final class AodHooks {
                 keep = true;
             }
         }
-        if (!keep) unregisterScreenOnQuietly(app, receiver);
+        if (!keep) unregisterQuietly(app, receiver);
     }
 
-    private static void unregisterScreenOnQuietly(Context app, BroadcastReceiver receiver) {
+    private static void unregisterQuietly(Context app, BroadcastReceiver receiver) {
         if (receiver != null && app != null) {
             try { app.unregisterReceiver(receiver); } catch (Throwable ignored) { }
         }
@@ -1447,7 +1776,7 @@ final class AodHooks {
                 screenOnContext = null;
             }
         }
-        unregisterScreenOnQuietly(toUnregCtx, toUnreg);
+        unregisterQuietly(toUnregCtx, toUnreg);
         if (oldChange != null) cancelLater(oldChange);
         if (oldListener != null && oldSensors != null) {
             try { oldSensors.unregisterListener(oldListener); } catch (Throwable ignored) { }
@@ -1467,7 +1796,7 @@ final class AodHooks {
      * While the AOD may show, the light and proximity sensors are watched: in a dark room or a
      * pocket for two seconds the AOD hides, and it comes back when it is light again.
      */
-    private static void watchDarkness(Context context, Object controller, Method show, Method hide, boolean visible) {
+    private static void watchDarkness(Context context, Object controller, Method show, boolean visible) {
         if (context == null) context = currentApp();
         if (context == null) return;
         if (screenOn(context) || !visible) {
@@ -1542,8 +1871,7 @@ final class AodHooks {
                                     }
                                     try {
                                         if (nowDark) {
-                                            HIDING_FOR_DARK.set(Boolean.TRUE);
-                                            try { hide.invoke(ctrl); } finally { HIDING_FOR_DARK.remove(); }
+                                            hideAod(ctx, ctrl, show, true);
                                         } else {
                                             show.invoke(ctrl, true, true);
                                         }
@@ -1591,7 +1919,7 @@ final class AodHooks {
                     }
                 }
             }
-            unregisterScreenOnQuietly(toUnregCtx, toUnreg);
+            unregisterQuietly(toUnregCtx, toUnreg);
             if (stale) {
                 try { sensors.unregisterListener(listener); } catch (Throwable ignored) { }
             }
@@ -1601,27 +1929,84 @@ final class AodHooks {
         }
     }
 
+    /**
+     * Reads the sticky battery broadcast, which knows about the charger at once. BatteryManager.isCharging()
+     * turns true only after about 15 minutes on the charger, so the AOD stayed off on a charging phone.
+     */
     private static boolean lowBattery(Context context, int level) {
         try {
             Context ctx = context != null ? context : currentApp();
-            if (ctx == null) return false;
-            BatteryManager bm = ctx.getSystemService(BatteryManager.class);
-            if (bm != null) {
-                if (bm.isCharging()) return false;
-                int cap = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
-                if (cap >= 0 && cap <= 100) return cap < level;
-            }
-            Intent battery = ctx.registerReceiver(null, batteryFilter());
-            if (battery == null) return false;
-            int status = battery.getIntExtra(BatteryManager.EXTRA_STATUS, 0);
-            if (status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL) return false;
-            if (battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0) return false;
-            int rawLevel = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-            if (rawLevel < 0) return false;
-            int now = rawLevel * 100 / Math.max(1, battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100));
-            return now < level;
+            return ctx != null && belowCutoff(ctx.registerReceiver(null, batteryFilter()), level);
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    private static boolean belowCutoff(Intent battery, int cutoff) {
+        return battery != null && belowCutoff(cutoff, battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0),
+                battery.getIntExtra(BatteryManager.EXTRA_STATUS, 0), battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1),
+                battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100));
+    }
+
+    /** True when the phone runs on battery below {@code cutoff} percent; an unknown level never hides the AOD. */
+    static boolean belowCutoff(int cutoff, int plugged, int status, int rawLevel, int scale) {
+        if (plugged != 0 || rawLevel < 0 || status == BatteryManager.BATTERY_STATUS_CHARGING
+                || status == BatteryManager.BATTERY_STATUS_FULL) return false;
+        return rawLevel * 100 / Math.max(1, scale) < cutoff;
+    }
+
+    private static BroadcastReceiver cutoffReceiver;
+    private static Context cutoffContext;
+    private static WeakReference<Object> cutoffController;
+
+    /** The cutoff was only checked when the AOD appeared; a level that drops below it later hides the AOD too. */
+    private static void watchCutoff(Context context, Object controller, Method show, int level) {
+        Context base = context != null ? context : currentApp();
+        if (base == null) return;
+        synchronized (AodHooks.class) {
+            if (cutoffReceiver != null && cutoffController != null && cutoffController.get() == controller) return;
+        }
+        stopCutoffWatch();
+        Context app = base.getApplicationContext() != null ? base.getApplicationContext() : base;
+        WeakReference<Object> ctrlRef = new WeakReference<>(controller);
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context c, Intent battery) {
+                if (!belowCutoff(battery, level)) return;
+                stopCutoffWatch();
+                Object target = ctrlRef.get();
+                if (target != null) postHideAfterTransition(app, target, show, false);
+            }
+        };
+        synchronized (AodHooks.class) {
+            if (cutoffReceiver != null) return;
+            cutoffReceiver = receiver;
+            cutoffContext = app;
+            cutoffController = ctrlRef;
+        }
+        try {
+            app.registerReceiver(receiver, batteryFilter(), null, mainHandler(), Context.RECEIVER_NOT_EXPORTED);
+        } catch (Throwable t) {
+            synchronized (AodHooks.class) {
+                if (cutoffReceiver == receiver) {
+                    cutoffReceiver = null;
+                    cutoffContext = null;
+                    cutoffController = null;
+                }
+            }
+            Log.w("XSecurity", "AOD battery cutoff", t);
+        }
+    }
+
+    private static void stopCutoffWatch() {
+        BroadcastReceiver receiver;
+        Context app;
+        synchronized (AodHooks.class) {
+            receiver = cutoffReceiver;
+            app = cutoffContext;
+            cutoffReceiver = null;
+            cutoffContext = null;
+            cutoffController = null;
+        }
+        unregisterQuietly(app, receiver);
     }
 }

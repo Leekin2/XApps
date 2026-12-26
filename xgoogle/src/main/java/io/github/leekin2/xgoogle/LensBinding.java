@@ -131,14 +131,15 @@ final class LensBinding {
         return false;
     }
 
-    /** Three or four leading references, a run of boolean flags, and one trailing reference. */
+    /** Three to six leading references, a run of boolean flags, and one trailing reference (rule from Coogle 1.6.0). */
     static boolean isTalkConstructor(Class<?>[] p) {
-        // Talk controller layouts seen so far: three leading references with 2/6/10 flags (17.67–17.70);
-        // four leading references with 10+ flags (17.72–17.84+).
-        boolean known = p.length == 6 || p.length == 10 || p.length == 14 || (p.length >= 15 && p.length <= 24);
-        if (!known || p[p.length - 1].isPrimitive()) return false;
-        int flagsStart = p.length >= 15 ? 4 : 3;
-        for (int i = 0; i < flagsStart; i++) if (p[i].isPrimitive()) return false;
+        // Layouts seen so far: three references with 2/6/10 flags (17.67-17.70), four with 10+ flags (17.72-17.84+).
+        if (p.length < 6 || p.length > 32) return false;
+        Class<?> last = p[p.length - 1];
+        if (last.isPrimitive() || last == Boolean.class) return false;
+        int flagsStart = 0;
+        while (flagsStart < p.length - 1 && !p[flagsStart].isPrimitive()) flagsStart++;
+        if (flagsStart < 3 || flagsStart > 6 || p.length - 1 - flagsStart < 2) return false;
         for (int i = flagsStart; i < p.length - 1; i++) if (p[i] != boolean.class) return false;
         return true;
     }

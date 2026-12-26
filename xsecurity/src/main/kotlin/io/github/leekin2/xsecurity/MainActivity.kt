@@ -15,6 +15,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.github.leekin2.xapps.common.DeviceCapabilities
+import io.github.leekin2.xapps.common.RootShell
 import io.github.leekin2.xsecurity.ui.Actions
 import io.github.leekin2.xsecurity.ui.AppEntry
 import io.github.leekin2.xsecurity.ui.AppLanguage
@@ -142,8 +143,12 @@ open class MainActivity : ComponentActivity() {
                     || values[Features.HOME_PRESTART] == true || values[Features.HOME_REPORT] == true))
                 listOf("com.miui.home") else emptyList()
             val backup = if (values[Features.BACKUP_SEARCH] == true) listOf("com.miui.backup") else emptyList()
+            val recorder = if (values[Features.REC_PAUSE] == true || values[Features.REC_FPS_120] == true
+                    || values[Features.REC_DRAW] == true || values[Features.REC_HIDE_STATUS_BAR] == true
+                    || values[Features.REC_HIDE_NOTIFICATIONS] == true)
+                listOf("com.miui.screenrecorder") else emptyList()
             val flagship = if (values[Features.GALLERY_EDITOR_UNLOCK] == true) FlagshipAppHooks.PACKAGES else emptySet()
-            supported + privacy + gameCenter + keyboard + screenshot + launcher + backup + flagship
+            supported + privacy + gameCenter + keyboard + screenshot + launcher + backup + recorder + flagship
         }
     }
     private var preferences: SharedPreferences? = null
@@ -636,7 +641,14 @@ open class MainActivity : ComponentActivity() {
                 }
             }
         ) {
-            val saved = runCatching { remote.edit().putInt(intKey, value).commit() }.getOrDefault(false)
+            val saved = runCatching {
+                val edit = remote.edit().putInt(intKey, value)
+                if (intKey == Features.AOD_KITS_Y) {
+                    val curStyles = remote.getString(Features.AOD_KITS_STYLES, "") ?: ""
+                    edit.putString(Features.AOD_KITS_STYLES, KitLayout.clearStyles(curStyles, true, false))
+                }
+                edit.commit()
+            }.getOrDefault(false)
             if (saved) {
                 local.edit().putInt(intKey, value).apply()
             } else {
@@ -678,7 +690,10 @@ open class MainActivity : ComponentActivity() {
             try {
                 val intent = Intent(AodOverlay.ACTION_KITS).setPackage(targetPkg)
                 if (enabled != null) intent.putExtra("enabled", enabled)
-                if (y != null) intent.putExtra("y", y)
+                if (y != null) {
+                    intent.putExtra("y", y)
+                    intent.putExtra("y_all", true)
+                }
                 if (chargingPos != null) intent.putExtra("charging_pos", chargingPos)
                 if (glowColor != null) intent.putExtra("glow_color", glowColor)
                 if (nowPlayingStyle != null) intent.putExtra("now_playing_style", nowPlayingStyle)
@@ -798,7 +813,8 @@ open class MainActivity : ComponentActivity() {
     }
 
     private fun runRoot(cmd: String): Pair<Int, String> {
-        val process = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+        val process = ProcessBuilder("su", "-c", RootShell.bounded(cmd, ROOT_TIMEOUT_SECONDS.toInt()))
+            .redirectErrorStream(true).start()
         try {
             runCatching { process.outputStream.close() }
             val out = StringBuilder()

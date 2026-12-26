@@ -381,7 +381,15 @@ final class FindDeviceHooks {
             }
             return result;
         });
-        hooks.install(list.getDeclaredMethod("convertCoordinate", String.class, String.class, double[].class), chain -> {
+        Method convert;
+        try {
+            convert = list.getDeclaredMethod("convertCoordinate", String.class, String.class, double[].class);
+        } catch (NoSuchMethodException moved) {
+            // Since 20.16 the app checks the place itself and converts only points inside China.
+            hooks.info("Find Device: the app leaves points outside China alone");
+            return;
+        }
+        hooks.install(convert, chain -> {
             double[] point = (double[]) chain.getArg(2); // longitude, latitude
             return point != null && point.length == 2 && !inMainland(point[1], point[0]) ? point.clone() : chain.proceed();
         });

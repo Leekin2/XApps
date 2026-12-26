@@ -67,14 +67,20 @@ final class SecurityHooks {
             run("daily data limit row", this::dailyDataLimitRow);
         if (in(here, MAIN) && Features.enabled(Features.APP_BATCH)) run("batch app actions", () -> new BatchActions(hooks, loader).install());
         if (in(here, MAIN) && Features.enabled(Features.BATTERY_LIVE)) run("live battery info", () -> new BatteryLive(hooks, loader).install());
+        if (in(here, REMOTE) && Features.enabled(Features.BATTERY_LIVE)) run("daily battery record", () -> BatteryLive.recordDaily(hooks));
+        if (in(here, REMOTE) && Features.enabled(Features.VIDEO_SLEEP_LOCK)) run("video sleep timer", () -> VideoTools.keepTimer(hooks));
         if (in(here, MAIN) && Features.enabled(Features.CRASH_LOGS)) run("crash logs", () -> new CrashLogs(hooks, loader).install());
         if (in(here, MAIN) && Features.enabled(Features.NET_LIVE_SPEED)) run("live network speed", () -> NetSpeedHooks.install(hooks, loader));
-        if (in(here, MAIN | REMOTE) && Features.enabled(Features.BUBBLES_ALL_APPS)) run("bubbles all apps", () -> BubblesHooks.install(hooks, loader));
+        // The app list page and the bubble service both run in :ui.
+        if (in(here, MAIN | REMOTE | UI) && Features.enabled(Features.BUBBLES_ALL_APPS)) run("bubbles all apps", () -> BubblesHooks.install(hooks, loader));
         if (in(here, MAIN) && Features.enabled(Features.SEC_HOME_CUBE)) run("home 3D cube", () -> HomeCubeHooks.install(hooks, loader));
         if (in(here, MAIN) && Features.enabled(Features.APPLOCK_SCRAMBLE)) run("app lock scramble", () -> new SecurityExtraHooks(hooks, loader).appLockScramble());
         if (in(here, MAIN | REMOTE | POWER_PROC) && Features.enabled(Features.LOW_BATTERY_QUIET)) run("quiet low battery", () -> new SecurityExtraHooks(hooks, loader).quietLowBattery());
         if (in(here, REMOTE) && Features.enabled(Features.NET_QUOTA_KEEP) && hasTelephony) run("keep mobile data", () -> new SecurityExtraHooks(hooks, loader).keepMobileData());
         if (in(here, REMOTE) && Features.enabled(Features.NET_HOTSPOT_KEEP) && hasTelephony) run("keep hotspot", () -> new SecurityExtraHooks(hooks, loader).keepHotspot());
+        // Usage is checked in .remote, the process that stays alive and holds Xiaomi's firewall.
+        if (in(here, MAIN | REMOTE) && Features.enabled(Features.DAILY_DATA_LIMIT)) run("daily mobile data limit", () -> DailyDataLimit.hookEnhancedDailyData(hooks, loader, in(here, REMOTE)));
+        else if (in(here, REMOTE)) run("daily mobile data limit off", () -> DailyDataLimit.releaseWhenOff(hooks, dataDir));
         if (in(here, MAIN) && Features.enabled(Features.NET_APP_CONTROLS)) run("per-app network controls", () -> new NetworkControlHooks(hooks, loader).install());
         if (in(here, BOOT) && Features.enabled(Features.SIM_SUCCESS_DIALOG_OFF) && hasTelephony) run("SIM verification dialog", this::simSuccessDialog);
         boolean needsRankScan = in(here, MAIN | REMOTE | POWER_PROC) && Features.enabled(Features.BATTERY_RANKING);
@@ -115,7 +121,6 @@ final class SecurityHooks {
             if (in(here, MAIN | REMOTE) && Features.enabled(Features.CHARGE_LIMIT)) run("charge limit " + Features.chargeLimit() + "%", () -> kashi.chargeLimit(targets));
             if (in(here, MAIN) && Features.enabled(Features.FORCE_CN_PERM)) run("China permission editor row", () -> kashi.forceCnPermissions(targets));
             if (Features.enabled(Features.PANEL_GLASS_BLUR)) run("toolbox glass blur", () -> kashi.panelGlassBlur(targets));
-            if (in(here, MAIN | REMOTE) && Features.enabled(Features.DAILY_DATA_LIMIT)) run("daily mobile data limit", () -> DailyDataLimit.hookEnhancedDailyData(hooks, loader, in(here, MAIN)));
             if (Features.enabled(Features.GAME_MEDIA)) run("game toolbox media controls", () -> kashi.gameMedia(targets));
             if (Features.enabled(Features.GAME_SESSION_SUMMARY)) run("game session summary", () -> kashi.gameSession(targets));
             if (Features.enabled(Features.GAME_SHADE_BUTTON)) run("game toolbox shade button", () -> kashi.gameShade(targets));
@@ -128,7 +133,10 @@ final class SecurityHooks {
             if (Features.enabled(Features.GT_TOUCH)) run("game touch", () -> alwaysTrue(targets, "gt_touch", "support_touchfeature_gamemode"));
             if (Features.enabled(Features.GT_MI_TIME)) run("game Mi time", () -> alwaysTrue(targets, "gt_mitime", "support_game_mi_time"));
             if (in(here, MAIN) && Features.enabled(Features.APP_INFO)) run("hide duplicate default row", () -> hideDuplicateDefaultRow(targets));
-            if (in(here, MAIN | REMOTE) && Features.enabled(Features.ROOT_CHECK_OFF)) run("root check off", () -> alwaysFalse(targets, "root_check", "key_check_item_root"));
+            if (in(here, MAIN | REMOTE) && Features.enabled(Features.ROOT_CHECK_OFF)) {
+                run("root check off", () -> alwaysFalse(targets, "root_check", "key_check_item_root"));
+                rootBinaryCheckOff(targets);
+            }
             if (in(here, MAIN | REMOTE) && Features.enabled(Features.USB_INSTALL_CHECK_OFF)) run("USB install check off", () -> alwaysFalse(targets, "usb_install_check", "permcenter_install_intercept_enabled"));
             if (in(here, MAIN) && Features.enabled(Features.SECOND_SPACE)) run("second space", () -> secondSpace(targets));
             if (in(here, REMOTE) && Features.enabled(Features.DATA_USAGE)) run("data usage in control center", () -> dataUsage(targets));
@@ -426,30 +434,47 @@ final class SecurityHooks {
 
     private static final String RECENTS_BLUR_KEY = "miui_recents_privacy_thumbnail_blur";
 
+    /**
+     * Security keeps the list in Settings.System and writes it at every start; it empties the
+     * Settings.Secure copy, which only older versions read. So Secure counts only while System has none.
+     */
     private static boolean isAppPreviewBlurred(Context ctx, String pkg) {
         try {
-            String raw = android.provider.Settings.Secure.getString(ctx.getContentResolver(), RECENTS_BLUR_KEY);
-            if (raw == null || raw.isEmpty()) return false;
-            for (String item : raw.split(",")) {
-                if (pkg.equals(item.trim())) return true;
-            }
+            android.content.ContentResolver resolver = ctx.getContentResolver();
+            String list = android.provider.Settings.System.getString(resolver, RECENTS_BLUR_KEY);
+            if (list == null) list = android.provider.Settings.Secure.getString(resolver, RECENTS_BLUR_KEY);
+            return blurList(list).contains(pkg);
         } catch (Throwable ignored) { }
         return false;
     }
 
     private static void setAppPreviewBlurred(Context ctx, String pkg, boolean blur) {
         try {
-            String raw = android.provider.Settings.Secure.getString(ctx.getContentResolver(), RECENTS_BLUR_KEY);
-            java.util.LinkedHashSet<String> set = new java.util.LinkedHashSet<>();
-            if (raw != null && !raw.isEmpty()) {
-                for (String item : raw.split(",")) {
-                    String t = item.trim();
-                    if (!t.isEmpty()) set.add(t);
-                }
+            android.content.ContentResolver resolver = ctx.getContentResolver();
+            String list = android.provider.Settings.System.getString(resolver, RECENTS_BLUR_KEY);
+            if (list != null) {
+                android.provider.Settings.System.putString(resolver, RECENTS_BLUR_KEY, withBlur(list, pkg, blur));
+            } else {
+                list = android.provider.Settings.Secure.getString(resolver, RECENTS_BLUR_KEY);
+                android.provider.Settings.Secure.putString(resolver, RECENTS_BLUR_KEY, withBlur(list, pkg, blur));
             }
-            if (blur) set.add(pkg); else set.remove(pkg);
-            android.provider.Settings.Secure.putString(ctx.getContentResolver(), RECENTS_BLUR_KEY, String.join(",", set));
         } catch (Throwable ignored) { }
+    }
+
+    static java.util.Set<String> blurList(String raw) {
+        java.util.Set<String> set = new java.util.LinkedHashSet<>();
+        if (raw == null) return set;
+        for (String item : raw.split(",")) {
+            String t = item.trim();
+            if (!t.isEmpty()) set.add(t);
+        }
+        return set;
+    }
+
+    static String withBlur(String raw, String pkg, boolean blur) {
+        java.util.Set<String> set = blurList(raw);
+        if (blur) set.add(pkg); else set.remove(pkg);
+        return String.join(",", set);
     }
 
     private static final int DISABLE_ID = 6;
@@ -1472,13 +1497,15 @@ final class SecurityHooks {
             if (cycles < 0) {
                 cycles = readBatteryStickyExtra(ctx, "android.os.extra.CYCLE_COUNT", -1);
             }
+            String[] words = BatteryLive.words();
+            String actualTitle = words[9], designTitle = words[8];
             boolean needCycles = cycles >= 0 && findPreference.invoke(self, "reference_cycle_count") == null;
             boolean needFull = !batteryLiveHandlesCapacity && full > 0
                     && findPreference.invoke(self, "xsecurity_battery_actual") == null
-                    && findPreference.invoke(self, "xsecurity_" + "Actual battery capacity".hashCode()) == null;
+                    && findPreference.invoke(self, "xsecurity_" + actualTitle.hashCode()) == null;
             boolean needDesign = !batteryLiveHandlesCapacity && design > 0
                     && findPreference.invoke(self, "xsecurity_battery_design") == null
-                    && findPreference.invoke(self, "xsecurity_" + "Battery design capacity".hashCode()) == null;
+                    && findPreference.invoke(self, "xsecurity_" + designTitle.hashCode()) == null;
             if (!needCycles && !needFull && !needDesign) return result;
             // Same place and wording as the modded app: inside Xiaomi's own "Battery info" card, after
             // its rows (health %, temperature, charges today): Cycles, Actual / design capacity.
@@ -1501,10 +1528,10 @@ final class SecurityHooks {
             }
             if (needFull)
                 row(ctx, newText, setTitle, setKey, setSelectable, setPersistent, setText, add, section,
-                        "Actual battery capacity", full + "mAh");
+                        actualTitle, full + " mAh");
             if (needDesign)
                 row(ctx, newText, setTitle, setKey, setSelectable, setPersistent, setText, add, section,
-                        "Battery design capacity", design + "mAh");
+                        designTitle, design + " mAh");
             return result;
         });
     }
@@ -1776,6 +1803,37 @@ final class SecurityHooks {
             hooked++;
         }
         if (hooked == 0) throw new NoSuchMethodException("No getter reads " + key);
+    }
+
+    static final String ROOT_BIN_ANCHOR = "/system/bin/";
+
+    /**
+     * Security Center's own root checks that look for the su binary. The shared risk-app scan other
+     * apps ask for (MiSafetyDetectService) is left alone: answering it early would skip its caller check.
+     */
+    private void rootBinaryCheckOff(DexTargets targets) {
+        try {
+            List<Method> binChecks = targets.usingStrings("root_check_bin_v1", "boolean", ROOT_BIN_ANCHOR);
+            if (binChecks.isEmpty()) {
+                hooks.info("root binary check (/system/bin/) absent on this build; stock behaviour kept");
+            } else {
+                int hooked = 0;
+                for (Method method : binChecks) {
+                    if (method == null) continue;
+                    try {
+                        hooks.constant(method, false);
+                        hooked++;
+                    } catch (Throwable ignored) { }
+                }
+                if (hooked == 0) {
+                    hooks.info("root binary check (/system/bin/) could not be hooked; stock behaviour kept");
+                } else {
+                    hooks.info("root binary check (/system/bin/) ready (hooks=" + hooked + ")");
+                }
+            }
+        } catch (Throwable failure) {
+            hooks.info("root binary check (/system/bin/) skipped: " + failure.getMessage());
+        }
     }
 
     /** The "SIM security verification completed" dialog shown after boot closes at once. */

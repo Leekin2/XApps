@@ -232,7 +232,7 @@ final class IconServer {
                 } catch (SocketTimeoutException idle) {
                     consecutiveIoErrors = 0;
                     // Re-check absolute deadline on the next iteration (serve() may have extended it).
-                } catch (IOException e) {
+                } catch (Exception e) {
                     if (socket.isClosed()) break;
                     consecutiveIoErrors++;
                     if (consecutiveIoErrors >= MAX_CONSECUTIVE_ACCEPT_ERRORS) break;
@@ -243,7 +243,7 @@ final class IconServer {
                         Thread.currentThread().interrupt();
                         break;
                     }
-                } catch (Exception ignored) { }
+                }
             }
         } finally {
             synchronized (IconServer.class) {

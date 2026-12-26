@@ -2,9 +2,9 @@
 # A reset leaves the Google apps without their permissions (China ROMs have no Google setup
 # wizard to grant them), and HyperOS keeps asking before Google may see the installed apps,
 # show on the lock screen or start from the background, even after "always allow".
-# Runtime permissions are granted once per installed version, so a permission the user
-# revokes later stays revoked until that app updates. HyperOS's own app ops are allowed on
-# every boot, because HyperOS resets them.
+# The first time an app is seen, all its permissions and HyperOS app ops are allowed. Later on the
+# user's own choice counts: an update only grants permissions the user never answered, and only app
+# ops HyperOS set back to "ask" are allowed again at boot.
 STATE=/data/adb/xgoogle_granted
 DIR=${0%/*}
 [ "$DIR" = "$0" ] && DIR=.
@@ -21,6 +21,15 @@ trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 trap 'cleanup; exit 129' HUP
 touch "$STATE" 2>/dev/null || true
+# Drops the package's line from the state file and writes the given new line, if any.
+set_state() {
+    pkg_re=$(printf '%s' "$1" | sed 's/\./\\./g')
+    if { grep -v "^$pkg_re " "$STATE" 2>/dev/null || true; [ -z "$2" ] || printf '%s %s\n' "$1" "$2"; } > "$TMP_STATE"; then
+        mv -f "$TMP_STATE" "$STATE" || rm -f "$TMP_STATE"
+    else
+        rm -f "$TMP_STATE"
+    fi
+}
 # International ROMs ship Google's calendar sync adapter, so Google accounts sync into the system
 # calendar. It is installed once: if the user uninstalls it, it stays uninstalled.
 if ! grep -Fqx "installed $CALENDAR" "$STATE" 2>/dev/null && [ -f "$DIR/calendar/GoogleCalendarSyncAdapter.apk" ]; then
@@ -46,20 +55,24 @@ for pkg in com.google.android.googlequicksearchbox com.google.android.gms com.go
         com.google.android.apps.photos com.google.android.apps.walletnfcrel \
         com.google.android.documentsui com.android.documentsui com.google.android.projection.gearhead "$CALENDAR" \
         com.android.hotwordenrollment.xgoogle com.android.hotwordenrollment.okgoogle; do
-    pm path "$pkg" > /dev/null 2>&1 || continue
+    known=0
+    grep -Fq "$pkg versionCode=" "$STATE" 2>/dev/null && known=1
+    if ! pm path "$pkg" > /dev/null 2>&1; then
+        # Uninstalled (and PackageManager is answering): a later install starts over.
+        [ "$known" = 1 ] && pm path android > /dev/null 2>&1 && set_state "$pkg" ""
+        continue
+    fi
     dumpsys -t 10 package "$pkg" 2>/dev/null | cat > "$TMP_DUMP"
     version=$(grep -o 'versionCode=[0-9]*' "$TMP_DUMP" 2>/dev/null | head -n 1 | tr -d '\r')
     if [ -n "$version" ] && ! grep -Fqx "$pkg $version" "$STATE" 2>/dev/null; then
+        answered='^$'
+        [ "$known" = 1 ] && answered='USER_SET|USER_FIXED'
         # Fixed, hard-restricted and install-time permissions refuse the grant; that is fine.
-        for perm in $(grep -o '[a-zA-Z0-9_.]*: granted=false' "$TMP_DUMP" | cut -d: -f1 | sort -u); do
+        # Only user 0 is read: a cloned app or a second space answers the same permissions on its own.
+        for perm in $(sed -n '/^ *User 0:/,/^ *User [1-9]/p' "$TMP_DUMP" | grep -o '[a-zA-Z0-9_.]*: granted=false.*' | grep -vE "$answered" | cut -d: -f1 | sort -u); do
             pm grant --user 0 "$pkg" "$perm" > /dev/null 2>&1
         done
-        pkg_re=$(printf '%s' "$pkg" | sed 's/\./\\./g')
-        if { grep -v "^$pkg_re " "$STATE" 2>/dev/null || true; printf '%s %s\n' "$pkg" "$version"; } > "$TMP_STATE"; then
-            mv -f "$TMP_STATE" "$STATE" || rm -f "$TMP_STATE"
-        else
-            rm -f "$TMP_STATE"
-        fi
+        set_state "$pkg" "$version"
     fi
     rm -f "$TMP_DUMP"
     case "$pkg" in
@@ -69,7 +82,10 @@ for pkg in com.google.android.googlequicksearchbox com.google.android.gms com.go
             done
             ;;
     esac
-    for op in $(appops get "$pkg" 2>/dev/null | grep -oE 'MIUIOP\([0-9]+\): (ask|ignore|deny)' | grep -oE '[0-9]+'); do
+    # Play services stay fully allowed: every other Google app depends on them.
+    modes='ask|ignore|deny'
+    [ "$known" = 1 ] && [ "$pkg" != com.google.android.gms ] && [ "$pkg" != com.google.android.gsf ] && modes=ask
+    for op in $(appops get "$pkg" 2>/dev/null | grep -oE "MIUIOP\([0-9]+\): ($modes)" | grep -oE '[0-9]+'); do
         appops set "$pkg" "$op" allow > /dev/null 2>&1
     done
 done

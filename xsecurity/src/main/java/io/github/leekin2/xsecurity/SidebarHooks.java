@@ -54,7 +54,11 @@ final class SidebarHooks {
     private static final int MAX = 50;
     private static final int SIDEBAR_WIDTH_2COL_DP = 132;
     private static final int HEADER_HEIGHT_2X2_DP = 84;
-    private static final int HEADER_HEIGHT_SINGLE_DP = 46;
+    private static final int HEADER_HEIGHT_SINGLE_DP = 44;
+    /** Room around the app list with our buttons: 10 above and 6 below them, 2 + 4 padding, 70 under the list. */
+    private static final int LIST_SURROUND_DP = 92;
+    /** Room around the stock list: 12 padding and 60 under it. */
+    private static final int STOCK_SURROUND_DP = 72;
     private static volatile Handler mainHandler;
 
     private static Handler mainHandler() {
@@ -191,11 +195,11 @@ final class SidebarHooks {
         return new File(app.getFilesDir(), CLIPS + ".lock");
     }
 
+    /** Null when the saved history could not be read: the caller must not write over it then. */
     private static List<Clip> readClipsLocked(Context context) {
-        List<Clip> out = new ArrayList<>();
+        String raw;
         try {
             File file = clipFile(context);
-            String raw;
             if (file.isFile() && file.length() < 8 * 1024 * 1024) {
                 raw = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
             } else if (!file.exists()) {
@@ -207,16 +211,26 @@ final class SidebarHooks {
                 // Oversized file: abort read rather than silently wiping pinned clips on next write.
                 return null;
             }
-            JSONArray array = new JSONArray(raw);
-            for (int i = 0; i < array.length(); i++) {
-                JSONObject o = array.getJSONObject(i);
-                Clip c = new Clip();
-                c.text = o.getString("t");
-                c.pinned = o.optBoolean("p");
-                c.time = o.optLong("d");
-                out.add(c);
-            }
-        } catch (Throwable ignored) { }
+        } catch (Throwable unreadable) {
+            return null;
+        }
+        return parseClips(raw);
+    }
+
+    /** A damaged entry is left out on its own; the ones after it stay. */
+    private static List<Clip> parseClips(String raw) {
+        List<Clip> out = new ArrayList<>();
+        JSONArray array;
+        try { array = new JSONArray(raw); } catch (org.json.JSONException damaged) { return out; }
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject o = array.optJSONObject(i);
+            if (o == null || !o.has("t")) continue;
+            Clip c = new Clip();
+            c.text = o.optString("t");
+            c.pinned = o.optBoolean("p");
+            c.time = o.optLong("d");
+            out.add(c);
+        }
         return out;
     }
 
@@ -304,19 +318,25 @@ final class SidebarHooks {
     /** Title, empty, copied, pin, unpin, delete, clear, clear question, copy. */
     private static String[] words() {
         switch (java.util.Locale.getDefault().getLanguage()) {
-            case "tr": return new String[] {"Pano geçmişi", "Henüz kopyalanan bir şey yok", "Kopyalandı", "Sabitle", "Sabitlemeyi kaldır", "Sil", "Temizle", "Sabitlenmemiş tüm kayıtlar silinsin mi?", "Kopyala"};
-            case "ru": return new String[] {"История буфера", "Пока ничего не скопировано", "Скопировано", "Закрепить", "Открепить", "Удалить", "Очистить", "Удалить все незакреплённые записи?", "Копировать"};
-            case "es": return new String[] {"Historial del portapapeles", "Aún no se ha copiado nada", "Copiado", "Fijar", "Desfijar", "Eliminar", "Borrar", "¿Borrar todo lo no fijado?", "Copiar"};
-            case "zh": return new String[] {"剪贴板历史", "还没有复制内容", "已复制", "置顶", "取消置顶", "删除", "清空", "清空所有未置顶的记录？", "复制"};
-            default: return new String[] {"Clipboard history", "Nothing copied yet", "Copied", "Pin", "Unpin", "Delete", "Clear", "Clear everything that is not pinned?", "Copy"};
+            case "tr": return new String[] {"Pano geçmişi", "Henüz kopyalanan bir şey yok", "Kopyalandı", "Sabitle", "Sabitlemeyi kaldır", "Sil", "Temizle", "Sabitlenmemiş tüm kayıtlar silinsin mi?", "Kopyala", "Ekran kaydedici açılamadı"};
+            case "ru": return new String[] {"История буфера", "Пока ничего не скопировано", "Скопировано", "Закрепить", "Открепить", "Удалить", "Очистить", "Удалить все незакреплённые записи?", "Копировать", "Не удалось открыть запись экрана"};
+            case "es": return new String[] {"Historial del portapapeles", "Aún no se ha copiado nada", "Copiado", "Fijar", "Desfijar", "Eliminar", "Borrar", "¿Borrar todo lo no fijado?", "Copiar", "No se pudo abrir la grabadora de pantalla"};
+            case "zh": return new String[] {"剪贴板历史", "还没有复制内容", "已复制", "置顶", "取消置顶", "删除", "清空", "清空所有未置顶的记录？", "复制", "无法打开屏幕录制"};
+            default: return new String[] {"Clipboard history", "Nothing copied yet", "Copied", "Pin", "Unpin", "Delete", "Clear", "Clear everything that is not pinned?", "Copy", "Could not open the screen recorder"};
         }
     }
 
-    private static void showHistory(Context context) {
-        showHistory(context, null);
+    private static void showHistory(Context context, ViewGroup sidebarPanel) {
+        List<View> hiddenSiblings = new ArrayList<>();
+        try {
+            openHistory(context, sidebarPanel, hiddenSiblings);
+        } catch (Throwable t) {
+            for (View v : hiddenSiblings) v.setVisibility(View.VISIBLE);
+            android.util.Log.w("XSecurity", "clipboard history", t);
+        }
     }
 
-    private static void showHistory(Context context, ViewGroup sidebarPanel) {
+    private static void openHistory(Context context, ViewGroup sidebarPanel, List<View> hiddenSiblings) {
         android.app.Dialog existing = activeHistoryDialog.get();
         if (existing != null && existing.isShowing()) {
             try { existing.dismiss(); } catch (Throwable ignored) { }
@@ -328,7 +348,6 @@ final class SidebarHooks {
 
         // If Video Toolbox (or another right-hand panel) is open beside the sidebar, temporarily
         // hide it so it does not bleed behind the frosted-glass clipboard panel.
-        List<View> hiddenSiblings = new ArrayList<>();
         if (sidebarPanel != null && sidebarPanel.getParent() instanceof ViewGroup) {
             ViewGroup container = (ViewGroup) sidebarPanel.getParent();
             for (int i = 0; i < container.getChildCount(); i++) {
@@ -915,7 +934,7 @@ final class SidebarHooks {
         View existingHeader = panel.findViewWithTag(HEADER);
         int headerHeight = 0;
         if (showHeader) {
-            headerHeight = useGrid ? Math.round(HEADER_HEIGHT_2X2_DP * dp) : Math.round(44 * dp);
+            headerHeight = Math.round((useGrid ? HEADER_HEIGHT_2X2_DP : HEADER_HEIGHT_SINGLE_DP) * dp);
             if (existingHeader == null) {
                 existingHeader = buildHeader(panel, context, dark, dp, useGrid, headerHeight);
                 FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
@@ -1120,7 +1139,7 @@ final class SidebarHooks {
                     .setPackage("com.miui.screenrecorder").putExtra("is_start_immediately", true);
             context.startForegroundService(intent);
         } catch (Throwable t) {
-            Toast.makeText(context, "Screen recorder unavailable", Toast.LENGTH_SHORT).show();
+            Toast.makeText(context, words()[9], Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -1311,12 +1330,12 @@ final class SidebarHooks {
                         if (maxH > 0 && h >= maxH) {
                             out = maxH;
                         } else {
-                            int approxItems = Math.max(1, Math.round((h - 72f * dp) / (60f * dp)));
+                            int approxItems = Math.max(1, Math.round((h - STOCK_SURROUND_DP * dp) / (60f * dp)));
                             int rows = (approxItems + 1) / 2;
-                            out = Math.round((100f + rows * 60f + 72f) * dp);
+                            out = Math.round((HEADER_HEIGHT_2X2_DP + LIST_SURROUND_DP + rows * 60f) * dp);
                         }
                     } else {
-                        out = h + Math.round((HEADER_HEIGHT_SINGLE_DP + 14) * dp);
+                        out = h + Math.round((HEADER_HEIGHT_SINGLE_DP + LIST_SURROUND_DP - STOCK_SURROUND_DP) * dp);
                     }
                     if (maxH > 0) out = Math.min(out, maxH);
                     return out;

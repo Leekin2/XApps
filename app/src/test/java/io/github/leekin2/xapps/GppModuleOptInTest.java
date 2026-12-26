@@ -59,10 +59,14 @@ public class GppModuleOptInTest {
     public void allGppModuleScriptsAreStrictLfZeroEmojiAndPassShN() throws Exception {
         String[] scripts = {
                 "post-fs-data.sh",
+                "late-load.sh",
                 "boot-completed.sh",
                 "customize.sh",
                 "sync-gpp-games.sh",
+                "systemize-caption.sh",
+                "status.sh",
                 "common.sh",
+                "prepare-audio.sh",
                 "uninstall.sh"
         };
         String shBin = resolvePosixSh();
@@ -731,6 +735,159 @@ public class GppModuleOptInTest {
         }
     }
 
+    /** Powered-off finding is only promised where the vendor manifest lists the Bluetooth finder HAL. */
+    @Test
+    public void postFsDataDeclaresPoweredOffFindingOnlyWithTheFinderHal() throws Exception {
+        assertTrue(postFsPropsWithVendorManifest("android.hardware.bluetooth.finder")
+                .contains("persist.bluetooth.finder.supported"));
+        assertFalse(postFsPropsWithVendorManifest("android.hardware.bluetooth.audio")
+                .contains("persist.bluetooth.finder.supported"));
+        assertFalse(postFsPropsWithVendorManifest(null).contains("persist.bluetooth.finder.supported"));
+    }
+
+    /**
+     * One file below system/vendor or system/odm makes overlay mount modules cover that whole partition, GPU
+     * driver included. That is what separated the crashing Chrome of #6 from a working one.
+     */
+    @Test
+    public void audioPatchIsMountedFileByFileAndNeverThroughVendorOrOdm() throws Exception {
+        Path module = resolveModuleFile("post-fs-data.sh").getParent();
+        for (String dir : new String[] {"system/vendor", "system/odm", "vendor", "odm"}) {
+            assertFalse("module/" + dir + " must not exist", Files.exists(module.resolve(dir)));
+        }
+        String prepare = Files.readString(resolveModuleFile("prepare-audio.sh"), StandardCharsets.UTF_8);
+        String postFs = Files.readString(resolveModuleFile("post-fs-data.sh"), StandardCharsets.UTF_8);
+        assertTrue(prepare.contains("target=\"$MODDIR/audio-patched/$rel\""));
+        assertTrue(postFs.contains("\"$MODDIR/audio-patched/$part/etc/audio\"/*/resourcemanager*.xml"));
+        for (String script : new String[] {prepare, postFs}) {
+            assertFalse(script.contains("$MODDIR/system/$rel"));
+            assertFalse(script.contains("$MODDIR/system/vendor"));
+            assertFalse(script.contains("$MODDIR/system/odm"));
+        }
+    }
+
+    /** Only the file named after the phone's own sound card matters; those of Qualcomm's test boards do not. */
+    @Test
+    public void audioPatchSkipsOnlyTheFilesOfOtherKnownBoards() throws Exception {
+        String shBin = resolvePosixSh();
+        assertNotNull(shBin);
+        String prepare = Files.readString(resolveModuleFile("prepare-audio.sh"), StandardCharsets.UTF_8);
+        String functions = prepare.substring(prepare.indexOf("is_this_board() {"), prepare.indexOf("BOARD_FOUND=0"));
+        String[][] cases = {
+                {"sun_mtp", "/odm/etc/audio/sku_sun/resourcemanager_sun_mtp.xml", "keep"},
+                {"sun_mtp", "/vendor/etc/audio/sku_sun/resourcemanager_sun_qrd.xml", "skip"},
+                {"sun_mtp", "/vendor/etc/audio/sku_sun/resourcemanager_sun_qrd_sku2.xml", "skip"},
+                {"sun_mtp", "/vendor/etc/audio/sku_sun/resourcemanager_sun_cdp.xml", "skip"},
+                {"canoe_mtp", "/vendor/etc/audio/sku_alor/resourcemanager_alor_mtp.xml", "skip"},
+                {"sun_qrd_sku2", "/vendor/etc/audio/sku_sun/resourcemanager_sun_qrd.xml", "keep"},
+                {"sun_mtp", "/odm/etc/audio/sku_sun/resourcemanager_sun_mtp_dada.xml", "keep"},
+                {"sun_mtp", "/odm/etc/audio/sku_sun/resourcemanager_sun_dada.xml", "keep"},
+                {"sun_mtp", "/odm/etc/resourcemanager.xml", "keep"},
+        };
+        Path sandbox = Files.createTempDirectory("xapps-audio-board-");
+        try {
+            Path cards = writeFile(sandbox.resolve("cards"),
+                    " 0 [sunmtpsndcard  ]: sun-mtp-snd-car - sun-mtp-snd-card\n                      sun-mtp-snd-card\n");
+            String readBoard = prepare.lines().filter(line -> line.startsWith("BOARD=$(sed")).findFirst().orElseThrow()
+                    .replace("/proc/asound/cards", shellQuote(toPosixPath(shBin, cards)));
+            StringBuilder script = new StringBuilder(functions).append(readBoard).append("\necho \"$BOARD\"\n");
+            for (String[] c : cases) {
+                script.append("BOARD=").append(c[0]).append("; if is_other_board ").append(c[1])
+                        .append("; then echo skip; else echo keep; fi\n");
+            }
+            Path file = writeFile(sandbox.resolve("boards.sh"), script.toString());
+            String[] results = runShell(shBin, List.of(toPosixPath(shBin, file)), Map.of()).output.trim().split("\\s+");
+            assertEquals(cases.length + 1, results.length);
+            assertEquals("sun_mtp", results[0]);
+            for (int i = 0; i < cases.length; i++) {
+                assertEquals(cases[i][0] + " " + cases[i][1], cases[i][2], results[i + 1]);
+            }
+        } finally {
+            deleteRecursively(sandbox);
+        }
+    }
+
+    /**
+     * Android 17's second zygote keeps showing apps the mounts KernelSU hides from others, so boot-completed.sh
+     * takes the audio mounts away there, but not before the audio service runs (it has read the file by then).
+     */
+    @Test
+    public void audioMountsAreTakenAwayAfterBootOnlyWhereTheSecondZygoteRuns() throws Exception {
+        assertEquals("/odm/etc/audio/sku_canoe/resourcemanager_canoe_mtp.xml", audioFilesUnmountedAfterBoot(true, "running"));
+        assertEquals("", audioFilesUnmountedAfterBoot(false, "running"));
+        assertEquals("", audioFilesUnmountedAfterBoot(true, "restarting"));
+    }
+
+    private String audioFilesUnmountedAfterBoot(boolean secondZygote, String audioServer) throws Exception {
+        String shBin = resolvePosixSh();
+        assertNotNull(shBin);
+        String boot = Files.readString(resolveModuleFile("boot-completed.sh"), StandardCharsets.UTF_8);
+        int start = boot.indexOf("release_audio_mounts() {");
+        String function = boot.substring(start, boot.indexOf("\n}\n", start) + 3);
+        assertTrue("the function must be called", boot.contains("\n}\nrelease_audio_mounts\n"));
+        assertTrue("umount must be tried plainly first", function.contains("umount \"$audio_dst\" 2>/dev/null || umount -l"));
+        Path sandbox = Files.createTempDirectory("xapps-audio-release-");
+        try {
+            Path patched = sandbox.resolve("mod/audio-patched");
+            writeFile(patched.resolve("odm/etc/audio/sku_canoe/resourcemanager_canoe_mtp.xml"), "<a/>\n");
+            writeFile(patched.resolve("odm/etc/audio/sku_canoe/resourcemanager_canoe_mtp.xml.sha256"), "0\n");
+            // Patched, but not mounted at this boot (e.g. the stock file changed): must be left alone.
+            writeFile(patched.resolve("vendor/etc/audio/sku_canoe/resourcemanager_canoe_qrd.xml"), "<a/>\n");
+            Path mounts = writeFile(sandbox.resolve("mounts"),
+                    "/dev/block/dm-62 /data f2fs rw 0 0\n"
+                            + "/dev/block/dm-62 /odm/etc/audio/sku_canoe/resourcemanager_canoe_mtp.xml f2fs ro 0 0\n"
+                            + "/dev/block/dm-62 /odm/etc/audio/sku_canoe/resourcemanager_canoe_mtp.xml.other f2fs ro 0 0\n");
+            Path script = writeFile(sandbox.resolve("run.sh"),
+                    "MODDIR=" + shellQuote(toPosixPath(shBin, sandbox.resolve("mod"))) + "\n"
+                            + "pidof() { return " + (secondZygote ? 0 : 1) + "; }\n"
+                            + "getprop() { echo " + audioServer + "; }\n"
+                            + "readlink() { echo \"$2\"; }\n"
+                            + "umount() { echo \"$1\"; }\n"
+                            + function.replace("/proc/mounts", shellQuote(toPosixPath(shBin, mounts)))
+                            + "release_audio_mounts\n");
+            ShellResult result = runShell(shBin, List.of(toPosixPath(shBin, script)), Map.of());
+            assertEquals(result.output, 0, result.exitCode);
+            return result.output.trim();
+        } finally {
+            deleteRecursively(sandbox);
+        }
+    }
+
+    private String postFsPropsWithVendorManifest(String hal) throws Exception {
+        String shBin = resolvePosixSh();
+        assertNotNull(shBin);
+        Path sandbox = Files.createTempDirectory("xapps-postfs-finder-");
+        try {
+            Path modDir = sandbox.resolve("mod");
+            Path adbDir = sandbox.resolve("adb");
+            Path binDir = sandbox.resolve("bin");
+            Path rootDir = sandbox.resolve("root");
+            Path propLog = sandbox.resolve("resetprop.log");
+            Files.createDirectories(adbDir);
+            Files.createDirectories(binDir);
+            Files.createDirectories(rootDir);
+            setupPostFsSandbox(modDir, binDir, propLog, Map.of("ro.product.device", "xuanyuan"));
+            if (hal != null) {
+                Path manifests = rootDir.resolve("vendor/etc/vintf/manifest");
+                writeFile(manifests.resolve("a-other.xml"), "<manifest><hal><name>android.hardware.nfc</name></hal></manifest>\n");
+                writeFile(manifests.resolve("b-bluetooth.xml"), "<manifest><hal><name>" + hal + "</name></hal></manifest>\n");
+            }
+
+            Map<String, String> env = new LinkedHashMap<>();
+            env.put("PATH", toPosixPath(shBin, binDir) + ":/usr/bin:/bin");
+            env.put("XAPPS_MODDIR", toPosixPath(shBin, modDir));
+            env.put("XAPPS_ADB_DIR", toPosixPath(shBin, adbDir));
+            env.put("XAPPS_VINTF_ROOT", toPosixPath(shBin, rootDir));
+            env.put("XAPPS_RESETPROP", toPosixPath(shBin, binDir.resolve("resetprop")));
+
+            ShellResult res = runShell(shBin, List.of(toPosixPath(shBin, modDir.resolve("post-fs-data.sh"))), env);
+            assertEquals("post-fs-data.sh failed: " + res.output, 0, res.exitCode);
+            return Files.exists(propLog) ? Files.readString(propLog, StandardCharsets.UTF_8) : "";
+        } finally {
+            deleteRecursively(sandbox);
+        }
+    }
+
     private void setupPostFsSandbox(Path modDir, Path binDir, Path propLog, Map<String, String> props) throws Exception {
         Files.createDirectories(modDir);
         Files.copy(resolveModuleFile("post-fs-data.sh"), modDir.resolve("post-fs-data.sh"));
@@ -805,13 +962,13 @@ public class GppModuleOptInTest {
         return out;
     }
 
-    private static Path resolveModuleFile(String name) {
+    static Path resolveModuleFile(String name) {
         Path rel = Path.of("module", name);
         if (Files.isRegularFile(rel)) return rel.toAbsolutePath().normalize();
         return Path.of("..", "module", name).toAbsolutePath().normalize();
     }
 
-    private static String resolvePosixSh() {
+    static String resolvePosixSh() {
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
         if (os.contains("win")) {
             String[] candidates = {
@@ -828,7 +985,7 @@ public class GppModuleOptInTest {
         return new File("/bin/sh").isFile() ? "/bin/sh" : "sh";
     }
 
-    private static String toPosixPath(String shBin, Path path) {
+    static String toPosixPath(String shBin, Path path) {
         String abs = path.toAbsolutePath().normalize().toString();
         if (shBin != null && shBin.toLowerCase(Locale.ROOT).endsWith(".exe")) {
             String normalized = abs.replace('\\', '/');
@@ -841,23 +998,23 @@ public class GppModuleOptInTest {
         return abs;
     }
 
-    private static String shellQuote(String s) {
+    static String shellQuote(String s) {
         return "'" + s.replace("'", "'\\''") + "'";
     }
 
-    private static Path writeFile(Path path, String content) throws IOException {
+    static Path writeFile(Path path, String content) throws IOException {
         Files.createDirectories(path.getParent());
         Files.write(path, content.getBytes(StandardCharsets.UTF_8));
         return path;
     }
 
-    private static Path createExecutable(Path path, String content) throws IOException {
+    static Path createExecutable(Path path, String content) throws IOException {
         writeFile(path, content);
         path.toFile().setExecutable(true, false);
         return path;
     }
 
-    private static final class ShellResult {
+    static final class ShellResult {
         final int exitCode;
         final String output;
 
@@ -867,7 +1024,7 @@ public class GppModuleOptInTest {
         }
     }
 
-    private static ShellResult runShell(String shBin, List<String> args, Map<String, String> extraEnv) throws Exception {
+    static ShellResult runShell(String shBin, List<String> args, Map<String, String> extraEnv) throws Exception {
         List<String> cmd = new ArrayList<>();
         cmd.add(shBin);
         String explicitPath = extraEnv.get("PATH");
@@ -908,7 +1065,7 @@ public class GppModuleOptInTest {
         return new ShellResult(proc.exitValue(), out.toString(StandardCharsets.UTF_8));
     }
 
-    private static void deleteRecursively(Path root) {
+    static void deleteRecursively(Path root) {
         if (root == null || !Files.exists(root)) return;
         try {
             Files.walk(root)

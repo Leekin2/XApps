@@ -22,6 +22,7 @@ import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
+import io.github.leekin2.xapps.common.RootShell;
 import io.github.libxposed.service.XposedService;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -149,19 +150,27 @@ public final class KitsActivity extends Activity {
         root.addView(positionPicker());
         root.addView(shapePicker());
         layoutLabel = label("", 16, false, 0xFFFFFFFF);
-        layoutLabel.setPadding(0, px(12), 0, px(12));
+        layoutLabel.setPadding(0, px(12), 0, px(4));
         layoutLabel.setText(LockKits.gridTitle() + "  " + LockKits.grid.label);
         layoutLabel.setOnClickListener(v -> {
             if (prefs == null) return;
-            LockKits.chooseGrid(this, order, selected -> {
-                writePref(edit -> edit.putString(Features.AOD_KITS_GRID, selected.name()), false);
+            LockKits.chooseGrid(this, order, LockKits.grid, selected -> {
+                writePref((target, edit) -> {
+                    edit.putString(Features.AOD_KITS_GRID, selected.name());
+                    edit.putString(Features.AOD_KITS_CELLS, "");
+                    String cleared = KitLayout.clearStyles(target.getString(Features.AOD_KITS_STYLES, ""), false, true);
+                    edit.putString(Features.AOD_KITS_STYLES, cleared);
+                }, false);
                 LockKits.grid = selected;
                 layoutLabel.setText(LockKits.gridTitle() + "  " + selected.label);
-                tellSystemUi();
+                tellSystemUi(false, true, true);
                 refresh();
             });
         });
         root.addView(layoutLabel);
+        TextView layoutScopeNote = label(globalScopeNote(), 12, false, 0x99FFFFFF);
+        layoutScopeNote.setPadding(0, 0, 0, px(8));
+        root.addView(layoutScopeNote);
         TextView note = label(t[11], 12, false, 0x99FFFFFF);
         note.setPadding(0, px(14), 0, 0);
         root.addView(note);
@@ -296,7 +305,7 @@ public final class KitsActivity extends Activity {
         catch (Throwable t) { return null; }
     }
 
-    private interface PrefWrite { void apply(SharedPreferences.Editor edit); }
+    private interface PrefWrite { void apply(SharedPreferences target, SharedPreferences.Editor edit); }
 
     private void writePref(PrefWrite write, boolean sync) {
         final SharedPreferences target = prefs;
@@ -304,7 +313,7 @@ public final class KitsActivity extends Activity {
         Runnable task = () -> {
             try {
                 SharedPreferences.Editor edit = target.edit();
-                write.apply(edit);
+                write.apply(target, edit);
                 edit.commit();
             } catch (Throwable ignored) { }
         };
@@ -332,7 +341,8 @@ public final class KitsActivity extends Activity {
             Thread reader = null;
             try {
                 String cmd = "id -u; for p in $(pidof com.miui.aod com.miui.aod:keyguardeditor com.android.systemui); do kill \"$p\"; done; true";
-                p = new ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start();
+                p = new ProcessBuilder("su", "-c", RootShell.bounded(cmd, (int) RESTART_TIMEOUT_SEC))
+                        .redirectErrorStream(true).start();
                 try { p.getOutputStream().close(); } catch (Throwable ignored) { }
                 final InputStream in = p.getInputStream();
                 final ByteArrayOutputStream buf = new ByteArrayOutputStream();
@@ -554,11 +564,16 @@ public final class KitsActivity extends Activity {
             order.add(at, id);
             return;
         }
-        save();
+        writePref((target, edit) -> {
+            edit.putStringSet(Features.AOD_KIT_LIST, LockKits.encode(order));
+            edit.putString(Features.AOD_KITS_CELLS, "");
+        }, false);
+        tellSystemUi(false, false, true);
+        refresh();
     }
 
     private void save() {
-        writePref(edit -> edit.putStringSet(Features.AOD_KIT_LIST, LockKits.encode(order)), false);
+        writePref((target, edit) -> edit.putStringSet(Features.AOD_KIT_LIST, LockKits.encode(order)), false);
         tellSystemUi();
         refresh();
     }
@@ -571,6 +586,10 @@ public final class KitsActivity extends Activity {
 
     /** System UI and AOD keep the settings they started with: send them the new choice right away. */
     private void tellSystemUi() {
+        tellSystemUi(false, false, false);
+    }
+
+    private void tellSystemUi(boolean yAll, boolean gridAll, boolean clearCells) {
         if (prefs == null) return;
         boolean onAod = toggleState(Features.AOD_KITS_ON_AOD);
         boolean hideNotif = toggleState(Features.AOD_KITS_HIDE_NOTIF);
@@ -579,14 +598,18 @@ public final class KitsActivity extends Activity {
         boolean squareShape = LockKits.square;
         for (String targetPkg : new String[] {"com.android.systemui", "com.miui.aod"}) {
             try {
-                sendBroadcast(new Intent(AodOverlay.ACTION_KITS).setPackage(targetPkg)
+                Intent intent = new Intent(AodOverlay.ACTION_KITS).setPackage(targetPkg)
                         .putExtra("order", String.join(",", order))
                         .putExtra("on_aod", onAod)
                         .putExtra("hide_notif", hideNotif)
                         .putExtra("y", currentY)
                         .putExtra("enabled", enabled)
                         .putExtra("grid", gridName)
-                        .putExtra("square", squareShape));
+                        .putExtra("square", squareShape);
+                if (yAll) intent.putExtra("y_all", true);
+                if (gridAll) intent.putExtra("grid_all", true);
+                if (clearCells) intent.putExtra("cells", "");
+                sendBroadcast(intent);
             } catch (Throwable ignored) { }
         }
     }
@@ -638,18 +661,35 @@ public final class KitsActivity extends Activity {
                 if (syncingUi || !fromUser || prefs == null) return;
                 currentY = progressToY(progress);
                 updatePositionLabel(currentY);
-                tellSystemUi();
+                tellSystemUi(true, false, false);
             }
             @Override public void onStartTrackingTouch(SeekBar seekBar) { }
             @Override public void onStopTrackingTouch(SeekBar seekBar) {
                 if (prefs == null) return;
                 int y = currentY;
-                writePref(edit -> edit.putInt(Features.AOD_KITS_Y, y), false);
-                tellSystemUi();
+                writePref((target, edit) -> {
+                    edit.putInt(Features.AOD_KITS_Y, y);
+                    String cleared = KitLayout.clearStyles(target.getString(Features.AOD_KITS_STYLES, ""), true, false);
+                    edit.putString(Features.AOD_KITS_STYLES, cleared);
+                }, false);
+                tellSystemUi(true, false, false);
             }
         });
         box.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView scopeNote = label(globalScopeNote(), 12, false, 0x99FFFFFF);
+        scopeNote.setPadding(0, px(6), 0, 0);
+        box.addView(scopeNote);
         return box;
+    }
+
+    private static String globalScopeNote() {
+        switch (lang()) {
+            case "tr": return "Burada seçilen bütün saat stillerine uygulanır; stile özel ayar kilit ekranı düzenleyicisinde yapılır.";
+            case "ru": return "Выбор здесь применяется ко всем стилям часов; отдельное расположение настраивается в редакторе экрана блокировки.";
+            case "es": return "Lo elegido aquí se aplica a todos los estilos de reloj; el ajuste por estilo se hace en el editor de la pantalla de bloqueo.";
+            case "zh": return "此处的设置适用于所有时钟样式；单个样式的布局请在锁屏编辑器中调整。";
+            default: return "Choices here apply to all clock styles; per-style placement is set in the lock screen editor.";
+        }
     }
 
     private void updatePositionLabel(int y) {
@@ -691,7 +731,7 @@ public final class KitsActivity extends Activity {
             choices.addView(option, lp);
             option.setOnClickListener(v -> {
                 if (prefs == null) return;
-                writePref(edit -> edit.putBoolean(Features.AOD_KITS_SQUARE, square), true);
+                writePref((target, edit) -> edit.putBoolean(Features.AOD_KITS_SQUARE, square), true);
                 LockKits.square = square;
                 paintShape(options, square);
                 invalidateKits(preview);
@@ -742,7 +782,7 @@ public final class KitsActivity extends Activity {
         toggles.put(key, sw);
         sw.setOnCheckedChangeListener((v, on) -> {
             if (syncingUi || prefs == null) return;
-            writePref(edit -> edit.putBoolean(key, on), true);
+            writePref((target, edit) -> edit.putBoolean(key, on), true);
             if (Features.AOD_KITS.equals(key)) {
                 try {
                     getSharedPreferences("xsecurity_switches", MODE_PRIVATE).edit().putBoolean(key, on).apply();

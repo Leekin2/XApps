@@ -189,7 +189,7 @@ final class SettingsConnection {
             if (scope == null) scope = List.of();
             boolean systemMissing = false;
             List<String> missing = new ArrayList<>();
-            for (String name : FeatureScopes.required(feature)) {
+            for (String name : FeatureScopes.required(context, feature)) {
                 if (scope.contains(name)) continue;
                 if (FeatureScopes.SYSTEM.equals(name)) { systemMissing = true; continue; }
                 try { context.getPackageManager().getPackageInfo(name, 0); missing.add(name); }

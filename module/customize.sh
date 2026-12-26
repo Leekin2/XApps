@@ -116,17 +116,35 @@ if [ "$stock_google_privapp" = "0" ]; then
     done
 fi
 if [ "$stock_google_privapp" = "1" ]; then
-    rm -rf "$APP_DIR"
+    rm -rf "${MODPATH:?}/system/priv-app/GoogleQuickSearchBox" "$MODPATH/google-app.sizes"
     ui_print "  Stock Google priv-app detected — keeping system version"
 else
     mkdir -p "$APP_DIR"
-    rm -f "$APP_DIR"/*.apk
+    rm -f "$APP_DIR"/*.apk "$MODPATH/google-app.sizes" "$MODPATH/google-app.sizes.tmp"
+    # A damaged copy set aside by post-fs-data.sh is of no use; free its space before copying again.
+    rm -rf "${XAPPS_ADB_DIR:-/data/adb}/modules/xapps/google-app-damaged"
+    copy_apk_checked() {
+        _ca_src=$1
+        _ca_dst=$2
+        [ -f "$_ca_src" ] || return 1
+        cp -f "$_ca_src" "$_ca_dst" || return 1
+        if command -v stat >/dev/null 2>&1; then
+            _ca_s1=$(stat -c '%s' "$_ca_src" 2>/dev/null) || return 1
+            _ca_s2=$(stat -c '%s' "$_ca_dst" 2>/dev/null) || return 1
+            case "$_ca_s1" in
+                ""|*[!0-9]*) return 1 ;;
+            esac
+            [ "$_ca_s1" = "$_ca_s2" ] || return 1
+        fi
+        return 0
+    }
     paths=$(pm path "$PACKAGE" 2>/dev/null | sed -n 's/^package://p' | tr -d '\r')
     base_apk=$(printf '%s\n' "$paths" | grep -F '/base.apk' | head -n 1)
     if [ -n "$base_apk" ]; then
         apk_dir=${base_apk%/*}
         paths=$(printf '%s\n' "$paths" | grep -F -- "$apk_dir/" | sort -u)
     fi
+    google_found=false
     google=true
     had_ifs=${IFS+1}
     OLD_IFS=$IFS
@@ -135,20 +153,37 @@ else
 '
     for apk in $paths; do
         [ -n "$apk" ] || continue
-        [ -f "$apk" ] && cp -f "$apk" "$APP_DIR/${apk##*/}" || google=false
+        if [ -f "$apk" ]; then
+            google_found=true
+            copy_apk_checked "$apk" "$APP_DIR/${apk##*/}" || google=false
+        else
+            google=false
+        fi
     done
     if [ -n "$had_ifs" ]; then IFS=$OLD_IFS; else unset IFS; fi
     [ "$had_noglob" = 0 ] && set +f
     # When the switch is off, Google may not have an installed user copy. Preserve the saved
     # APK and splits across module updates so the user can turn the option back on later.
-    if [ -z "$paths" ] && [ -e /data/adb/xapps_google_mount_off ]; then
-        saved=/data/adb/modules/xapps/google-app-off
+    if [ -z "$paths" ] && [ -e "${XAPPS_ADB_DIR:-/data/adb}/xapps_google_mount_off" ]; then
+        saved="${XAPPS_ADB_DIR:-/data/adb}/modules/xapps/google-app-off"
         if [ -f "$saved/base.apk" ]; then
-            cp -f "$saved"/*.apk "$APP_DIR/" || google=false
+            google_found=true
+            for _s_apk in "$saved"/*.apk; do
+                [ -f "$_s_apk" ] || continue
+                copy_apk_checked "$_s_apk" "$APP_DIR/${_s_apk##*/}" || google=false
+            done
         fi
     fi
     [ -f "$APP_DIR/base.apk" ] || google=false
     . "$MODPATH/mount-google.sh"
+    if [ "$google" = true ] && command -v stat >/dev/null 2>&1; then
+        if apk_sizes "$APP_DIR" > "$MODPATH/google-app.sizes.tmp"; then
+            mv -f "$MODPATH/google-app.sizes.tmp" "$MODPATH/google-app.sizes" || { rm -f "$MODPATH/google-app.sizes.tmp"; google=false; }
+        else
+            rm -f "$MODPATH/google-app.sizes.tmp"
+            google=false
+        fi
+    fi
     if [ "$google" = true ]; then
         # NoMount merges instead of replacing; the same check runs again on every boot (post-fs-data.sh).
         prepare_google_mount "$MODPATH" || google=false
@@ -156,13 +191,26 @@ else
     if [ "$google" = true ]; then
         if [ -f "$APP_DIR/.replace" ]; then ui_print "  Google is a system app (replace mode)"; else ui_print "  Google is a system app (NoMount merge mode)"; fi
     else
-        rm -rf "$APP_DIR"
-        ui_print "  Google app not found: install it from the Play Store, then flash XApps again"
+        rm -rf "${MODPATH:?}/system/priv-app/GoogleQuickSearchBox" "$MODPATH/google-app.sizes" "$MODPATH/google-app.sizes.tmp"
+        if [ "$google_found" = true ]; then
+            ui_print "  Google app could not be copied: free some storage, then flash XApps again"
+        else
+            ui_print "  Google app not found: install it from the Play Store, then flash XApps again"
+        fi
     fi
     if [ -f "$APP_DIR/base.apk" ]; then
         apply_google_mount_choice "$MODPATH" || abort "! Could not apply the Google system app preference"
     fi
 fi
+
+# Live Caption (opt-in via /data/adb/xapps_live_caption): stage user-installed ASI + PCS.
+case "$(/system/bin/sh "$MODPATH/systemize-caption.sh" "$MODPATH")" in
+    off) ;;
+    ok) ui_print "  Live Caption (ASI/PCS) staged as privileged system apps" ;;
+    stock) ui_print "  Stock Android System Intelligence detected — skipping Live Caption staging" ;;
+    missing) ui_print "  Live Caption skipped: install Android System Intelligence and Private Compute Services first" ;;
+    *) ui_print "  Live Caption could not be staged (free storage or reinstall ASI and PCS)" ;;
+esac
 
 # Bundled HotwordEnrollment APKs require API 36 (Android 16+); keep stock enrollment on Android 15.
 if [ -n "$SDK" ] && [ "$SDK" -lt 36 ]; then
@@ -327,7 +375,7 @@ fi
 grep -v '^description=' "$MODPATH/module.prop" > "$MODPATH/module.prop.base"
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
-for script in post-fs-data.sh boot-completed.sh service.sh setup.sh uninstall.sh prepare-audio.sh status.sh systemize-aa.sh grant-google.sh sync-gpp-games.sh freepps-ctl.sh; do
+for script in post-fs-data.sh late-load.sh boot-completed.sh service.sh setup.sh uninstall.sh prepare-audio.sh status.sh systemize-aa.sh systemize-caption.sh grant-google.sh sync-gpp-games.sh freepps-ctl.sh; do
     set_perm "$MODPATH/$script" 0 0 0755
 done
 [ -f "$MODPATH/bin/xapps-freepps" ] && set_perm "$MODPATH/bin/xapps-freepps" 0 0 0755

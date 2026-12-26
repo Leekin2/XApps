@@ -150,6 +150,13 @@ release_ctl_lock() {
     fi
 }
 
+# Fails when the stale lock cannot be moved away, so the caller waits instead of spinning on it.
+drop_stale_ctl_lock() {
+    mv "$CTL_LOCK_DIR" "${CTL_LOCK_DIR}.stale.$$" 2>/dev/null || return 1
+    rm -rf "${CTL_LOCK_DIR}.stale.$$" 2>/dev/null
+    return 0
+}
+
 acquire_ctl_lock() {
     [ ! -L "$CTL_LOCK_DIR" ] || return 1
     parent=${CTL_LOCK_DIR%/*}
@@ -170,14 +177,10 @@ acquire_ctl_lock() {
         if [ -f "$CTL_LOCK_DIR/pid" ] && [ ! -L "$CTL_LOCK_DIR/pid" ]; then
             holder=$(read_trimmed "$CTL_LOCK_DIR/pid" 2>/dev/null) || holder=""
             if is_uint "$holder" && ! kill -0 "$holder" 2>/dev/null; then
-                mv "$CTL_LOCK_DIR" "${CTL_LOCK_DIR}.stale.$$" 2>/dev/null &&
-                    rm -rf "${CTL_LOCK_DIR}.stale.$$" 2>/dev/null || true
-                continue
+                drop_stale_ctl_lock && continue
             fi
         elif [ "$wait_i" -ge 10 ] && [ -d "$CTL_LOCK_DIR" ] && [ ! -f "$CTL_LOCK_DIR/pid" ]; then
-            mv "$CTL_LOCK_DIR" "${CTL_LOCK_DIR}.stale.$$" 2>/dev/null &&
-                rm -rf "${CTL_LOCK_DIR}.stale.$$" 2>/dev/null || true
-            continue
+            drop_stale_ctl_lock && continue
         fi
         sleep_short
         [ "$SLEEP_FRAC" = "0" ] && max_wait=3

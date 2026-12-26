@@ -110,6 +110,44 @@ if [ "$VENDOR_FOUND" = "0" ]; then
     done
 fi
 
+# The audio service opens the one file named after the sound card: sun-mtp-snd-card -> resourcemanager_sun_mtp.xml.
+# Its neighbours belong to Qualcomm's test boards; patching those does nothing here and only adds mounts.
+BOARD=$(sed -n 's/.* \([A-Za-z0-9_-]*\)-snd-card.*/\1/p' /proc/asound/cards 2>/dev/null | head -n 1 | sed 's/-/_/g')
+if [ -n "$BOARD" ]; then
+    printf '%s\n' "$BOARD" > "$MODDIR/audio-board" 2>/dev/null
+else
+    # Too early in the boot for the sound card (refresh after a ROM update): use the name seen at install.
+    BOARD=$(cat "$MODDIR/audio-board" 2>/dev/null)
+fi
+
+is_this_board() {
+    board_name=${1##*/resourcemanager}
+    board_name=${board_name%.xml}
+    board_name=${board_name#_}
+    case "${board_name}_" in "${BOARD}_"*) return 0 ;; esac
+    case "${BOARD}_" in "${board_name}_"*) return 0 ;; esac
+    return 1
+}
+
+# Only names known to be test boards count as "other"; anything unfamiliar is still patched.
+is_other_board() {
+    is_this_board "$1" && return 1
+    case "${board_name}_" in
+        *_mtp_*|*_qrd_*|*_cdp_*|*_idp_*|*_hdk_*|*_atp_*|*_rumi_*) return 0 ;;
+    esac
+    return 1
+}
+
+BOARD_FOUND=0
+if [ -n "$BOARD" ]; then
+    for f in $CANDIDATES; do
+        if is_this_board "$f" && grep -Fq "HOTWORD_VOICE_UI" "$f" 2>/dev/null; then
+            BOARD_FOUND=1
+            break
+        fi
+    done
+fi
+
 if [ -z "$CANDIDATES" ]; then
     echo 'unsupported' > "$MODDIR/audio-state"
     fp=$(getprop ro.build.fingerprint 2>/dev/null | tr -d '\r')
@@ -226,10 +264,13 @@ check_mixer_lpi_dmic_pair() {
     ' "$@" 2>/dev/null
 }
 
+# The patched copies stay out of $MODDIR/system: post-fs-data.sh mounts them file by file. One file under
+# system/vendor or system/odm would make overlay mount modules cover that whole partition (see #6).
 process_candidate() {
     src="$1"
+    [ "$BOARD_FOUND" = "1" ] && is_other_board "$src" && return 0
     rel=${src#/}
-    target="$MODDIR/system/$rel"
+    target="$MODDIR/audio-patched/$rel"
     orig_src="$src"
 
     # Reuse saved original snapshot when the live file matches our previously patched output.
@@ -321,7 +362,7 @@ process_candidate() {
         return 0
     fi
 
-    # Only create an overlay if patch-audio.awk actually changed the XML.
+    # Only keep a copy if patch-audio.awk actually changed the XML.
     if files_equal "$orig_src" "$tmp"; then
         rm -f "$tmp"
         ALREADY_TRUE_COUNT=$((ALREADY_TRUE_COUNT + 1))
@@ -330,12 +371,10 @@ process_candidate() {
 
     target_dir=${target%/*}
     orig_dir="$MODDIR/audio-originals/${rel%/*}"
-    sha_dir="$MODDIR/audio-patched/${rel%/*}"
-    if ! mkdir -p "$target_dir" "$orig_dir" "$sha_dir" 2>/dev/null; then
+    if ! mkdir -p "$target_dir" "$orig_dir" 2>/dev/null; then
         rm -f "$tmp"
-        prune_empty_dirs "$target_dir" "$MODDIR/system"
+        prune_empty_dirs "$target_dir" "$MODDIR/audio-patched"
         prune_empty_dirs "$orig_dir" "$MODDIR/audio-originals"
-        prune_empty_dirs "$sha_dir" "$MODDIR/audio-patched"
         FAILED_COUNT=$((FAILED_COUNT + 1))
         return 0
     fi
@@ -343,35 +382,15 @@ process_candidate() {
     orig_dst="$MODDIR/audio-originals/$rel"
     if { ! same_file "$orig_src" "$orig_dst" && ! cp -f "$orig_src" "$orig_dst" 2>/dev/null; } || ! mv -f "$tmp" "$target" 2>/dev/null; then
         rm -f "$tmp" "$target"
-        prune_empty_dirs "$target_dir" "$MODDIR/system"
-        prune_empty_dirs "$sha_dir" "$MODDIR/audio-patched"
+        prune_empty_dirs "$target_dir" "$MODDIR/audio-patched"
         FAILED_COUNT=$((FAILED_COUNT + 1))
         return 0
     fi
 
-    # Set permissions and SELinux contexts on each created directory up to $rel.
-    walk=""
-    dir_label_ok=1
-    had_ifs=${IFS+1}
-    old_ifs=$IFS
-    case $- in *f*) had_noglob=1 ;; *) had_noglob=0; set -f ;; esac
-    IFS=/
-    for part in ${rel%/*}; do
-        [ -n "$part" ] || continue
-        walk="${walk:+$walk/}$part"
-        chmod 0755 "$MODDIR/system/$walk" 2>/dev/null
-        if [ -e "/$walk" ] && ! copy_context "/$walk" "$MODDIR/system/$walk"; then
-            dir_label_ok=0
-            break
-        fi
-    done
-    if [ -n "$had_ifs" ]; then IFS=$old_ifs; else unset IFS; fi
-    [ "$had_noglob" = 0 ] && set +f
     chmod 0644 "$target" 2>/dev/null
-    if [ "$dir_label_ok" != "1" ] || ! copy_context "$src" "$target"; then
-        rm -f "$target" "$MODDIR/audio-patched/$rel.sha256"
-        prune_empty_dirs "$target_dir" "$MODDIR/system"
-        prune_empty_dirs "$sha_dir" "$MODDIR/audio-patched"
+    if ! copy_context "$src" "$target"; then
+        rm -f "$target" "$target.sha256"
+        prune_empty_dirs "$target_dir" "$MODDIR/audio-patched"
         LABEL_FAILED_COUNT=$((LABEL_FAILED_COUNT + 1))
         FAILED_COUNT=$((FAILED_COUNT + 1))
         return 0
@@ -379,7 +398,7 @@ process_candidate() {
 
     if [ -n "$SHA256_BIN" ]; then
         digest=$($SHA256_BIN "$target" 2>/dev/null)
-        [ -n "${digest%% *}" ] && printf '%s\n' "${digest%% *}" > "$MODDIR/audio-patched/$rel.sha256" 2>/dev/null
+        [ -n "${digest%% *}" ] && printf '%s\n' "${digest%% *}" > "$target.sha256" 2>/dev/null
     fi
     PATCHED_COUNT=$((PATCHED_COUNT + 1))
 }

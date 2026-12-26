@@ -43,6 +43,7 @@ class MainActivity : ComponentActivity() {
     private var companionCheckedThisResume = false
     private var companionCheckedAt: Long? = null
     private var companionUpdateOffered = false
+    private var pendingCaptionPackage: String? = null
     private var state by mutableStateOf(XGoogleState())
     private val texts get() = textsFor(this, state.language)
     private val uiPreferences by lazy { getSharedPreferences("xgoogle_ui", MODE_PRIVATE) }
@@ -73,11 +74,11 @@ class MainActivity : ComponentActivity() {
                 if (state.look.hyper) MiuixScreen(state, ::changeSetting, ::openAssistant, ::changeIconVisibility,
                     ::openModuleManager, ::openRepository, ::openTelegram, ::changeLanguage,
                     ::changeLook, ::confirmDialog, ::dismissDialog, { showDialog(DialogKind.RESTART) }, ::checkUpdates, ::openSupport,
-                    ::openGoogleRestore, ::openEarthquakeAlerts, ::changeGoogleMount, ::finish, tab) { tab = it }
+                    ::openGoogleRestore, ::openEarthquakeAlerts, ::openLiveCaptionSettings, ::changeGoogleMount, ::finish, tab) { tab = it }
                 else MaterialScreen(state, ::changeSetting, ::openAssistant, ::changeIconVisibility,
                     ::openModuleManager, ::openRepository, ::openTelegram, ::changeLanguage,
                     ::changeLook, ::confirmDialog, ::dismissDialog, { showDialog(DialogKind.RESTART) }, ::checkUpdates, ::openSupport,
-                    ::openGoogleRestore, ::openEarthquakeAlerts, ::changeGoogleMount, ::finish, tab) { tab = it }
+                    ::openGoogleRestore, ::openEarthquakeAlerts, ::openLiveCaptionSettings, ::changeGoogleMount, ::finish, tab) { tab = it }
             }
         }
         SettingsConnection.connect(this)
@@ -132,8 +133,7 @@ class MainActivity : ComponentActivity() {
             val scope = service.scope.toSet()
             // The merged XApps scope.list also names the XSecurity/XNotify targets and the optional
             // Photos/Maps apps; ask only for the apps this XGoogle's switched-on features work in.
-            val declared = state.features.filter { (key, on) -> on && state.isSupported(key) }
-                .keys.flatMap(FeatureScopes::required).distinct()
+            val declared = activeScopes()
             val appVersion = runCatching { packageManager.getPackageInfo(packageName, 0).longVersionCode }.getOrDefault(0L)
             val missing = declared.filter { it.isNotEmpty() && it != FeatureScopes.SYSTEM && it !in scope }
                 // Play services and GSF are asked for only when Timeline is turned on (requestScopes).
@@ -204,6 +204,10 @@ class MainActivity : ComponentActivity() {
 
     private fun changeSetting(key: String, enabled: Boolean) {
         if (state.busy || preferences == null || key in savingKeys || !state.isSupported(key)) return
+        if (key == FeaturePolicy.LIVE_CAPTION) {
+            changeLiveCaption(enabled)
+            return
+        }
         if (key == FeaturePolicy.HEY_GOOGLE && enabled) checkCompanion(true)
         else saveSetting(key, enabled)
         // On HyperOS the navigation handle and live translate reach Google through the companion.
@@ -253,22 +257,30 @@ class MainActivity : ComponentActivity() {
             else -> null
         }
         runAsync(onRejected = { savingKeys.remove(key) }) {
-            var paymentChanged = false
+            var previousPayment: WalletPayment.Previous? = null
             var dspRebootRequired = false
             val result = runCatching {
                 // The double press opens the default wallet: make sure that is Google before saving.
-                if (key == FeaturePolicy.WALLET && enabled) paymentChanged = WalletPayment(appContext).ensureGoogle()
-                system?.let { apply ->
-                    dspRebootRequired = runCatching { apply(enabled) }.getOrElse {
-                        throw if (it is RootShell.Failure) it
-                        else IOException(if (key == FeaturePolicy.WALLET) t.errWalletPower else t.errSaveGeneric)
+                if (key == FeaturePolicy.WALLET && enabled) previousPayment = WalletPayment(appContext).ensureGoogle()
+                try {
+                    system?.let { apply ->
+                        dspRebootRequired = runCatching { apply(enabled) }.getOrElse {
+                            throw if (it is RootShell.Failure) it
+                            else IOException(if (key == FeaturePolicy.WALLET) t.errWalletPower else t.errSaveGeneric)
+                        }
                     }
-                }
-                val editor = settings.edit().putBoolean(key, enabled)
-                companionInstalled?.let { editor.putBoolean("companion_ready", it) }
-                if (!editor.commit()) {
-                    system?.let { apply -> try { val _ = apply(!enabled) } catch (_: Throwable) {} }
-                    throw IOException(t.errSave)
+                    val editor = settings.edit().putBoolean(key, enabled)
+                    companionInstalled?.let { editor.putBoolean("companion_ready", it) }
+                    if (!editor.commit()) {
+                        system?.let { apply -> try { val _ = apply(!enabled) } catch (_: Throwable) {} }
+                        throw IOException(t.errSave)
+                    }
+                } catch (failure: Throwable) {
+                    previousPayment?.let { previous ->
+                        runCatching { WalletPayment(appContext).restore(previous) }
+                            .onFailure { android.util.Log.w("XGoogle", "Failed to restore previous payment app", it) }
+                    }
+                    throw failure
                 }
             }
             runOnUiThread {
@@ -283,7 +295,7 @@ class MainActivity : ComponentActivity() {
                     // switch is read live, and Hey Google has its own install dialog.
                     if (key !in liveKeys) android.widget.Toast.makeText(this, t.restartHint, android.widget.Toast.LENGTH_LONG).show()
                     if (dspRebootRequired) android.widget.Toast.makeText(this, t.dspRebootHint, android.widget.Toast.LENGTH_LONG).show()
-                    if (paymentChanged) android.widget.Toast.makeText(this, t.walletDefaultSet, android.widget.Toast.LENGTH_LONG).show()
+                    if (previousPayment != null) android.widget.Toast.makeText(this, t.walletDefaultSet, android.widget.Toast.LENGTH_LONG).show()
                 }.onFailure { error(failureText(it, t.errSaveGeneric)) }
             }
         }
@@ -357,6 +369,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private data class HyperOsDisabledFlags(val navigationOff: Boolean, val powerOff: Boolean, val dspOff: Boolean)
+
+    private fun captureHyperOsDisabledFlags() = HyperOsDisabledFlags(
+        navigationOff = state.features[FeaturePolicy.NAVIGATION] == false,
+        powerOff = state.features[FeaturePolicy.POWER_KEY] == false,
+        dspOff = state.features[FeaturePolicy.HEY_GOOGLE_DSP] == false,
+    )
+
+    private fun installCompanionAndApplyFlags(appContext: android.content.Context, flags: HyperOsDisabledFlags): Boolean? {
+        CompanionInstaller.install(appContext)
+        val mounted = runCatching { CompanionInstaller.googleMountEnabled() }.getOrNull()
+        // Without these markers the companion's first boot would override disabled preferences.
+        if (SystemCompatibility.isHyperOs()) {
+            if (flags.navigationOff) CompanionInstaller.applyHyperOsNavigationKey(false)
+            if (flags.powerOff) CompanionInstaller.applyHyperOsPowerKey(false)
+            if (flags.dspOff) CompanionInstaller.applyHyperOsHotwordDspResult(false)
+        }
+        return mounted
+    }
+
     /** Hey Google turns itself on with the install; an update or the Circle to Search offer leaves it as it is. */
     private fun installCompanion(enableHeyGoogle: Boolean = true) {
         val settings = preferences ?: return
@@ -364,18 +396,11 @@ class MainActivity : ComponentActivity() {
         state = state.copy(busy = true, companion = CompanionState.INSTALLING, dialog = DialogKind.NONE)
         val t = texts
         val appContext = applicationContext
-        val navigationOff = state.features[FeaturePolicy.NAVIGATION] == false
-        val powerOff = state.features[FeaturePolicy.POWER_KEY] == false
-        val dspOff = state.features[FeaturePolicy.HEY_GOOGLE_DSP] == false
+        val flags = captureHyperOsDisabledFlags()
         runAsync(onRejected = { state = state.copy(busy = false, companion = CompanionState.UNKNOWN) }) {
             var mounted: Boolean? = null
             val result = runCatching {
-                CompanionInstaller.install(appContext)
-                mounted = runCatching { CompanionInstaller.googleMountEnabled() }.getOrNull()
-                // Without these markers the companion's first boot would override disabled preferences.
-                if (navigationOff && SystemCompatibility.isHyperOs()) CompanionInstaller.applyHyperOsNavigationKey(false)
-                if (powerOff && SystemCompatibility.isHyperOs()) CompanionInstaller.applyHyperOsPowerKey(false)
-                if (dspOff && SystemCompatibility.isHyperOs()) CompanionInstaller.applyHyperOsHotwordDspResult(false)
+                mounted = installCompanionAndApplyFlags(appContext, flags)
                 val editor = settings.edit().putBoolean("companion_ready", true)
                 if (enableHeyGoogle) editor.putBoolean(FeaturePolicy.HEY_GOOGLE, true)
                 if (!editor.commit())
@@ -394,6 +419,123 @@ class MainActivity : ComponentActivity() {
                 }.onFailure {
                     state = state.copy(companion = CompanionState.UNKNOWN)
                     error(failureText(it, t.errCompanionInstall))
+                }
+            }
+        }
+    }
+
+    /**
+     * Live Caption stages ASI and PCS during module installation so overlay metamodules pick up
+     * the privileged apps cleanly. Enabling verifies both packages first and rolls back the marker
+     * on failure; disabling always removes the marker and turns the preference off even if the
+     * module reinstall fails.
+     */
+    private fun changeLiveCaption(enabled: Boolean) {
+        val settings = preferences ?: return
+        if (enabled) {
+            val missing = CaptionPackages.missing(this)
+            if (missing.isNotEmpty()) {
+                pendingCaptionPackage = missing.first()
+                showDialog(DialogKind.CAPTION_INSTALL)
+                return
+            }
+        }
+        if (!savingKeys.add(FeaturePolicy.LIVE_CAPTION)) return
+        companionCheckedAt = null
+        val previousCompanion = state.companion
+        state = state.copy(busy = true, companion = CompanionState.INSTALLING, dialog = DialogKind.NONE)
+        val t = texts
+        val appContext = applicationContext
+        val flags = captureHyperOsDisabledFlags()
+        runAsync(onRejected = {
+            savingKeys.remove(FeaturePolicy.LIVE_CAPTION)
+            state = state.copy(busy = false, companion = previousCompanion)
+        }) {
+            var mounted: Boolean? = null
+            if (enabled) {
+                var markerSet = false
+                val result = runCatching {
+                    CompanionInstaller.setLiveCaption(true)
+                    markerSet = true
+                    mounted = installCompanionAndApplyFlags(appContext, flags)
+                    if (!CompanionInstaller.liveCaptionPrepared()) throw IOException(t.errLiveCaptionPrepare)
+                    val editor = settings.edit()
+                        .putBoolean(FeaturePolicy.LIVE_CAPTION, true)
+                        .putBoolean("companion_ready", true)
+                    if (!editor.commit()) throw IOException(t.errSave)
+                }
+                if (result.isFailure && markerSet) {
+                    runCatching { CompanionInstaller.setLiveCaption(false) }
+                }
+                runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
+                    savingKeys.remove(FeaturePolicy.LIVE_CAPTION)
+                    state = state.copy(
+                        busy = false,
+                        googleMountEnabled = if (result.isSuccess) mounted else state.googleMountEnabled,
+                    )
+                    syncPreferences()
+                    result.onSuccess {
+                        state = state.copy(companion = CompanionState.PENDING)
+                        refreshScopes()
+                        showDialog(DialogKind.COMPANION_DONE)
+                        SettingsConnection.requestScopes(this, FeaturePolicy.LIVE_CAPTION) { scopeResult ->
+                            if (isDestroyed) return@requestScopes
+                            refreshScopes()
+                            if (state.dialog != DialogKind.NONE) return@requestScopes
+                            when (scopeResult) {
+                                SettingsConnection.ScopeResult.DENIED -> error(texts.scopeDenied)
+                                SettingsConnection.ScopeResult.SYSTEM_MISSING -> error(texts.scopeSystemMissing)
+                                else -> Unit
+                            }
+                        }
+                    }.onFailure {
+                        state = state.copy(companion = CompanionState.UNKNOWN)
+                        error(failureText(it, t.errCompanionInstall))
+                    }
+                }
+            } else {
+                var markerCleared = false
+                var installFailure: Throwable? = null
+                val result = runCatching {
+                    CompanionInstaller.setLiveCaption(false)
+                    markerCleared = true
+                    try {
+                        mounted = installCompanionAndApplyFlags(appContext, flags)
+                    } catch (failure: Throwable) {
+                        installFailure = failure
+                    }
+                    val editor = settings.edit().putBoolean(FeaturePolicy.LIVE_CAPTION, false)
+                    if (installFailure == null) editor.putBoolean("companion_ready", true)
+                    if (!editor.commit()) throw IOException(t.errSave)
+                }
+                runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
+                    savingKeys.remove(FeaturePolicy.LIVE_CAPTION)
+                    state = state.copy(
+                        busy = false,
+                        googleMountEnabled = if (result.isSuccess && installFailure == null) mounted else state.googleMountEnabled,
+                    )
+                    syncPreferences()
+                    refreshScopes()
+                    when {
+                        result.isFailure && !markerCleared -> {
+                            state = state.copy(companion = previousCompanion)
+                            error(failureText(result.exceptionOrNull()!!, t.errSaveGeneric))
+                        }
+                        result.isFailure -> {
+                            state = state.copy(companion = CompanionState.UNKNOWN)
+                            error(failureText(result.exceptionOrNull()!!, t.errSave))
+                        }
+                        installFailure != null -> {
+                            state = state.copy(companion = CompanionState.UNKNOWN)
+                            error(t.errLiveCaptionDisableReinstall)
+                        }
+                        else -> {
+                            state = state.copy(companion = CompanionState.PENDING)
+                            showDialog(DialogKind.COMPANION_DONE)
+                        }
+                    }
                 }
             }
         }
@@ -434,8 +576,20 @@ class MainActivity : ComponentActivity() {
             DialogKind.UPDATE -> openUrl(UpdateChecker.RELEASES, texts.errRepository)
             DialogKind.RESTORE_INSTALL -> runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$RESTORE_PACKAGE"))) }
                 .onFailure { openUrl("https://play.google.com/store/apps/details?id=$RESTORE_PACKAGE", texts.errRestore) }
+            DialogKind.CAPTION_INSTALL -> {
+                val pkg = pendingCaptionPackage ?: CaptionPackages.ASI
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$pkg"))) }
+                    .onFailure { openUrl("https://play.google.com/store/apps/details?id=$pkg", texts.errLiveCaptionStore) }
+            }
             else -> Unit
         }
+    }
+
+    private fun activeScopes(): List<String> {
+        val navigationOn = state.features[FeaturePolicy.NAVIGATION] == true && state.isSupported(FeaturePolicy.NAVIGATION)
+        return state.features.filter { (key, on) ->
+            on && state.isSupported(key) && (key != FeaturePolicy.CIRCLE_DOUBLE_TAP || navigationOn)
+        }.keys.flatMap { key -> FeatureScopes.required(this, key) }.distinct()
     }
 
     /**
@@ -445,8 +599,7 @@ class MainActivity : ComponentActivity() {
     private fun refreshScopes() {
         val scope = runCatching { SettingsConnection.currentScope() }.getOrNull()
         if (scope == null || !state.connected) { state = state.copy(missingScopes = emptyList(), missingTimelineScopes = false); return }
-        val missingPackages = state.features.filter { (key, on) -> on && state.isSupported(key) }
-            .keys.flatMap(FeatureScopes::required).distinct()
+        val missingPackages = activeScopes()
             .filter { it !in scope }
         val missing = missingPackages.mapNotNull { name ->
                 if (name == FeatureScopes.SYSTEM) name
@@ -460,6 +613,7 @@ class MainActivity : ComponentActivity() {
     private fun shouldCheckCompanion() = SystemCompatibility.isHyperOs() || usesCompanion()
 
     private fun usesCompanion() = state.features[FeaturePolicy.HEY_GOOGLE] == true ||
+        state.features[FeaturePolicy.LIVE_CAPTION] == true ||
         (SystemCompatibility.isHyperOs() && COMPANION_FEATURES.any { state.features[it] == true })
 
     /**
@@ -503,14 +657,16 @@ class MainActivity : ComponentActivity() {
     private fun checkUpdates() {
         if (state.update == io.github.leekin2.xgoogle.ui.UpdateStatus.CHECKING) return
         state = state.copy(update = io.github.leekin2.xgoogle.ui.UpdateStatus.CHECKING)
+        val installedCode = runCatching { packageManager.getPackageInfo(packageName, 0).longVersionCode }.getOrDefault(0L)
         runAsync(onRejected = { state = state.copy(update = io.github.leekin2.xgoogle.ui.UpdateStatus.IDLE) }) {
             val result = runCatching { UpdateChecker.latest() }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 result.onSuccess { release ->
-                    if (UpdateChecker.isNewer(release.version, BuildConfig.VERSION_NAME)) {
+                    if (UpdateChecker.isNewer(release, BuildConfig.VERSION_NAME, installedCode)) {
                         state = state.copy(update = io.github.leekin2.xgoogle.ui.UpdateStatus.AVAILABLE,
-                            updateVersion = release.version, dialog = DialogKind.UPDATE)
+                            updateVersion = UpdateChecker.displayVersion(release.version, release.versionCode),
+                            dialog = DialogKind.UPDATE)
                     } else state = state.copy(update = io.github.leekin2.xgoogle.ui.UpdateStatus.LATEST)
                 }.onFailure { state = state.copy(update = io.github.leekin2.xgoogle.ui.UpdateStatus.FAILED) }
             }
@@ -536,6 +692,25 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 result.onFailure { error(t.errEarthquake) }
+            }
+        }
+    }
+
+    /** Opens ASI's Live Caption settings activity directly as root (hidden from HyperOS Settings). */
+    private fun openLiveCaptionSettings() {
+        val t = texts
+        val user = android.os.Process.myUid() / 100000
+        runAsync {
+            val result = runCatching {
+                val output = RootShell.run(
+                    "am start --user $user -a ${CaptionPackages.SETTINGS_ACTION} -p ${CaptionPackages.ASI}",
+                    15,
+                )
+                if ("Error" in output) throw IOException(output)
+            }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                result.onFailure { error(t.errLiveCaptionSettings) }
             }
         }
     }

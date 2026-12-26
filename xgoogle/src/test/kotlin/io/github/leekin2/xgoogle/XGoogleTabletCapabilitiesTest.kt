@@ -363,6 +363,15 @@ class XGoogleTabletCapabilitiesTest {
             "unsupported_reason_no_telephony",
             "unsupported_reason_no_aod",
             "unsupported_reason_generic",
+            "live_caption",
+            "live_caption_summary",
+            "live_caption_settings",
+            "live_caption_settings_summary",
+            "caption_install_title",
+            "caption_install_message",
+            "err_live_caption_settings",
+            "err_live_caption_disable_reinstall",
+            "err_live_caption_store",
         )
         for (dir in listOf("values", "values-en", "values-tr", "values-ru", "values-es", "values-zh")) {
             val xml = Files.readString(mainRoot.resolve("res/$dir/strings.xml"), StandardCharsets.UTF_8)

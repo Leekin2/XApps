@@ -576,12 +576,9 @@ final class KashiSecurityHooks {
         });
 
         for (Method m : clicks) hooks.install(m, chain -> {
+            // Other buttons run outside the try: a tap that fails must not be repeated.
+            if (!isShadeItem(chain.getArg(2), idRef, item, make)) return chain.proceed();
             try {
-                Object tapped = chain.getArg(2);
-                Method id = ensureToolboxItemIdGetter(idRef, item, make);
-                if (tapped == null || id == null || !item.isInstance(tapped) || (int) id.invoke(tapped) != SHADE_ITEM) {
-                    return chain.proceed();
-                }
                 android.content.Context context = chain.getArg(3) instanceof android.content.Context c ? c : app();
                 if (context == null) return true;
                 boolean on = !shadeBlocked(context);
@@ -602,13 +599,9 @@ final class KashiSecurityHooks {
                 Class<?>[] types = m.getParameterTypes();
                 if (m.getReturnType() != void.class || types.length < 3 || types[types.length - 1] != item) continue;
                 hooks.install(m, chain -> {
+                    Object[] args = chain.getArgs().toArray();
+                    if (!isShadeItem(args[args.length - 1], idRef, item, make)) return chain.proceed();
                     try {
-                        Object[] args = chain.getArgs().toArray();
-                        Object tapped = args[args.length - 1];
-                        Method id = ensureToolboxItemIdGetter(idRef, item, make);
-                        if (tapped == null || id == null || !item.isInstance(tapped) || (int) id.invoke(tapped) != SHADE_ITEM) {
-                            return chain.proceed();
-                        }
                         Object self = chain.getThisObject();
                         android.content.Context context = self instanceof android.view.View v ? v.getContext() : app();
                         if (context == null) return null;
@@ -741,6 +734,16 @@ final class KashiSecurityHooks {
             }
         } catch (Throwable ignored) { }
         return null;
+    }
+
+    private static boolean isShadeItem(Object tapped, Method[] idRef, Class<?> item, java.lang.reflect.Constructor<?> make) {
+        if (!item.isInstance(tapped)) return false;
+        try {
+            Method id = ensureToolboxItemIdGetter(idRef, item, make);
+            return id != null && (int) id.invoke(tapped) == SHADE_ITEM;
+        } catch (Throwable unreadable) {
+            return false;
+        }
     }
 
     /** Lazily resolves the 0-arg int id getter at runtime (after Application exists) if static lookup missed. */
@@ -1307,7 +1310,7 @@ final class KashiSecurityHooks {
         String time = minutes >= 60 ? (minutes / 60) + ":" + String.format(java.util.Locale.ROOT, "%02d", minutes % 60) : minutes + "'";
         String[] words = sessionWords();
         StringBuilder text = new StringBuilder(words[1]).append(' ').append(time);
-        if (used >= 0) text.append(" · ").append(words[2]).append(" %").append(used);
+        if (used >= 0) text.append(" · ").append(words[2]).append(' ').append(LockKits.percent(used));
         if (sessionPeak > 0) text.append(" · ").append(words[3]).append(' ').append(String.format(java.util.Locale.ROOT, "%.1f °C", sessionPeak / 10f));
 
         android.app.NotificationManager manager = context.getSystemService(android.app.NotificationManager.class);

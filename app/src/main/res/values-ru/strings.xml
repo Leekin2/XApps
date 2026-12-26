@@ -19,6 +19,10 @@
     <string name="xapps_version">Версия %1$s</string>
     <string name="xapps_hide_icon">Скрыть значок на главном экране</string>
     <string name="xapps_hide_icon_summary">После скрытия открывайте XApps из настроек модуля в LSPosed.</string>
+    <string name="auto_update_check">Проверять обновления при запуске</string>
+    <string name="auto_update_check_summary">Не чаще раза в день с GitHub</string>
+    <string name="update_available_title">Новая версия: %1$s</string>
+    <string name="update_available_summary">Нажмите, чтобы открыть страницу загрузки</string>
     <string name="aod_summary">Always-on дисплей: таймеры, отключение при низком заряде, подсветка краёв, зарядка, музыка, виджеты и скрытые стили</string>
     <string name="aod_summary_no_hw">На этом устройстве нет дисплея AOD; доступны только редактор экрана блокировки и виджеты</string>
     <string name="group_backup">Резервное копирование</string>
@@ -33,9 +37,13 @@
     <string name="backup_invalid">Не удалось восстановить: неверный файл резервной копии.</string>
     <string name="group_links">Обновления и сообщество</string>
     <string name="link_github">GitHub</string>
-    <string name="link_github_summary">Официальные релизы и исходный код (github.com/Leekin2/XApps)</string>
-    <string name="link_telegram">Группа Telegram</string>
-    <string name="link_telegram_summary">Обновления, поддержка и отзывы (t.me/Xgooogle)</string>
+    <string name="link_github_summary">Официальные релизы и исходный код</string>
+    <string name="link_telegram">Группа в Telegram</string>
+    <string name="link_telegram_summary">Обновления, поддержка и отзывы</string>
+    <string name="link_coffee">Если хотите угостить меня кофе</string>
+    <string name="link_coffee_summary">Только по желанию. Мой адрес здесь, нажмите, чтобы скопировать.</string>
+    <string name="link_coffee_warning">Отправляйте только USDT в сети Ethereum (ERC20). Средства в других сетях или монетах могут быть потеряны.</string>
+    <string name="link_coffee_copied">Адрес скопирован.</string>
     <string name="link_open_failed">Не удалось открыть ссылку: %1$s</string>
     <string name="freepps_state_on">Активен</string>
     <string name="freepps_state_off">Выкл</string>
@@ -47,4 +55,9 @@
     <string name="freepps_toast_no_root">Требуется root-доступ. Предоставьте XApps права суперпользователя.</string>
     <string name="freepps_toast_module_missing">Root-модуль XApps не обновлён. Обновите его через XGoogle или переустановите ZIP.</string>
     <string name="freepps_toast_failed">Не удалось изменить состояние FreePPS.</string>
+    <string name="freepps_intro_title">Включить FreePPS?</string>
+    <string name="freepps_intro_message">Зарядные устройства других брендов могут не выдавать полную мощность на устройствах Xiaomi. FreePPS включает быструю зарядку с такими адаптерами, если они поддерживают PPS — общий стандарт быстрой зарядки.\n\n• Если вы пользуетесь только оригинальной зарядкой Xiaomi, это не нужно. На некоторых моделях это может повлиять на её собственную быструю зарядку.\n• Во время зарядки устройство может нагреваться сильнее. Используйте качественные адаптер и кабель.\n• Вы можете отключить функцию в любой момент той же кнопкой.\n\nВы уверены, что хотите включить?</string>
+    <string name="freepps_intro_yes">Да</string>
+    <string name="freepps_intro_no">Нет</string>
+    <string name="freepps_intro_hide">Больше не показывать</string>
 </resources>

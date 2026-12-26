@@ -971,7 +971,8 @@ final class JoyoseHooks {
                                     if (!replacing) {
                                         clearSavedState(c, pkg);
                                     }
-                                    if (pkg.equals(activeGppPkg) || activeFpsCapped) {
+                                    // Only the running game's own update ends its session, not any other app's.
+                                    if (pkg.equals(activeGppPkg)) {
                                         applyHardwareGppLocked(c, null, STATUS_OFF, true);
                                     }
                                 }
