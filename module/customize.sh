@@ -86,7 +86,7 @@ fi
 
 . "$MODPATH/mount-google.sh"
 . "$MODPATH/lib/privapps.sh"
-install_google_app
+install_google_app || abort "! Invalid Google app directory"
 
 # Live Caption (opt-in via /data/adb/xapps_live_caption): stage user-installed ASI + PCS.
 case "$(/system/bin/sh "$MODPATH/systemize-caption.sh" "$MODPATH")" in
@@ -188,7 +188,7 @@ for script in post-fs-data.sh late-load.sh boot-completed.sh service.sh setup.sh
 done
 [ -f "$MODPATH/bin/xapps-freepps" ] && set_perm "$MODPATH/bin/xapps-freepps" 0 0 0755
 stage_hotword_library "$MODPATH" || true
-/system/bin/sh "$MODPATH/prepare-audio.sh"
+/system/bin/sh "$MODPATH/prepare-audio.sh" install || ui_print "! Audio configuration skipped. Check module status after reboot."
 # Qualcomm GPP whitelist overlay is strictly opt-in via /data/adb/xapps_gpp_on.
 # On upgrades from earlier builds, preserve opt-in ONLY when readable XApps preferences explicitly
 # have GT_SUPER_RES / KASHI_GAME_ALL enabled with XSecurity active on Qualcomm GPP hardware.

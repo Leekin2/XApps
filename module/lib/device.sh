@@ -107,7 +107,7 @@ has_real_android_auto() {
 
 # Use the same platform exclusions during install, pre-mount and runtime sync.
 detect_soc() {
-    [ -z "$IS_XRING" ] || return 0
+    [ -z "$IS_XRING" ] || [ -z "$IS_MTK" ] || return 0
     IS_XRING=0
     IS_MTK=0
     for prop in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware \
@@ -177,4 +177,50 @@ has_stock_hotword_v37() {
         [ "$h_vc" -ge 37 ] && return 0
     fi
     return 1
+}
+
+# The firmware partition can appear after post-fs-data. Cache "none" only
+# after boot and only when we actually read firmware.
+detect_hotword_ops() {
+    adsp_hotword=""
+    detect_soc
+    [ "$IS_MTK" = 0 ] && [ "$IS_XRING" = 0 ] || return 0
+    _fp=$(getprop ro.build.fingerprint 2>/dev/null | tr -d '\r')
+    _cache="${XAPPS_ADB_DIR:-/data/adb}/xapps_adsp_ops.cache"
+    if [ -n "$_fp" ] && [ -r "$_cache" ]; then
+        case "$(cat "$_cache" 2>/dev/null)" in
+            "$_fp|1") adsp_hotword=1 ;;
+            "$_fp|0") adsp_hotword=0 ;;
+            "$_fp|none|boot") adsp_hotword=none ;;
+        esac
+    fi
+    if [ -z "$adsp_hotword" ]; then
+        _scanned=0
+        for f in /vendor/firmware_mnt/image/adsp.b* /vendor/firmware_mnt/image/adsp.mbn \
+                 /firmware/image/adsp.b* /firmware/image/adsp.mbn \
+                 /vendor/firmware/adsp.b* /vendor/firmware/adsp.mbn \
+                 /odm/firmware/adsp* \
+                 /vendor/dsp/adsp/*.so /vendor/lib/rfsa/adsp/*.so /odm/lib/rfsa/adsp/*.so; do
+            [ -f "$f" ] && [ -r "$f" ] || continue
+            _scanned=1
+            if grep_bin_q SignalFramer "$f"; then
+                adsp_hotword=1
+                break
+            fi
+            if [ -z "$adsp_hotword" ] && grep_bin_q BasicClassifier "$f"; then
+                adsp_hotword=0
+            fi
+        done
+        _value=$adsp_hotword
+        if [ -z "$_value" ] && [ "$1" = boot ] && [ "$_scanned" = 1 ]; then
+            adsp_hotword=none
+            _value="none|boot"
+        fi
+        if [ -n "$_fp" ] && [ -n "$_value" ]; then
+            write_state "$_cache" "$_fp|$_value" || true
+        fi
+    fi
+    if [ -n "$adsp_hotword" ]; then
+        set_prop -n ro.xapps.hotword_signal_ops "$adsp_hotword" >/dev/null 2>&1 || true
+    fi
 }

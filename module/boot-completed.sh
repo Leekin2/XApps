@@ -26,85 +26,9 @@ wait_google_background() {
 # (does not depend on pm/settings; exits immediately when disabled).
 [ -r "$MODDIR/freepps-ctl.sh" ] && /system/bin/sh "$MODDIR/freepps-ctl.sh" boot > /dev/null 2>&1 || true
 
-# The audio service reads its config while it starts, and HyperOS restarts that service now and then, often
-# with the screen off. Every start needs the files post-fs-data.sh mounted: with the stock ones the microphone
-# Hey Google listens to stays silent while the screen is off. But Android 17 starts some apps from a second
-# zygote whose mounts KernelSU does not clean up, and ours would show there. So NoMount serves the files
-# without a mount where it is active; elsewhere they are mounted again only while the service starts.
-# Where neither works, or other modules' mounts show there anyway, they simply stay.
-audio_mounts() {
-    for audio_pair in $audio_list; do
-        if [ "$1" = on ]; then
-            mount -o bind "${audio_pair%%:*}" "${audio_pair#*:}" &
-        else
-            umount "${audio_pair#*:}" || umount -l "${audio_pair#*:}"
-        fi
-    done
-    wait
-}
-keep_audio_config() {
-    pidof zygote_next || return 0
-    audio_list=""
-    for part in odm vendor; do
-        for audio_src in "$MODDIR/audio-patched/$part/etc"/resourcemanager*.xml \
-                         "$MODDIR/audio-patched/$part/etc/audio"/resourcemanager*.xml \
-                         "$MODDIR/audio-patched/$part/etc/audio"/*/resourcemanager*.xml; do
-            [ -f "$audio_src" ] || continue
-            audio_dst=$(readlink -f "/${audio_src#"$MODDIR/audio-patched/"}")
-            # post-fs-data.sh mounted only what it had verified, so what is not mounted now stays that way.
-            [ -n "$audio_dst" ] && grep -Fq " $audio_dst " /proc/mounts || continue
-            audio_list="$audio_list $audio_src:$audio_dst"
-        done
-    done
-    [ -n "$audio_list" ] || return 0
-
-    . "$MODDIR/mount-google.sh"
-    if is_nomount_active && [ -x "$_nm_dir/bin/nm" ]; then
-        audio_mounts off
-        audio_served=1
-        for audio_pair in $audio_list; do
-            "$_nm_dir/bin/nm" rule add "${audio_pair#*:}" "${audio_pair%%:*}" &&
-                cmp -s "${audio_pair%%:*}" "${audio_pair#*:}" || audio_served=0
-        done
-        [ "$audio_served" = 1 ] && return 0
-        for audio_pair in $audio_list; do
-            "$_nm_dir/bin/nm" rule del "${audio_pair#*:}"
-        done
-        audio_mounts on
-    fi
-    grep -Fv /audio-patched/ /proc/1/mountinfo |
-        grep -Eq ' /adb/modules/|=/data/adb/| - [a-z0-9]+ (KSU|APatch|magisk|worker) ' && return 0
-
-    audio_rp=""
-    for rp in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop /data/adb/magisk/resetprop \
-              /sbin/resetprop /debug_ramdisk/resetprop "$(command -v resetprop)"; do
-        [ -x "$rp" ] && { audio_rp="$rp"; break; }
-    done
-    [ -n "$audio_rp" ] || return 0
-    # The service is the one that has Qualcomm's audio library loaded; its name differs between phones.
-    audio_prop=""
-    for prop in $(getprop | sed -n 's/^\[\(init\.svc_debug_pid\.[^]]*audio[^]]*\)\]: \[[1-9][0-9]*\].*/\1/p'); do
-        grep -Fq libar-pal "/proc/$(getprop "$prop")/maps" && { audio_prop="$prop"; break; }
-    done
-    [ -n "$audio_prop" ] || return 0
-    while :; do
-        audio_pid=$(getprop "$audio_prop")
-        [ -n "$audio_pid" ] || return 0
-        # A start may have to wait for the sound card first.
-        sleep 30
-        [ "$(getprop "$audio_prop")" = "$audio_pid" ] || continue
-        audio_mounts off
-        # Sleeps, without polling, until init has started the service again.
-        "$audio_rp" -w "$audio_prop" "$audio_pid"
-        audio_rc=$?
-        audio_mounts on
-        audio_new=$(getprop "$audio_prop")
-        [ "$audio_rc" = 0 ] && [ "$audio_new" != "$audio_pid" ] || return 0
-        # It opens the sound card right before it reads the config: already open means we may have been too late.
-        ls -l "/proc/$audio_new/fd" | grep -Fq /dev/snd/control && return 0
-    done
-}
-keep_audio_config > /dev/null 2>&1 &
+. "$MODDIR/lib/audio.sh"
+audio_ready=0
+verify_audio && audio_ready=1
 
 # Wait briefly for PackageManager and SettingsProvider to become responsive right after boot_completed.
 svc_wait=0
@@ -142,92 +66,16 @@ if [ -n "$MI_OS" ]; then
     # The nav handle belongs to XGoogle's Circle to Search switch; the app leaves this
     # marker while it is off (and has put the user's choice back).
     [ -f /data/adb/xgoogle_nav_off ] || settings put system long_press_home_key launch_google_search > /dev/null 2>&1
-    # HyperOS: enable real hardware DSP HotwordEnrollment when Qualcomm ADSP firmware ships
-    # Google's Hotword TFLM engine (ro.xapps.hotword_signal_ops = 0 or 1).
-    # Re-scan here if /vendor/firmware_mnt was not mounted yet during post-fs-data.
     adsp_hotword=$(getprop ro.xapps.hotword_signal_ops 2>/dev/null | tr -d '\r')
-    if [ "$adsp_hotword" != "0" ] && [ "$adsp_hotword" != "1" ] && [ "$adsp_hotword" != "none" ]; then
-        cur_fp=$(getprop ro.build.fingerprint 2>/dev/null | tr -d '\r')
-        ADSP_CACHE=/data/adb/xapps_adsp_ops.cache
-        if [ -n "$cur_fp" ] && [ -r "$ADSP_CACHE" ]; then
-            cached_line=$(cat "$ADSP_CACHE" 2>/dev/null | tr -d '\r')
-            case "$cached_line" in
-                "$cur_fp|1") adsp_hotword=1 ;;
-                "$cur_fp|0") adsp_hotword=0 ;;
-                "$cur_fp|none|boot") adsp_hotword=none ;;
-            esac
-        fi
-        if [ "$adsp_hotword" != "0" ] && [ "$adsp_hotword" != "1" ] && [ "$adsp_hotword" != "none" ]; then
-            BB=""
-            for bb in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
-                [ -x "$bb" ] && { BB="$bb"; break; }
-            done
-            [ -n "$BB" ] || BB=$(command -v busybox 2>/dev/null || true)
-            ADSP_HAS_SIGNAL=0
-            ADSP_HAS_NATIVE=0
-            ADSP_SCANNED=0
-            for f in /vendor/firmware_mnt/image/adsp.b* /vendor/firmware_mnt/image/adsp.mbn \
-                     /firmware/image/adsp.b* /firmware/image/adsp.mbn \
-                     /vendor/firmware/adsp.b* /vendor/firmware/adsp.mbn \
-                     /odm/firmware/adsp* \
-                     /vendor/dsp/adsp/*.so /vendor/lib/rfsa/adsp/*.so /odm/lib/rfsa/adsp/*.so; do
-                [ -f "$f" ] && [ -r "$f" ] || continue
-                ADSP_SCANNED=1
-                if [ -n "$BB" ]; then
-                    "$BB" grep -Fqa "SignalFramer" "$f" 2>/dev/null && { ADSP_HAS_SIGNAL=1; break; }
-                    [ "$ADSP_HAS_NATIVE" = "0" ] && "$BB" grep -Fqa "BasicClassifier" "$f" 2>/dev/null && ADSP_HAS_NATIVE=1
-                else
-                    grep -Fqa "SignalFramer" "$f" 2>/dev/null && { ADSP_HAS_SIGNAL=1; break; }
-                    [ "$ADSP_HAS_NATIVE" = "0" ] && grep -Fqa "BasicClassifier" "$f" 2>/dev/null && ADSP_HAS_NATIVE=1
-                fi
-            done
-            cache_val=""
-            if [ "$ADSP_HAS_SIGNAL" = "1" ]; then
-                adsp_hotword=1
-                cache_val=1
-            elif [ "$ADSP_HAS_NATIVE" = "1" ]; then
-                adsp_hotword=0
-                cache_val=0
-            elif [ "$ADSP_SCANNED" = "1" ]; then
-                adsp_hotword=none
-                cache_val="none|boot"
-            fi
-            if [ -n "$cur_fp" ] && [ -n "$cache_val" ]; then
-                if printf '%s|%s\n' "$cur_fp" "$cache_val" > "$ADSP_CACHE.tmp.$$" 2>/dev/null; then
-                    mv -f "$ADSP_CACHE.tmp.$$" "$ADSP_CACHE" 2>/dev/null || rm -f "$ADSP_CACHE.tmp.$$"
-                else
-                    rm -f "$ADSP_CACHE.tmp.$$"
-                fi
-            fi
-        fi
-        if [ "$adsp_hotword" = "0" ] || [ "$adsp_hotword" = "1" ] || [ "$adsp_hotword" = "none" ]; then
-            prop_set=0
-            for rp in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop /data/adb/magisk/resetprop /sbin/resetprop /debug_ramdisk/resetprop; do
-                if [ -x "$rp" ]; then
-                    "$rp" ro.xapps.hotword_signal_ops "$adsp_hotword" > /dev/null 2>&1
-                    prop_set=1
-                    break
-                fi
-            done
-            if [ "$prop_set" = "0" ] && command -v resetprop > /dev/null 2>&1; then
-                resetprop ro.xapps.hotword_signal_ops "$adsp_hotword" > /dev/null 2>&1
-                prop_set=1
-            fi
-            if [ "$prop_set" = "0" ]; then
-                for mg in /data/adb/magisk/magisk /sbin/magisk /system/bin/magisk; do
-                    if [ -x "$mg" ]; then
-                        "$mg" resetprop ro.xapps.hotword_signal_ops "$adsp_hotword" > /dev/null 2>&1
-                        break
-                    fi
-                done
-            fi
-        fi
-    fi
+    case "$adsp_hotword" in
+        0|1|none) ;;
+        *) detect_hotword_ops boot ;;
+    esac
     check_sthal_status() {
         st_dump=$(dumpsys -t 5 soundtrigger_middleware 2>/dev/null)
-        if ! printf '%s\n' "$st_dump" | grep -Eq 'supportedModelArch[:=]'; then
+        if ! printf '%s\n' "$st_dump" | grep -Eq 'supportedModelArch[[:space:]]*[:=]'; then
             echo pending
-        elif printf '%s\n' "$st_dump" | grep -E 'supportedModelArch[:=][[:space:]]*[^[:space:],}]+' | grep -Evq '12345678-1234-1234-1234-123456789012|injection|supportedModelArch[:=][[:space:]]*(null|""|none)([[:space:],}]|$)'; then
+        elif printf '%s\n' "$st_dump" | grep -E 'supportedModelArch[[:space:]]*[:=][[:space:]]*[^[:space:],}]+' | grep -Eviq '12345678-1234-1234-1234-123456789012|injection|supportedModelArch[[:space:]]*[:=][[:space:]]*(null|""|none)([[:space:],}]|$)'; then
             echo real
         else
             echo stub
@@ -241,11 +89,6 @@ if [ -n "$MI_OS" ]; then
     sdk=$(getprop ro.build.version.sdk 2>/dev/null | tr -d '\r')
     case "$sdk" in
         ""|*[!0-9]*) sdk="" ;;
-    esac
-    audio_state=$(cat "$MODDIR/audio-state" 2>/dev/null | tr -d '\r')
-    audio_ready=0
-    case "$audio_state" in
-        prepared:*|already-enabled) audio_ready=1 ;;
     esac
     sthal_status=pending
     if [ "$adsp_hotword" = "0" ] || [ "$adsp_hotword" = "1" ] || [ "$mtk_riscv" = "1" ]; then
@@ -316,7 +159,7 @@ sync_privileged_roles
 # Google's permissions, and HyperOS's own permission prompts for Google apps.
 /system/bin/sh "$MODDIR/grant-google.sh" > /dev/null 2>&1
 # Sync installed games into Qualcomm GPP whitelist only when explicitly opted in;
-# otherwise run cleanup so no stale gpp_app_list overlay or legacy bind-mount remains.
+# otherwise discard the generated lists for the next boot.
 GPP_OPT_IN=${XAPPS_GPP_OPT_IN:-/data/adb/xapps_gpp_on}
 if [ -f "$GPP_OPT_IN" ] && [ ! -L "$GPP_OPT_IN" ]; then
     /system/bin/sh "$MODDIR/sync-gpp-games.sh" --boot > /dev/null 2>&1
@@ -356,11 +199,8 @@ fi
 
         # Re-check STHAL after audio HAL / ADSP finish booting.
         adsp_now=$(getprop ro.xapps.hotword_signal_ops 2>/dev/null | tr -d '\r')
-        audio_now=$(cat "$MODDIR/audio-state" 2>/dev/null | tr -d '\r')
         audio_ok=0
-        case "$audio_now" in
-            prepared:*|already-enabled) audio_ok=1 ;;
-        esac
+        verify_audio && audio_ok=1
         sthal_now=pending
         if [ "$adsp_now" = "0" ] || [ "$adsp_now" = "1" ] || [ "$mtk_riscv" = "1" ]; then
             tries=0

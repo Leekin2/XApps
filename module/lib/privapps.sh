@@ -2,7 +2,7 @@
 copy_apk_checked() {
     _ca_src=$1
     _ca_dst=$2
-    [ -f "$_ca_src" ] || return 1
+    [ -f "$_ca_src" ] && [ ! -L "$_ca_dst" ] || return 1
     cp -f "$_ca_src" "$_ca_dst" || return 1
     if ! command -v stat >/dev/null 2>&1; then
         # Legacy Google copies do not require a sizes list.
@@ -22,6 +22,7 @@ copy_apk_checked() {
 }
 
 install_google_app() {
+    overlay_path "$MODPATH" priv-app/GoogleQuickSearchBox || return 1
     # XGoogle: the Google app as a system app.
     # EEA/Global ROMs already ship Google as a system priv-app (e.g. /product/priv-app/Velvet);
     # keep the stock system partition copy untouched to avoid duplicate priv-app folders and
@@ -76,7 +77,7 @@ install_google_app() {
         OLD_IFS=$IFS
         case $- in *f*) had_noglob=1 ;; *) had_noglob=0; set -f ;; esac
         IFS='
-    '
+'
         for apk in $paths; do
             [ -n "$apk" ] || continue
             if [ -f "$apk" ]; then
@@ -127,6 +128,7 @@ install_google_app() {
             apply_google_mount_choice "$MODPATH" || abort "! Could not apply the Google system app preference"
         fi
     fi
+    return 0
 }
 
 verify_google_app() {
@@ -144,6 +146,9 @@ verify_caption() {
     # Live Caption: verify both staged priv-app copies and their XMLs together before mounting.
     # Unlike Google app, Live Caption has no legacy installs without .sizes lists; any missing/damaged
     # file removes both APK dirs and both XMLs so privapp-permissions never mismatches mounted APKs.
+    for _parent in priv-app etc/permissions etc/sysconfig; do
+        overlay_path "$MODDIR" "$_parent" || return 1
+    done
     _cap_asi="$MODDIR/system/priv-app/AndroidSystemIntelligence"
     _cap_pcs="$MODDIR/system/priv-app/PrivateComputeServices"
     _cap_perm="$MODDIR/system/etc/permissions/privapp-permissions-xapps-caption.xml"

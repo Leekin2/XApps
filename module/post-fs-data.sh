@@ -36,138 +36,21 @@ else
     cleanup_gpp_overlays "$MODDIR"
 fi
 # Clear any stale dynamic render FPS cap left behind across an unclean reboot/crash.
-if [ -s /data/system/mcd/df ] && [ ! -L /data/system/mcd/df ]; then
-    : > /data/system/mcd/df 2>/dev/null || true
-    chmod 0666 /data/system/mcd/df 2>/dev/null || true
+fps_cap="${XAPPS_ROM_ROOT:-}/data/system/mcd/df"
+if [ -s "$fps_cap" ] && [ ! -L "$fps_cap" ]; then
+    : > "$fps_cap" 2>/dev/null || true
+    chmod 0666 "$fps_cap" 2>/dev/null || true
 fi
-# Refresh PAL audio XML and GPP overlays automatically after a ROM OTA so stale files never break HALs.
 CUR_FP=$(getprop ro.build.fingerprint 2>/dev/null | tr -d '\r')
-if [ -n "$CUR_FP" ] && [ -f "$MODDIR/audio-fp" ]; then
-    AUDIO_FP=$(cat "$MODDIR/audio-fp" 2>/dev/null | tr -d '\r')
-    if [ "$AUDIO_FP" != "$CUR_FP" ]; then
-        rm -rf "$MODDIR/audio-originals" "$MODDIR/audio-patched" \
-               "$ADB_DIR/xapps_gpp_stock_fp" "$ADB_DIR/xapps_gpp_stock_list" 2>/dev/null
-        cleanup_gpp_overlays "$MODDIR"
-        [ -f "$MODDIR/prepare-audio.sh" ] && /system/bin/sh "$MODDIR/prepare-audio.sh" > /dev/null 2>&1
-    fi
-fi
-# Mount every patched PAL audio file over its stock file, one by one, before the audio service starts.
-# They used to sit in $MODDIR/system/{vendor,odm}; overlay mount modules then covered both partitions
-# completely, GPU driver included, and Chrome kept crashing on a phone with meta-overlayfsx (#6).
-same_bytes() {
-    if command -v cmp > /dev/null 2>&1; then
-        cmp -s "$1" "$2" 2>/dev/null
-    else
-        [ -n "$BB" ] && "$BB" cmp -s "$1" "$2" 2>/dev/null
-    fi
-}
-sha256_of() {
-    if command -v sha256sum > /dev/null 2>&1; then
-        sum=$(sha256sum "$1" 2>/dev/null)
-    else
-        sum=$([ -n "$BB" ] && "$BB" sha256sum "$1" 2>/dev/null)
-    fi
-    printf '%s\n' "${sum%% *}"
-}
-mount_audio_file() {
-    audio_src="$1"
-    [ -f "$audio_src" ] && [ ! -L "$audio_src" ] || return 0
-    audio_rel=${audio_src#"$MODDIR/audio-patched/"}
-    audio_dst=$(readlink -f "/$audio_rel" 2>/dev/null)
-    [ -n "$audio_dst" ] && [ -f "$audio_dst" ] || return 0
-    grep -Fq " $audio_dst " /proc/mounts 2>/dev/null && return 0
-    # A broken or foreign config would leave the phone without sound: mount only an intact copy, and only
-    # over the very file it was made from.
-    audio_sum=$(cat "$audio_src.sha256" 2>/dev/null)
-    [ -n "$audio_sum" ] && [ "$(sha256_of "$audio_src")" = "$audio_sum" ] || return 0
-    same_bytes "$MODDIR/audio-originals/$audio_rel" "$audio_dst" || return 0
-    audio_ctx=$(/system/bin/ls -dZ "$audio_dst" 2>/dev/null || ls -dZ "$audio_dst" 2>/dev/null)
-    audio_ctx=${audio_ctx%% *}
-    case "$audio_ctx" in
-        u:object_r:*:s0*) ;;
-        *) audio_ctx="u:object_r:vendor_configs_file:s0" ;;
-    esac
-    chown 0:0 "$audio_src" 2>/dev/null || true
-    chmod 0644 "$audio_src" 2>/dev/null || true
-    chcon "$audio_ctx" "$audio_src" 2>/dev/null ||
-        { [ -n "$BB" ] && "$BB" chcon "$audio_ctx" "$audio_src" 2>/dev/null; } || return 0
-    if mount -o bind "$audio_src" "$audio_dst" 2>/dev/null; then
-        # BusyBox only: toybox applies "remount,bind,ro" to the whole file system, which is /data here.
-        [ -n "$BB" ] && "$BB" mount -o remount,bind,ro "$audio_dst" 2>/dev/null
-        # KernelSU: hide it from the apps that module mounts are hidden from. Older versions lack the commands.
-        if [ -x "$ADB_DIR/ksud" ]; then
-            "$ADB_DIR/ksud" kernel umount add "$audio_dst" --flags 2 > /dev/null 2>&1
-            "$ADB_DIR/ksud" kernel notify-module-mounted > /dev/null 2>&1
-        fi
-    fi
-    return 0
-}
-for part in odm vendor; do
-    for audio_xml in "$MODDIR/audio-patched/$part/etc"/resourcemanager*.xml \
-                     "$MODDIR/audio-patched/$part/etc/audio"/resourcemanager*.xml \
-                     "$MODDIR/audio-patched/$part/etc/audio"/*/resourcemanager*.xml; do
-        mount_audio_file "$audio_xml"
-    done
-done
 if [ -n "$CUR_FP" ] && [ -f "$ADB_DIR/xapps_gpp_stock_fp" ]; then
     GPP_FP=$(cat "$ADB_DIR/xapps_gpp_stock_fp" 2>/dev/null | tr -d '\r')
     if [ "$GPP_FP" != "$CUR_FP" ]; then
         cleanup_gpp_overlays "$MODDIR"
-        rm -rf "$ADB_DIR/xapps_gpp_stock_fp" "$ADB_DIR/xapps_gpp_stock_list" 2>/dev/null
+        rm -f "$ADB_DIR/xapps_gpp_stock_fp" "$ADB_DIR/xapps_gpp_stock_list" 2>/dev/null
     fi
 fi
-# Detect whether Qualcomm ADSP hotword TFLM firmware uses Signal* ops (SignalFramer) or native ops (Framer).
-# Skip Qualcomm ADSP scanning on MediaTek platforms (IS_MTK computed above) when no Qualcomm ADSP firmware exists.
-# Cache per ro.build.fingerprint so subsequent boots avoid scanning firmware blobs during post-fs-data.
-ADSP_CACHE=/data/adb/xapps_adsp_ops.cache
-ADSP_CACHED=""
-if [ -n "$CUR_FP" ] && [ -r "$ADSP_CACHE" ]; then
-    cached_line=$(cat "$ADSP_CACHE" 2>/dev/null | tr -d '\r')
-    case "$cached_line" in
-        "$CUR_FP|1") ADSP_CACHED=1 ;;
-        "$CUR_FP|0") ADSP_CACHED=0 ;;
-        "$CUR_FP|none|boot") ADSP_CACHED=none ;;
-    esac
-fi
-if [ "$IS_MTK" = "1" ] && [ ! -r /vendor/firmware_mnt/image/adsp.mbn ] && [ ! -r /vendor/firmware/adsp.mbn ]; then
-    :
-elif [ "$ADSP_CACHED" = "0" ] || [ "$ADSP_CACHED" = "1" ] || [ "$ADSP_CACHED" = "none" ]; then
-    set_prop ro.xapps.hotword_signal_ops "$ADSP_CACHED"
-else
-    ADSP_HAS_SIGNAL=0
-    ADSP_HAS_NATIVE=0
-    for f in /vendor/firmware_mnt/image/adsp.b* /vendor/firmware_mnt/image/adsp.mbn \
-             /firmware/image/adsp.b* /firmware/image/adsp.mbn \
-             /vendor/firmware/adsp.b* /vendor/firmware/adsp.mbn \
-             /odm/firmware/adsp* \
-             /vendor/dsp/adsp/*.so /vendor/lib/rfsa/adsp/*.so /odm/lib/rfsa/adsp/*.so; do
-        [ -f "$f" ] && [ -r "$f" ] || continue
-        if grep_bin_q "SignalFramer" "$f"; then
-            ADSP_HAS_SIGNAL=1
-            break
-        fi
-        if [ "$ADSP_HAS_NATIVE" = "0" ] && grep_bin_q "BasicClassifier" "$f"; then
-            ADSP_HAS_NATIVE=1
-        fi
-    done
-    # Only cache positive detections here; boot-completed.sh handles 'none' after firmware_mnt mounts.
-    if [ "$ADSP_HAS_SIGNAL" = "1" ]; then
-        set_prop ro.xapps.hotword_signal_ops 1
-        if [ -n "$CUR_FP" ]; then
-            if printf '%s|1\n' "$CUR_FP" > "$ADSP_CACHE.tmp.$$" 2>/dev/null; then
-                mv -f "$ADSP_CACHE.tmp.$$" "$ADSP_CACHE" 2>/dev/null || rm -f "$ADSP_CACHE.tmp.$$"
-            else
-                rm -f "$ADSP_CACHE.tmp.$$"
-            fi
-        fi
-    elif [ "$ADSP_HAS_NATIVE" = "1" ]; then
-        set_prop ro.xapps.hotword_signal_ops 0
-        if [ -n "$CUR_FP" ]; then
-            if printf '%s|0\n' "$CUR_FP" > "$ADSP_CACHE.tmp.$$" 2>/dev/null; then
-                mv -f "$ADSP_CACHE.tmp.$$" "$ADSP_CACHE" 2>/dev/null || rm -f "$ADSP_CACHE.tmp.$$"
-            else
-                rm -f "$ADSP_CACHE.tmp.$$"
-            fi
-        fi
-    fi
+detect_hotword_ops early
+# Installation and OTA repair both publish into the normal module tree.
+if [ -f "$MODDIR/prepare-audio.sh" ]; then
+    IS_MTK=$IS_MTK IS_XRING=$IS_XRING sh "$MODDIR/prepare-audio.sh" pre-mount || true
 fi
