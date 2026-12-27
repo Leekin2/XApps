@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Delegate Qualcomm "Hey Google" audio files to the root manager or its mount module. XApps no longer creates private audio mounts or watches for audio service restarts. It checks the files visible after boot before reporting the patch as active.
+- Refresh changed audio files after ROM updates and keep backups outside the mounted tree. Turning DSP off still leaves the patch ready for reactivation.
+- Share file and device checks across Google, Live Caption, Android Auto and opt-in Qualcomm game lists. Uninstall now checks ownership before removing roles or HotwordEnrollment updates.
+
 ## 1.0.10
 
 ### XApps & Module

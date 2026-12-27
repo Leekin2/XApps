@@ -51,6 +51,8 @@ The map inside the app is still Xiaomi's Baidu map. A device needs internet to s
 - On newer KernelSU builds, a mount module such as Hybrid Mount for XGoogle's system parts
 - For XGoogle: the Google app from the Play Store
 
+On supported Qualcomm phones, XApps prepares the audio files for hardware "Hey Google" even when DSP is off. Your root manager or its mount module (such as Hybrid Mount) makes them visible at boot. Reboot after changing mount modules. If the backend cannot mount the required vendor or ODM files, the phone keeps its stock audio configuration and XApps reports the patch as inactive.
+
 ## Installation
 
 1. Download **XApps-x.y.z.zip** from the [latest release](https://github.com/Leekin2/XApps/releases/latest).
@@ -125,6 +127,8 @@ Uygulamanın içindeki harita yine Xiaomi'nin Baidu haritasıdır. Yeni konum g�
 - LSPosed 1.x / 2.x (API 102)
 - Yeni KernelSU sürümlerinde XGoogle'ın sistem parçaları için Hybrid Mount gibi bir mount modülü
 - XGoogle için Play Store'dan Google uygulaması
+
+Desteklenen Qualcomm telefonlarda XApps, DSP kapalıyken de donanım destekli “Hey Google” için ses dosyalarını hazırlar. Root yöneticiniz veya Hybrid Mount gibi bir bağlama modülü bu dosyaları açılışta bağlar. Bağlama modülünü değiştirdikten sonra cihazı yeniden başlatın. Gerekli vendor veya ODM dosyaları bağlanamazsa telefon özgün ses yapılandırmasını kullanır ve XApps yamayı etkin değil olarak gösterir.
 
 ### Kurulum
 

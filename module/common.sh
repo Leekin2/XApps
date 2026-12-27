@@ -11,58 +11,6 @@ GPP_OPT_IN_FILE=${XAPPS_GPP_OPT_IN:-/data/adb/xapps_gpp_on}
 # The separate modules XApps replaces; XReply was merged into XNotify 4.0.
 OLD_APPS="io.github.leekin2.xgoogle io.github.leekin2.xsecurity io.github.leekin2.xnotify io.github.leekin2.xreply io.github.leekin2.xaod"
 
-_xapps_list_features() {
-  _xapps_feats=$(pm list features 2>/dev/null | tr -d '\r')
-  if ! printf '%s\n' "$_xapps_feats" | grep -q '^feature:'; then
-    _xapps_feats=$(cmd package list features 2>/dev/null | tr -d '\r')
-  fi
-  printf '%s\n' "$_xapps_feats"
-}
-
-is_tablet() {
-  _xapps_chars=$(getprop ro.build.characteristics 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-  case "$_xapps_chars" in
-    *tablet*) return 0 ;;
-  esac
-  for _xapps_dp in ro.product.device ro.product.vendor.device ro.product.odm.device; do
-    _xapps_dev=$(getprop "$_xapps_dp" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    case "$_xapps_dev" in
-      nabu|elish|enuma|dagu|pipa|liuqin|yudi|sheng|yunluo|xun|dizi|ruan|uke|muyu|yingtian|flute|piano|turner|flare|spark)
-        return 0
-        ;;
-    esac
-  done
-  for _xapps_mp in ro.product.marketname ro.product.vendor.marketname ro.product.odm.marketname ro.product.model; do
-    _xapps_mn=$(getprop "$_xapps_mp" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    [ -n "$_xapps_mn" ] || continue
-    case "$_xapps_mn" in
-      *"xiaomi pad"*|*"redmi pad"*|*"poco pad"*|*"mi pad"*|*"k pad"*)
-        return 0
-        ;;
-    esac
-    if printf '%s\n' "$_xapps_mn" | grep -Eq '(^|[^a-z0-9])pad([^a-z0-9]|$)'; then
-      return 0
-    fi
-  done
-  return 1
-}
-
-device_display_name() {
-  for _xapps_np in ro.product.marketname ro.product.odm.marketname ro.product.vendor.marketname ro.product.model; do
-    _xapps_nv=$(getprop "$_xapps_np" 2>/dev/null | tr -d '\r')
-    [ -n "$_xapps_nv" ] && { printf '%s\n' "$_xapps_nv"; return 0; }
-  done
-  printf 'unknown\n'
-}
-
-device_codename() {
-  for _xapps_cp in ro.product.device ro.product.odm.device ro.product.vendor.device; do
-    _xapps_cv=$(getprop "$_xapps_cp" 2>/dev/null | tr -d '\r')
-    [ -n "$_xapps_cv" ] && { printf '%s\n' "$_xapps_cv"; return 0; }
-  done
-  printf 'unknown\n'
-}
-
 user0_unlocked() {
   [ "$(getprop sys.user.0.ce_available 2>/dev/null | tr -d '\r')" = "true" ] ||
     [ -d /data/user/0/com.google.android.googlequicksearchbox/shared_prefs ] ||
@@ -90,51 +38,6 @@ is_quick_entries_enabled() {
     grep -Eq '<boolean[[:space:]]+value="true"[[:space:]]+name="feature_quick_entries"[[:space:]]*/>' "$_xapps_qp" 2>/dev/null && return 0
     return 1
   done
-  return 1
-}
-
-# Removes generated Qualcomm GPP whitelist overlays and empty overlay-only parent dirs
-# without touching any other XMLs under product/etc (permissions, sysconfig, etc.).
-cleanup_gpp_overlays() {
-  _xapps_gpp_dir="$1"
-  [ -n "$_xapps_gpp_dir" ] || return 0
-  rm -f "$_xapps_gpp_dir/system/product/etc/displayconfig/gpp_app_list" \
-        "$_xapps_gpp_dir/system/product/etc/displayconfig/gpp_app_list."*.tmp \
-        "$_xapps_gpp_dir/system/system_ext/etc/gpp_app_list" \
-        "$_xapps_gpp_dir/system/system_ext/etc/gpp_app_list."*.tmp 2>/dev/null || true
-  rmdir "$_xapps_gpp_dir/system/product/etc/displayconfig" 2>/dev/null || true
-  rmdir "$_xapps_gpp_dir/system/system_ext/etc" 2>/dev/null || true
-  rmdir "$_xapps_gpp_dir/system/system_ext" 2>/dev/null || true
-}
-
-# Returns 0 only on non-XRING, non-MediaTek devices with Qualcomm gppservice hardware.
-has_qualcomm_gpp_service() {
-  for _xapps_gp in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.product.board; do
-    _xapps_gv=$(getprop "$_xapps_gp" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    case "$_xapps_gv" in
-      *xring*|*o1_asic*|*o3_asic*) return 1 ;;
-    esac
-  done
-  _xapps_gm=$(getprop ro.soc.manufacturer 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-  _xapps_gmod=$(getprop ro.soc.model 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-  case "$_xapps_gm:$_xapps_gmod" in
-    xiaomi:o1|xiaomi:o1*|xiaomi:o3|xiaomi:o3*) return 1 ;;
-  esac
-  for _xapps_gd in ro.product.device ro.product.vendor.device ro.product.odm.device ro.product.system.device; do
-    _xapps_gdv=$(getprop "$_xapps_gd" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    case "$_xapps_gdv" in
-      dijun|jinghu|violin|yingtian|lhasa) return 1 ;;
-    esac
-  done
-  for _xapps_mp in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.mediatek.platform; do
-    _xapps_mv=$(getprop "$_xapps_mp" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    case "$_xapps_mv" in
-      mt[0-9]*|mtk|mtk_*|mtk-*|*mediatek*|*dimensity*) return 1 ;;
-    esac
-  done
-  [ -x "${XAPPS_GPP_BIN_SYSEXT:-/system_ext/bin/gppservice}" ] && return 0
-  [ -x "${XAPPS_GPP_BIN_VENDOR:-/vendor/bin/gppservice}" ] && return 0
-  [ "$(getprop ro.vendor.display.gppservice.support 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')" = "true" ] && return 0
   return 1
 }
 
@@ -194,61 +97,6 @@ is_gpp_opt_in_enabled_in_prefs() {
     return 1
   fi
   return 1
-}
-
-has_telephony() {
-  _xapps_noril=$(getprop ro.radio.noril 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-  _xapps_nomodem=$(getprop ro.vendor.audio.pad.no.modem 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-  _xapps_qspa=$(getprop ro.boot.vendor.qspa.modem 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-  case "$_xapps_noril" in
-    true|1|yes) return 1 ;;
-  esac
-  case "$_xapps_nomodem" in
-    true|1|yes) return 1 ;;
-  esac
-  [ "$_xapps_qspa" = "disabled" ] && return 1
-  _xapps_feats=$(_xapps_list_features)
-  if printf '%s\n' "$_xapps_feats" | grep -q '^feature:'; then
-    printf '%s\n' "$_xapps_feats" | grep -Eq '^feature:android\.hardware\.telephony($|=)'
-    return $?
-  fi
-  ! is_tablet
-}
-
-has_nfc() {
-  _xapps_feats=$(_xapps_list_features)
-  if printf '%s\n' "$_xapps_feats" | grep -q '^feature:'; then
-    printf '%s\n' "$_xapps_feats" | grep -Eq '^feature:android\.hardware\.nfc(\.hce)?($|=)'
-    return $?
-  fi
-  ! is_tablet
-}
-
-has_aod_hw() {
-  _xapps_disp=$(getprop ro.vendor.display.type 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-  [ "$_xapps_disp" = "lcd" ] && return 1
-  return 0
-}
-
-# Returns 0 only when a real (non-stub) Android Auto package is installed on the device.
-has_real_android_auto() {
-  _xapps_aa_paths=$(pm path com.google.android.projection.gearhead 2>/dev/null | sed -n 's/^package://p' | tr -d '\r')
-  [ -n "$_xapps_aa_paths" ] || return 1
-  if printf '%s\n' "$_xapps_aa_paths" | grep -Fq '/data/app/'; then
-    _xapps_aa_ver=$(dumpsys -t 5 package com.google.android.projection.gearhead 2>/dev/null | grep -E '^[[:space:]]*versionName=' | head -n 1 | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    case "$_xapps_aa_ver" in
-      *stub*) return 1 ;;
-    esac
-    return 0
-  fi
-  if printf '%s\n' "$_xapps_aa_paths" | grep -Fq 'AndroidAutoStub'; then
-    return 1
-  fi
-  _xapps_aa_ver=$(dumpsys -t 5 package com.google.android.projection.gearhead 2>/dev/null | grep -E '^[[:space:]]*versionName=' | head -n 1 | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-  case "$_xapps_aa_ver" in
-    *stub*) return 1 ;;
-  esac
-  return 0
 }
 
 # Returns 0 if the package has Java/DEX code (HAS_CODE flag) or if package flags are unavailable
@@ -373,25 +221,6 @@ prune_tablet_scope_sqlite() {
   fi
 }
 
-find_busybox() {
-  for bb in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
-    [ -x "$bb" ] && { printf '%s\n' "$bb"; return 0; }
-  done
-  command -v busybox 2>/dev/null || true
-}
-
-resolve_tool() {
-  tool="$1"
-  bb="$2"
-  if command -v "$tool" > /dev/null 2>&1; then
-    printf '%s\n' "$tool"
-  elif [ -n "$bb" ]; then
-    printf '%s %s\n' "$bb" "$tool"
-  else
-    return 1
-  fi
-}
-
 pick_hex_mode() {
   bb="$1"
   if command -v od > /dev/null 2>&1 && printf 'A' | od -v -An -tx1 > /dev/null 2>&1; then
@@ -416,31 +245,6 @@ dump_hex() {
     hexdump) hexdump -v -e '1/1 "%02x "' 2>/dev/null ;;
     bb-hexdump) "$bb" hexdump -v -e '1/1 "%02x "' 2>/dev/null ;;
     *) return 1 ;;
-  esac
-}
-
-find_awk() {
-  bb=$(find_busybox)
-  if [ -n "$bb" ] && "$bb" awk 'BEGIN { exit 0 }' > /dev/null 2>&1; then
-    printf '%s awk\n' "$bb"
-  elif command -v awk > /dev/null 2>&1; then
-    printf 'awk\n'
-  else
-    return 1
-  fi
-}
-
-is_uint() {
-  case "$1" in
-    ""|*[!0-9]*) return 1 ;;
-    *) return 0 ;;
-  esac
-}
-
-is_sha256_hex() {
-  case "$1" in
-    *[!0-9a-f]*) return 1 ;;
-    *) [ "${#1}" -eq 64 ] ;;
   esac
 }
 

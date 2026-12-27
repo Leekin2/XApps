@@ -64,7 +64,7 @@ public final class DeviceCapabilities {
     /**
      * Matches standalone "pad" (e.g. "Xiaomi Pad 8 Pro", "Redmi Pad SE", "POCO Pad", "Mi Pad",
      * "K Pad") while rejecting compound non-tablet words like "gamepad" or "keypad".
-     * Kept in strict parity with module/common.sh.
+     * Kept in strict parity with module/lib/device.sh.
      */
     private static final Pattern TABLET_NAME_PATTERN = Pattern.compile("(^|[^a-z0-9])pad([^a-z0-9]|$)");
     private static final Pattern XRING_ASIC_PATTERN = Pattern.compile("^o[0-9]+_asic$");

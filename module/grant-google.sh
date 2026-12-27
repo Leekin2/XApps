@@ -36,7 +36,7 @@ if ! grep -Fqx "installed $CALENDAR" "$STATE" 2>/dev/null && [ -f "$DIR/calendar
     if ! pm path "$CALENDAR" > /dev/null 2>&1; then
         apk_size=$(stat -c %s "$DIR/calendar/GoogleCalendarSyncAdapter.apk" 2>/dev/null | tr -d '[:space:]')
         case "$apk_size" in
-            ""|*[!0-9]*) apk_size=$(wc -c < "$DIR/calendar/GoogleCalendarSyncAdapter.apk" 2>/dev/null | tr -d '[:space:]') ;;
+            ""|*[!0-9]*) apk_size=$(wc -c 2>/dev/null < "$DIR/calendar/GoogleCalendarSyncAdapter.apk" | tr -d '[:space:]') ;;
         esac
         case "$apk_size" in
             ""|*[!0-9]*) apk_size=0 ;;

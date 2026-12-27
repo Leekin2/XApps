@@ -1,6 +1,8 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=.
+. "$MODDIR/lib/runtime.sh"
+. "$MODDIR/lib/device.sh"
 [ -f "$MODDIR/common.sh" ] && . "$MODDIR/common.sh"
 google='WARN: Google is not a system app'
 [ -e "$MODDIR/google-app-damaged" ] && google='WARN: Google copy is damaged, install XApps again'
@@ -29,11 +31,6 @@ if pm path com.android.hotwordenrollment.xgoogle 2>/dev/null | grep -q '^package
    printf '%s\n' "$library" | grep -Fq 'com.android.hotwordenrollment.common.util'; then
     enrollment='OK: Enrollment components loaded'
 fi
-# BusyBox ships in a different place per root manager (KernelSU, APatch, Magisk).
-BB=""
-for candidate in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
-    if [ -x "$candidate" ]; then BB="$candidate"; break; fi
-done
 hotword_dump() {
     dumpsys -t 10 voiceinteraction 2>/dev/null
     dumpsys -t 5 soundtrigger 2>/dev/null
@@ -55,16 +52,12 @@ case "$state" in
     unknown) if [ -n "$MI_OS" ]; then dsp='WAIT: Waiting for the Hey Google session'; else dsp='WAIT: DSP state unknown'; fi ;;
 esac
 # Report PAL audio XML patch failures on Qualcomm ColorOS and HyperOS; MediaTek uses VoW XMLs instead.
-mtk_plat=0
-for prop in ro.board.platform ro.hardware ro.hardware.chipname; do
-    pval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    case "$pval" in
-        mt*) mtk_plat=1; break ;;
-    esac
-done
+detect_soc
 audio=$(cat "$MODDIR/audio-state" 2>/dev/null | tr -d '\r')
 case "$audio" in
-    unsupported|missing) [ "$mtk_plat" = "1" ] || dsp="$dsp; audio config not supported" ;;
+    unsupported|missing) [ "$IS_MTK" = 1 ] || [ "$IS_XRING" = 1 ] || dsp="$dsp; audio config not supported" ;;
+    staged:*) dsp="$dsp; audio config pending boot verification" ;;
+    not-loaded) dsp="$dsp; audio config not loaded, check the mount module" ;;
     inherited-overlay) dsp="$dsp; original config is mounted, no overlay created" ;;
     io-failed) dsp="$dsp; audio config could not be written" ;;
     label-failed) dsp="$dsp; audio label could not be set" ;;

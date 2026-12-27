@@ -56,6 +56,7 @@ prepare_google_mount() {
     [ -n "$1" ] || return 1
     google_dir="$1/system/priv-app/GoogleQuickSearchBox"
     [ -d "$google_dir" ] && [ ! -L "$google_dir" ] || return 1
+    [ ! -L "$google_dir/.replace" ] || return 1
     if is_nomount_active; then
         rm -f "$google_dir/.replace"
     else
@@ -67,7 +68,7 @@ prepare_google_mount() {
 # Same-filesystem rename keeps the APK and split files together across interrupted boots.
 apply_google_mount_choice() {
     mount_root="$1"
-    [ -n "$mount_root" ] || return 1
+    [ -n "$mount_root" ] && [ ! -L "$mount_root/system" ] && [ ! -L "$mount_root/system/priv-app" ] || return 1
     mount_live="$mount_root/system/priv-app/GoogleQuickSearchBox"
     mount_parked="$mount_root/google-app-off"
     mount_off="${XAPPS_ADB_DIR:-/data/adb}/xapps_google_mount_off"
