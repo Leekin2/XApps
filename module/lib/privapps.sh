@@ -198,3 +198,36 @@ stage_hotword_library() (
         run_chcon u:object_r:apk_data_file:s0 "$tmp" || exit 1
     mv -f "$tmp" "$dst"
 )
+
+# Keep the initial boot and post-unlock retry on the same enrollment policy.
+install_enrollment_update() (
+    [ -n "$sdk" ] && [ "$sdk" -ge 36 ] || exit 1
+    case "$1" in
+        com.android.hotwordenrollment.xgoogle) name=HotwordEnrollmentXGoogle ;;
+        com.android.hotwordenrollment.okgoogle) name=HotwordEnrollmentYGoogle ;;
+        *) exit 1 ;;
+    esac
+    apk="$MODDIR/system/product/priv-app/$name/${name}HEXAGON_WIDEBAND.apk"
+    [ -r "$apk" ] && ! has_stock_hotword_v37 "$1" || exit 1
+    pm path "$1" 2>/dev/null | grep -Fq /data/app/ && exit 1
+    digest=$(sha256_of "$apk") || exit 1
+    size=$(wc -c 2>/dev/null < "$apk" | tr -d '[:space:]')
+    is_uint "$size" && [ "$size" -gt 0 ] || exit 1
+    # Stream the APK to PackageManager so it receives a pipe descriptor.
+    cat "$apk" | pm install -r -S "$size" >/dev/null 2>&1 || exit 1
+    write_state "${XAPPS_ADB_DIR:-/data/adb}/xapps_update_$1" "$digest" || true
+    pm enable --user 0 "$1" >/dev/null 2>&1 || pm enable "$1" >/dev/null 2>&1
+    pm unstop --user 0 "$1" >/dev/null 2>&1 || true
+)
+
+# Leave pre-existing and subsequently updated enrollment packages alone.
+remove_enrollment_update() (
+    record="${XAPPS_ADB_DIR:-/data/adb}/xapps_update_$1"
+    [ -f "$record" ] && [ ! -L "$record" ] || exit 0
+    apk=$(pm path "$1" 2>/dev/null | sed -n 's/^package:\(\/data\/app\/.*\/base.apk\)$/\1/p' | head -n 1)
+    digest=$(cat "$record")
+    if [ -n "$apk" ] && is_sha256_hex "$digest" && [ "$(sha256_of "$apk")" = "$digest" ]; then
+        pm uninstall-system-updates "$1" 2>/dev/null || pm uninstall "$1" 2>/dev/null
+    fi
+    rm -f "$record"
+)

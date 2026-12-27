@@ -26,6 +26,7 @@ wait_google_background() {
 # (does not depend on pm/settings; exits immediately when disabled).
 [ -r "$MODDIR/freepps-ctl.sh" ] && /system/bin/sh "$MODDIR/freepps-ctl.sh" boot > /dev/null 2>&1 || true
 
+. "$MODDIR/lib/privapps.sh"
 . "$MODDIR/lib/audio.sh"
 audio_ready=0
 verify_audio && audio_ready=1
@@ -111,31 +112,14 @@ if [ -n "$MI_OS" ]; then
         fi
     elif [ ! -f /data/adb/xapps_dsp_off ] && { [ "$adsp_hotword" = "0" ] || [ "$adsp_hotword" = "1" ]; } && [ "$audio_ready" = "1" ] && [ "$sthal_status" = "real" ]; then
         disabled_before=$(pm list packages -d 2>/dev/null | tr -d '\r')
-        for entry in \
-            "com.android.hotwordenrollment.xgoogle:$MODDIR/system/product/priv-app/HotwordEnrollmentXGoogle/HotwordEnrollmentXGoogleHEXAGON_WIDEBAND.apk" \
-            "com.android.hotwordenrollment.okgoogle:$MODDIR/system/product/priv-app/HotwordEnrollmentYGoogle/HotwordEnrollmentYGoogleHEXAGON_WIDEBAND.apk"; do
-            package=${entry%%:*}
-            apk=${entry#*:}
+        for package in com.android.hotwordenrollment.xgoogle com.android.hotwordenrollment.okgoogle; do
             if printf '%s\n' "$disabled_before" | grep -Fqx "package:$package"; then
                 hotword_changed=1
             fi
             pm enable --user 0 "$package" > /dev/null 2>&1 || pm enable "$package" > /dev/null 2>&1
             pm unstop --user 0 "$package" > /dev/null 2>&1
             am compat disable 255038118 "$package" > /dev/null 2>&1
-            # Bundled HotwordEnrollment APKs require API 36 (Android 16+); skip install on Android 15
-            # and never downgrade stock v37+ / HEXAGON_WIDEBAND system enrollment APKs.
-            if [ -n "$sdk" ] && [ "$sdk" -ge 36 ] && [ -r "$apk" ] && ! has_stock_hotword_v37 "$package" && ! pm path "$package" 2>/dev/null | grep -Fq '/data/app/'; then
-                # Stream through cat: system_server receives a pipefs FD instead of an adb_data_file FD.
-                size=$(wc -c 2>/dev/null < "$apk" | tr -d '[:space:]')
-                case "$size" in ""|*[!0-9]*) size=0 ;; esac
-                if [ "$size" -gt 0 ]; then
-                    if cat "$apk" 2>/dev/null | pm install -r -S "$size" > /dev/null 2>&1; then
-                        hotword_changed=1
-                    fi
-                fi
-                pm enable --user 0 "$package" > /dev/null 2>&1 || pm enable "$package" > /dev/null 2>&1
-                pm unstop --user 0 "$package" > /dev/null 2>&1
-            fi
+            install_enrollment_update "$package" && hotword_changed=1
         done
         if [ "$hotword_changed" = "1" ] && ! google_in_foreground; then
             am force-stop com.google.android.googlequicksearchbox > /dev/null 2>&1
@@ -253,21 +237,9 @@ fi
                             pm unstop --user 0 "$p" > /dev/null 2>&1
                             am compat disable 255038118 "$p" > /dev/null 2>&1
                         done
-                        if [ -n "$sdk" ] && [ "$sdk" -ge 36 ]; then
-                            for entry in \
-                                "com.android.hotwordenrollment.xgoogle:$MODDIR/system/product/priv-app/HotwordEnrollmentXGoogle/HotwordEnrollmentXGoogleHEXAGON_WIDEBAND.apk" \
-                                "com.android.hotwordenrollment.okgoogle:$MODDIR/system/product/priv-app/HotwordEnrollmentYGoogle/HotwordEnrollmentYGoogleHEXAGON_WIDEBAND.apk"; do
-                                p=${entry%%:*}
-                                apk=${entry#*:}
-                                if [ -r "$apk" ] && ! has_stock_hotword_v37 "$p" && ! pm path "$p" 2>/dev/null | grep -Fq '/data/app/'; then
-                                    size=$(wc -c 2>/dev/null < "$apk" | tr -d '[:space:]')
-                                    case "$size" in ""|*[!0-9]*) size=0 ;; esac
-                                    [ "$size" -gt 0 ] && cat "$apk" 2>/dev/null | pm install -r -S "$size" > /dev/null 2>&1
-                                    pm enable --user 0 "$p" > /dev/null 2>&1 || pm enable "$p" > /dev/null 2>&1
-                                    pm unstop --user 0 "$p" > /dev/null 2>&1
-                                fi
-                            done
-                        fi
+                        for p in com.android.hotwordenrollment.xgoogle com.android.hotwordenrollment.okgoogle; do
+                            install_enrollment_update "$p" || true
+                        done
                         if ! google_in_foreground; then
                             am force-stop com.google.android.googlequicksearchbox > /dev/null 2>&1
                         fi

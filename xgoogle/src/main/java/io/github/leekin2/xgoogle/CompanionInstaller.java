@@ -240,6 +240,8 @@ public final class CompanionInstaller {
                 // the whole pattern, which made every phone look like it still needed a reboot.
                 + "if printf '%s\\n' \"$dump\" | grep -E 'supportedModelArch[[:space:]]*[:=][[:space:]]*[^[:space:],}]+' | grep -Eviq '12345678-1234-1234-1234-123456789012|injection|supportedModelArch[[:space:]]*[:=][[:space:]]*(null|none|\"\")([[:space:],}]|$)'; then real_sthal=1; fi; "
                 + "ok=0; mtk_riscv=0; "
+                // The module promotes staged:N to prepared:N only after verifying the live PAL XML.
+                // Keep the ready tokens compatible with older companion versions.
                 + "case \"$st\" in prepared:*|already-enabled) "
                 + "  if { [ \"$adsp\" = 0 ] || [ \"$adsp\" = 1 ]; } && [ \"$real_sthal\" = 1 ]; then ok=1; fi ;; "
                 + "esac; "

@@ -63,6 +63,8 @@ fi
 
 # The root manager retires the file tree. Load functions before it removes the module.
 MODDIR=${0%/*}
+[ -r "$MODDIR/lib/runtime.sh" ] && . "$MODDIR/lib/runtime.sh"
+[ -r "$MODDIR/lib/privapps.sh" ] && . "$MODDIR/lib/privapps.sh"
 [ -r "$MODDIR/lib/roles.sh" ] && . "$MODDIR/lib/roles.sh"
 rm -rf /data/adb/xapps_gpp_sync.lock /data/adb/xapps_gpp_sync.lock.stale.* /data/adb/.xapps_gpp_sync.lock /data/adb/xapps_gpp_gb.*.tmp /data/adb/.xapps-setup.* /data/xapps_fw /data/adb/xapps_freepps.lock.ctl /data/adb/xapps_freepps.lock.ctl.stale.*
 rm -f /data/adb/xapps_google_mount_off \
@@ -104,7 +106,7 @@ wallet_backup=/data/adb/xgoogle_double_click_power_key
     sleep 5
     for package in com.android.hotwordenrollment.xgoogle com.android.hotwordenrollment.okgoogle; do
         am compat reset 255038118 "$package" 2>/dev/null
-        pm uninstall-system-updates "$package" 2>/dev/null || pm uninstall "$package" 2>/dev/null
+        command -v remove_enrollment_update >/dev/null 2>&1 && remove_enrollment_update "$package"
         pm enable --user 0 "$package" 2>/dev/null || pm enable "$package" 2>/dev/null
     done
     # Double press: only restore when a backup exists and Wallet is still selected.

@@ -9,7 +9,6 @@ M=${1:-${0%/*}}
 . "$M/lib/runtime.sh"
 . "$M/lib/device.sh"
 . "$M/lib/overlay.sh"
-[ -f "$M/common.sh" ] && . "$M/common.sh"
 AA=com.google.android.projection.gearhead
 if has_stock_android_auto || { is_tablet && ! has_real_android_auto; }; then
     echo skipped
