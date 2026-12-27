@@ -783,8 +783,10 @@ public final class XGoogleAuditTest {
         byte[] custRaw = Files.readAllBytes(customizeSh);
         assertNoCrOrEmoji("module/customize.sh", custRaw);
         String custText = new String(custRaw, StandardCharsets.UTF_8);
-        assertTrue(custText.contains("/product/priv-app/HotwordEnrollment*HEXAGON*/*.apk"));
-        assertTrue(custText.contains("-ge 37"));
+        String probes = Files.readString(moduleDir.resolve("lib/device.sh"), StandardCharsets.UTF_8);
+        assertTrue(probes.contains("/product/priv-app/HotwordEnrollment*HEXAGON*/*.apk"));
+        assertTrue(probes.contains("-ge 37"));
+        assertTrue(custText.contains("has_stock_hotword_v37"));
         assertTrue(custText.contains("Stock HotwordEnrollment (v37/HEXAGON) detected"));
         assertTrue(custText.contains("com.android.hotwordenrollment.common.util.xml"));
         assertTrue(custText.contains("rm -f \"$MODPATH/system/product/etc/sysconfig/xgoogle-hotword-library.xml\""));
@@ -793,7 +795,7 @@ public final class XGoogleAuditTest {
         byte[] bootRaw = Files.readAllBytes(bootSh);
         assertNoCrOrEmoji("module/boot-completed.sh", bootRaw);
         String bootText = new String(bootRaw, StandardCharsets.UTF_8);
-        assertTrue(bootText.contains("has_stock_hotword_v37()"));
+        assertTrue(probes.contains("has_stock_hotword_v37()"));
         assertTrue(bootText.contains("! has_stock_hotword_v37 \"$package\""));
         assertTrue(bootText.contains("! has_stock_hotword_v37 \"$p\""));
     }

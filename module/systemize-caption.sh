@@ -57,33 +57,10 @@ fi
 
 [ -f "$M/mount-google.sh" ] && . "$M/mount-google.sh" || fail_caption
 
-BB=""
-for candidate in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /data/adb/ap/bin/busybox; do
-    if [ -x "$candidate" ]; then BB="$candidate"; break; fi
-done
-[ -n "$BB" ] || BB=$(command -v busybox 2>/dev/null || true)
-
-run_awk() {
-    if [ -n "$BB" ]; then
-        "$BB" awk "$@"
-        return $?
-    elif command -v awk > /dev/null 2>&1; then
-        awk "$@"
-        return $?
-    else
-        return 1
-    fi
-}
-
-run_chcon() {
-    if command -v chcon > /dev/null 2>&1 && chcon "$@" 2>/dev/null; then
-        return 0
-    fi
-    if [ -n "$BB" ] && "$BB" chcon "$@" 2>/dev/null; then
-        return 0
-    fi
-    return 1
-}
+. "$M/lib/runtime.sh"
+. "$M/lib/overlay.sh"
+. "$M/lib/privapps.sh"
+AWK_BIN=$(find_awk) || fail_caption
 
 ensure_dir() {
     _ed_dir=$1
@@ -204,7 +181,7 @@ pcs_apks=$(filter_pkg_apks "$pcs_paths" "PrivateComputeServices") || {
 pcs_dump=$(dumpsys -t 10 package "$PCS_PKG" 2>/dev/null | tr -d '\r')
 
 extract_requested_perms() {
-    printf '%s\n' "$1" | run_awk '
+    printf '%s\n' "$1" | $AWK_BIN '
         /requested permissions:/ {
             f = 1
             match($0, /^ */)
@@ -287,24 +264,6 @@ pcs_perms=$( {
 } | grep -E '^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$' | sort -u)
 
 [ -n "$asi_perms" ] && [ -n "$pcs_perms" ] || fail_caption
-
-copy_apk_checked() {
-    _ca_src=$1
-    _ca_dst=$2
-    [ -f "$_ca_src" ] || return 1
-    cp -f "$_ca_src" "$_ca_dst" || return 1
-    command -v stat >/dev/null 2>&1 || return 1
-    _ca_s1=$(stat -c '%s' "$_ca_src" 2>/dev/null) || return 1
-    _ca_s2=$(stat -c '%s' "$_ca_dst" 2>/dev/null) || return 1
-    case "$_ca_s1" in
-        ""|*[!0-9]*) return 1 ;;
-    esac
-    [ "$_ca_s1" = "$_ca_s2" ] || return 1
-    chown 0:0 "$_ca_dst" 2>/dev/null || true
-    chmod 0644 "$_ca_dst" || return 1
-    run_chcon u:object_r:system_file:s0 "$_ca_dst" || return 1
-    return 0
-}
 
 copy_apk_set() {
     _cas_list=$1

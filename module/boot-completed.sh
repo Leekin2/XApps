@@ -233,37 +233,10 @@ if [ -n "$MI_OS" ]; then
             echo stub
         fi
     }
-    is_mtk_riscv_enrollment() {
-        [ "$(getprop ro.vendor.audio.soundtrigger.aosp_supported 2>/dev/null)" = "1" ] || return 1
-        for r_apk in /product/priv-app/HotwordEnrollment*RISCV_WIDEBAND*/*.apk \
-                     /system/product/priv-app/HotwordEnrollment*RISCV_WIDEBAND*/*.apk \
-                     /system_ext/priv-app/HotwordEnrollment*RISCV_WIDEBAND*/*.apk; do
-            [ -f "$r_apk" ] && return 0
-        done
-        if pm path com.android.hotwordenrollment.xgoogle 2>/dev/null | grep -Fq 'RISCV_WIDEBAND' ||
-           pm path com.android.hotwordenrollment.okgoogle 2>/dev/null | grep -Fq 'RISCV_WIDEBAND'; then
-            return 0
-        fi
-        return 1
-    }
-    has_stock_hotword_v37() {
-        h_pkg="$1"
-        for h_apk in /product/priv-app/HotwordEnrollment*HEXAGON*/*.apk \
-                     /system/product/priv-app/HotwordEnrollment*HEXAGON*/*.apk \
-                     /system_ext/priv-app/HotwordEnrollment*HEXAGON*/*.apk; do
-            [ -f "$h_apk" ] && return 0
-        done
-        if [ -n "$h_pkg" ]; then
-            h_vc=$(dumpsys -t 5 package "$h_pkg" 2>/dev/null | sed -n 's/^[[:space:]]*versionCode=\([0-9][0-9]*\).*/\1/p' | sort -rn | head -n 1 | tr -d '\r')
-            case "$h_vc" in
-                ""|*[!0-9]*) h_vc=0 ;;
-            esac
-            [ "$h_vc" -ge 37 ] && return 0
-        fi
-        return 1
-    }
     mtk_riscv=0
-    is_mtk_riscv_enrollment && mtk_riscv=1
+    if [ "$(getprop ro.vendor.audio.soundtrigger.aosp_supported 2>/dev/null)" = 1 ] && has_riscv_enrollment; then
+        mtk_riscv=1
+    fi
     hotword_changed=0
     sdk=$(getprop ro.build.version.sdk 2>/dev/null | tr -d '\r')
     case "$sdk" in
@@ -338,62 +311,8 @@ if [ -n "$MI_OS" ]; then
         done
     fi
 fi
-# Keep the Android Auto allow-list in step with Play Store updates for the next boot.
-# On tablets without a real (non-stub) Android Auto install, skip systemize-aa and role assignment.
-if command -v is_tablet > /dev/null 2>&1 && is_tablet && ! has_real_android_auto; then
-    role=android.app.role.SYSTEM_AUTOMOTIVE_PROJECTION
-    if cmd role get-role-holders --user 0 "$role" 2>/dev/null | grep -Fq com.google.android.projection.gearhead; then
-        cmd role remove-role-holder --user 0 "$role" com.google.android.projection.gearhead 0 > /dev/null 2>&1 || true
-    fi
-elif pm path com.google.android.projection.gearhead > /dev/null 2>&1; then
-    /system/bin/sh "$MODDIR/systemize-aa.sh" "$MODDIR" > /dev/null 2>&1
-    # The CN ROM never assigns the car projection role by itself.
-    role=android.app.role.SYSTEM_AUTOMOTIVE_PROJECTION
-    cmd role get-role-holders --user 0 "$role" 2>/dev/null | grep -Fq com.google.android.projection.gearhead ||
-        cmd role add-role-holder --user 0 "$role" com.google.android.projection.gearhead 0 > /dev/null 2>&1
-fi
-# Live Caption: assign SYSTEM_AUDIO_INTELLIGENCE role when opted in and both ASI and PCS are
-# privileged/updated system apps, without touching any stock ROM assignment.
-_cap_adb=${XAPPS_ADB_DIR:-/data/adb}
-_cap_marker="$_cap_adb/xapps_live_caption"
-_cap_role_rec="$_cap_adb/xapps_live_caption_role"
-_cap_role=android.app.role.SYSTEM_AUDIO_INTELLIGENCE
-caption_pkg_system_ready() {
-    if pm path "$1" 2>/dev/null | tr -d '\r' | grep -Fq '/system/priv-app/'; then
-        return 0
-    fi
-    dumpsys -t 10 package "$1" 2>/dev/null |
-        grep -E '^[[:space:]]+(pkgF|f)lags=\[' | head -n 1 |
-        grep -Eq '(^|[[:space:]]|\[)UPDATED_SYSTEM_APP([[:space:]]|\]|$)'
-}
-if [ -f "$_cap_marker" ] && [ ! -L "$_cap_marker" ]; then
-    if caption_pkg_system_ready com.google.android.as &&
-       caption_pkg_system_ready com.google.android.as.oss; then
-        _cap_holders=$(cmd role get-role-holders --user 0 "$_cap_role" 2>/dev/null | tr -d '\r' | tr -d '[:space:]')
-        if [ -z "$_cap_holders" ]; then
-            if cmd role add-role-holder --user 0 "$_cap_role" com.google.android.as 0 > /dev/null 2>&1; then
-                if printf 'com.google.android.as\n' > "$_cap_role_rec.tmp.$$" 2>/dev/null; then
-                    mv -f "$_cap_role_rec.tmp.$$" "$_cap_role_rec" 2>/dev/null || rm -f "$_cap_role_rec.tmp.$$"
-                else
-                    rm -f "$_cap_role_rec.tmp.$$"
-                fi
-            fi
-        elif [ "$_cap_holders" = "com.google.android.as" ] &&
-             [ -d "$MODDIR/system/priv-app/AndroidSystemIntelligence" ] &&
-             [ ! -f "$_cap_role_rec" ]; then
-            if printf 'com.google.android.as\n' > "$_cap_role_rec.tmp.$$" 2>/dev/null; then
-                mv -f "$_cap_role_rec.tmp.$$" "$_cap_role_rec" 2>/dev/null || rm -f "$_cap_role_rec.tmp.$$"
-            else
-                rm -f "$_cap_role_rec.tmp.$$"
-            fi
-        fi
-    fi
-elif [ -f "$_cap_role_rec" ] && [ ! -L "$_cap_role_rec" ]; then
-    if cmd role get-role-holders --user 0 "$_cap_role" 2>/dev/null | grep -Fq com.google.android.as; then
-        cmd role remove-role-holder --user 0 "$_cap_role" com.google.android.as 0 > /dev/null 2>&1 || true
-    fi
-    rm -f "$_cap_role_rec"
-fi
+. "$MODDIR/lib/roles.sh"
+sync_privileged_roles
 # Google's permissions, and HyperOS's own permission prompts for Google apps.
 /system/bin/sh "$MODDIR/grant-google.sh" > /dev/null 2>&1
 # Sync installed games into Qualcomm GPP whitelist only when explicitly opted in;

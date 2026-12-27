@@ -61,20 +61,12 @@ if [ "$(cat /sys/class/power_supply/battery/status 2>/dev/null | tr -d '\r\n[:sp
         { printf '0' 2>/dev/null > /sys/class/Charging_Adapter/pd_adapter/usbpd_verifed; } 2>/dev/null || true
 fi
 
-# Unmount any live bind-mounted GPP lists or audio configs and remove module state/cache files immediately.
-for target in /product/etc/displayconfig/gpp_app_list /system_ext/etc/gpp_app_list \
-              /odm/etc/resourcemanager*.xml /odm/etc/audio/resourcemanager*.xml /odm/etc/audio/*/resourcemanager*.xml \
-              /vendor/etc/resourcemanager*.xml /vendor/etc/audio/resourcemanager*.xml /vendor/etc/audio/*/resourcemanager*.xml; do
-    if [ -f "$target" ] && grep -Fq " $target " /proc/mounts 2>/dev/null; then
-        umount "$target" 2>/dev/null || umount -l "$target" 2>/dev/null
-    fi
-done
-caption_role_ours=0
-[ -f /data/adb/xapps_live_caption_role ] && [ ! -L /data/adb/xapps_live_caption_role ] && caption_role_ours=1
+# The root manager retires the file tree. Load functions before it removes the module.
+MODDIR=${0%/*}
+[ -r "$MODDIR/lib/roles.sh" ] && . "$MODDIR/lib/roles.sh"
 rm -rf /data/adb/xapps_gpp_sync.lock /data/adb/xapps_gpp_sync.lock.stale.* /data/adb/.xapps_gpp_sync.lock /data/adb/xapps_gpp_gb.*.tmp /data/adb/.xapps-setup.* /data/xapps_fw /data/adb/xapps_freepps.lock.ctl /data/adb/xapps_freepps.lock.ctl.stale.*
 rm -f /data/adb/xapps_google_mount_off \
     /data/adb/xapps_live_caption /data/adb/xapps_live_caption.* \
-    /data/adb/xapps_live_caption_role /data/adb/xapps_live_caption_role.* \
     /data/adb/xapps_dsp_off \
     /data/adb/xapps_freepps /data/adb/xapps_freepps.* \
     /data/adb/xapps_adsp_ops.cache /data/adb/xapps_adsp_ops.cache.tmp.* \
@@ -156,11 +148,9 @@ wallet_backup=/data/adb/xgoogle_double_click_power_key
             settings delete global xsecurity_saved_heads_up
             ;;
     esac
-    # Remove Android Auto projection role added by boot-completed.sh.
-    cmd role remove-role-holder --user 0 android.app.role.SYSTEM_AUTOMOTIVE_PROJECTION com.google.android.projection.gearhead 0 2>/dev/null || true
-    # Remove Live Caption audio intelligence role only if XApps granted it.
-    if [ "$caption_role_ours" = "1" ]; then
-        cmd role remove-role-holder --user 0 android.app.role.SYSTEM_AUDIO_INTELLIGENCE com.google.android.as 0 2>/dev/null || true
+    if command -v release_role >/dev/null 2>&1; then
+        release_role "$AA_ROLE" "$AA_PACKAGE" "$AA_RECORD"
+        release_role "$CAP_ROLE" "$CAP_PACKAGE" "$CAP_RECORD"
     fi
     # Remove only Doze whitelist entries added by XApps.
     if [ -f /data/adb/xapps_doze_added ]; then

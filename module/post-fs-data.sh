@@ -17,74 +17,13 @@ if grep_bin_q android.hardware.bluetooth.finder \
 fi
 # Every boot: NoMount may have been installed, enabled or removed since the companion was installed.
 . "$MODDIR/mount-google.sh"
+. "$MODDIR/lib/privapps.sh"
 if apply_google_mount_choice "$MODDIR" && [ -d "$MODDIR/system/priv-app/GoogleQuickSearchBox" ]; then
-    if command -v stat >/dev/null 2>&1 &&
-       ! apk_copy_intact "$MODDIR/system/priv-app/GoogleQuickSearchBox" "$MODDIR/google-app.sizes"; then
-        rm -rf "${MODDIR:?}/google-app-damaged"
-        mv "$MODDIR/system/priv-app/GoogleQuickSearchBox" "$MODDIR/google-app-damaged" 2>/dev/null ||
-            rm -rf "${MODDIR:?}/system/priv-app/GoogleQuickSearchBox"
-    else
-        prepare_google_mount "$MODDIR"
-    fi
+    verify_google_app
 fi
-# Live Caption: verify both staged priv-app copies and their XMLs together before mounting.
-# Unlike Google app, Live Caption has no legacy installs without .sizes lists; any missing/damaged
-# file removes both APK dirs and both XMLs so privapp-permissions never mismatches mounted APKs.
-_cap_asi="$MODDIR/system/priv-app/AndroidSystemIntelligence"
-_cap_pcs="$MODDIR/system/priv-app/PrivateComputeServices"
-_cap_perm="$MODDIR/system/etc/permissions/privapp-permissions-xapps-caption.xml"
-_cap_sys="$MODDIR/system/etc/sysconfig/xapps-caption.xml"
-_cap_asi_sizes="$MODDIR/caption-asi.sizes"
-_cap_pcs_sizes="$MODDIR/caption-pcs.sizes"
-if [ -e "$_cap_asi" ] || [ -e "$_cap_pcs" ] || [ -e "$_cap_perm" ] || [ -e "$_cap_sys" ]; then
-    _cap_ok=0
-    if [ -d "$_cap_asi" ] && [ ! -L "$_cap_asi" ] &&
-       [ -d "$_cap_pcs" ] && [ ! -L "$_cap_pcs" ] &&
-       [ -f "$_cap_perm" ] && [ ! -L "$_cap_perm" ] &&
-       [ -f "$_cap_sys" ] && [ ! -L "$_cap_sys" ] &&
-       [ -s "$_cap_asi_sizes" ] && [ ! -L "$_cap_asi_sizes" ] &&
-       [ -s "$_cap_pcs_sizes" ] && [ ! -L "$_cap_pcs_sizes" ] &&
-       command -v stat >/dev/null 2>&1 &&
-       apk_copy_intact "$_cap_asi" "$_cap_asi_sizes" &&
-       apk_copy_intact "$_cap_pcs" "$_cap_pcs_sizes"; then
-        _cap_ok=1
-    fi
-    if [ "$_cap_ok" != "1" ]; then
-        rm -rf "$_cap_asi" "$_cap_pcs" "$_cap_perm" "$_cap_sys" "$_cap_asi_sizes" "$_cap_pcs_sizes"
-        rmdir "$MODDIR/system/etc/sysconfig" 2>/dev/null || true
-    fi
-fi
-# Skip staging /data/xapps_fw when the ROM ships stock hotword util library XML
-# or customize.sh already removed xgoogle-hotword-library.xml on EEA/Global ROMs.
-stock_hotword_lib=0
-for lib_xml in /system_ext/etc/permissions/com.android.hotwordenrollment.common.util.xml \
-               /product/etc/permissions/com.android.hotwordenrollment.common.util.xml \
-               /system/etc/permissions/com.android.hotwordenrollment.common.util.xml; do
-    [ -f "$lib_xml" ] && { stock_hotword_lib=1; break; }
-done
-if [ "$stock_hotword_lib" != "1" ] &&
-   [ -f "$MODDIR/system/product/etc/sysconfig/xgoogle-hotword-library.xml" ] &&
-   [ -f "$MODDIR/hotword-util/com.android.hotwordenrollment.common.util.jar" ] &&
-   [ ! -L /data/xapps_fw ]; then
-    jar_dst=/data/xapps_fw/com.android.hotwordenrollment.common.util.jar
-    jar_tmp="$jar_dst.$$.tmp"
-    mkdir -p /data/xapps_fw
-    chown 0:0 /data/xapps_fw 2>/dev/null || true
-    chmod 0755 /data/xapps_fw
-    chcon u:object_r:system_file:s0 /data/xapps_fw 2>/dev/null ||
-        { [ -n "$BB" ] && "$BB" chcon u:object_r:system_file:s0 /data/xapps_fw 2>/dev/null; } ||
-        chcon u:object_r:apk_data_file:s0 /data/xapps_fw 2>/dev/null || true
-    if [ ! -L "$jar_dst" ] && cp -f "$MODDIR/hotword-util/com.android.hotwordenrollment.common.util.jar" "$jar_tmp"; then
-        chown 0:0 "$jar_tmp" 2>/dev/null || true
-        chmod 0644 "$jar_tmp"
-        chcon u:object_r:system_file:s0 "$jar_tmp" 2>/dev/null ||
-            { [ -n "$BB" ] && "$BB" chcon u:object_r:system_file:s0 "$jar_tmp" 2>/dev/null; } ||
-            chcon u:object_r:apk_data_file:s0 "$jar_tmp" 2>/dev/null || true
-        mv -f "$jar_tmp" "$jar_dst" || rm -f "$jar_tmp"
-    else
-        rm -f "$jar_tmp"
-    fi
-fi
+verify_caption
+
+stage_hotword_library "$MODDIR" || true
 # The two GPP properties are safe only on ROMs that advertise FRC support.
 detect_soc
 if [ -f "$GPP_OPT_IN" ] && [ ! -L "$GPP_OPT_IN" ] && has_qualcomm_gpp_service; then

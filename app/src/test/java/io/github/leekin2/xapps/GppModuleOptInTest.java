@@ -105,7 +105,7 @@ public class GppModuleOptInTest {
     @Test
     public void moduleScriptsWireOptInFlagAndCleanupConsistently() throws Exception {
         String postFs = Files.readString(resolveModuleFile("post-fs-data.sh"), StandardCharsets.UTF_8);
-        assertTrue(postFs.contains("/data/adb/xapps_gpp_on"));
+        assertTrue(postFs.contains("$ADB_DIR/xapps_gpp_on"));
         assertTrue(postFs.contains("ro.vendor.gpp.frc.support"));
         assertTrue(postFs.contains("ro.vendor.gpp.gfrc.support"));
         assertTrue(postFs.contains("cleanup_gpp_overlays"));
