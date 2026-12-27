@@ -290,9 +290,8 @@ public final class Features {
                 : DeviceCapabilities.MODULE_XSECURITY;
     }
 
-    /** True when the current device supports {@code key}. Phones always allow every feature; tablets filter unsupported hardware. */
+    /** True when the current device supports {@code key}: tablets filter missing hardware, phones only an unsafe full screen AOD. */
     public static boolean isSupported(Context context, String key) {
-        if (!DeviceCapabilities.isTablet()) return true;
         return DeviceCapabilities.isFeatureSupported(context, moduleFor(key), key);
     }
 
@@ -301,9 +300,8 @@ public final class Features {
         return isSupported(currentApplication(), key);
     }
 
-    /** Returns a {@code DeviceCapabilities.REASON_*} code when unsupported on a tablet, or {@code null} on phones. */
+    /** Returns a {@code DeviceCapabilities.REASON_*} code when {@code key} is unsupported here, or {@code null}. */
     public static String unsupportedReasonCode(Context context, String key) {
-        if (!DeviceCapabilities.isTablet()) return null;
         return DeviceCapabilities.unsupportedReasonCode(context, moduleFor(key), key);
     }
 
@@ -372,6 +370,12 @@ public final class Features {
     }
 
     static SharedPreferences preferences() { return preferences; }
+
+    /** The stored switch itself, even where the feature may not be used. */
+    static boolean storedOn(String key) {
+        SharedPreferences p = preferences;
+        try { return p != null && p.getBoolean(key, false); } catch (Throwable corrupted) { return false; }
+    }
 
     static boolean enabled(String key) {
         if (!isSupported(key)) return false;

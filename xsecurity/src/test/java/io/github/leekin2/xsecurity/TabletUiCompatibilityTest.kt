@@ -30,6 +30,25 @@ import org.junit.Test
 /** Unit tests for tablet-aware XSecurity & XAod UI filtering, counts, and 5-language strings. */
 class TabletUiCompatibilityTest {
 
+    /** #9: on a phone that full screen AOD would send into a boot loop, the switch is off and says why. */
+    @Test
+    fun unsafeFullscreenAodIsOffAndExplained() {
+        DeviceCapabilities.setTestOverride(DeviceCapabilities.Snapshot.builder().fullscreenAodSafe(false).build())
+        assertFalse(Features.isSupported(null, Features.AOD_FULLSCREEN))
+        assertFalse(Features.legacyDefault(Features.AOD_FULLSCREEN))
+        assertTrue(Features.isSupported(null, Features.AOD_KITS))
+        val reason = Features.unsupportedReasonCode(null, Features.AOD_FULLSCREEN)
+        assertEquals(DeviceCapabilities.REASON_FULLSCREEN_AOD_UNSAFE, reason)
+        for (language in AppLanguage.entries) {
+            val text = unsupportedReasonText(reason, language)
+            assertTrue("$language: $text", "HyperOS 4" in text)
+        }
+        val state = UiState(unsupportedReasons = mapOf(Features.AOD_FULLSCREEN to reason!!),
+            values = mapOf(Features.AOD_FULLSCREEN to true))
+        assertFalse(featureCanChange(state, Features.AOD_FULLSCREEN))
+        assertEquals(listOf(Features.AOD_FULLSCREEN), unsupportedItems(SECTIONS, state).map { it.key })
+    }
+
     @After
     fun tearDown() {
         DeviceCapabilities.setTestOverride(null)

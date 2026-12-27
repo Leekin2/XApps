@@ -36,6 +36,7 @@ public final class DeviceCapabilities {
     public static final String REASON_NO_FLASH = "no_flash";
     public static final String REASON_NO_ADSP = "no_adsp";
     public static final String REASON_TABLET_UNSUPPORTED = "tablet_unsupported";
+    public static final String REASON_FULLSCREEN_AOD_UNSAFE = "fullscreen_aod_unsafe";
 
     // Module identifiers
     public static final String MODULE_XSECURITY = "xsecurity";
@@ -119,6 +120,10 @@ public final class DeviceCapabilities {
             "aod_kits_on_aod"
     );
 
+    private static final String KEY_AOD_FULLSCREEN = "aod_fullscreen";
+    /** Phones on which full screen AOD was tried on HyperOS 3 and works, although Xiaomi ships it switched off. */
+    private static final Set<String> FULLSCREEN_AOD_TRIED_CODENAMES = Set.of("gold", "houji", "peridot");
+
     private static final String KEY_NOTIFY_SHORT_VIBRATION = "notify_short_vibration";
     private static final String KEY_SUPER_WIRELESS = "super_wireless_charge";
 
@@ -136,6 +141,7 @@ public final class DeviceCapabilities {
     private static volatile Boolean cachedHasVibratorProp;
     private static volatile Boolean cachedHasVibratorCtx;
     private static volatile Boolean cachedHasAodHardware;
+    private static volatile Boolean cachedHasNativeFullscreenAod;
     private static volatile Boolean cachedHasStepCounter;
     private static volatile Boolean cachedHasCameraFlash;
     private static volatile Boolean cachedHasHardwareAon;
@@ -180,6 +186,7 @@ public final class DeviceCapabilities {
         public final boolean hasAdspHotword;
         public final boolean userUnlocked;
         public final boolean isXringSoc;
+        public final boolean fullscreenAodSafe;
 
         public Snapshot(
                 boolean isTablet,
@@ -246,6 +253,32 @@ public final class DeviceCapabilities {
                 boolean userUnlocked,
                 boolean isXringSoc
         ) {
+            this(isTablet, hasTelephony, hasMmsApp, hasNfcHce, hasNfc, hasVibrator,
+                    hasAodHardware, hasAodEditorApp, hasStepCounter, hasCameraFlash,
+                    hasHardwareAon, hasGps, hasWirelessCharging, hasGpp, hasAdspHotword,
+                    userUnlocked, isXringSoc, true);
+        }
+
+        private Snapshot(
+                boolean isTablet,
+                boolean hasTelephony,
+                boolean hasMmsApp,
+                boolean hasNfcHce,
+                boolean hasNfc,
+                boolean hasVibrator,
+                boolean hasAodHardware,
+                boolean hasAodEditorApp,
+                boolean hasStepCounter,
+                boolean hasCameraFlash,
+                boolean hasHardwareAon,
+                boolean hasGps,
+                boolean hasWirelessCharging,
+                boolean hasGpp,
+                boolean hasAdspHotword,
+                boolean userUnlocked,
+                boolean isXringSoc,
+                boolean fullscreenAodSafe
+        ) {
             this.isTablet = isTablet;
             this.hasTelephony = hasTelephony;
             this.hasMmsApp = hasMmsApp;
@@ -263,6 +296,7 @@ public final class DeviceCapabilities {
             this.hasAdspHotword = hasAdspHotword;
             this.userUnlocked = userUnlocked;
             this.isXringSoc = isXringSoc;
+            this.fullscreenAodSafe = fullscreenAodSafe;
         }
 
         /** Standard flagship AMOLED phone preset (all typical phone capabilities present). */
@@ -359,6 +393,7 @@ public final class DeviceCapabilities {
             private boolean hasAdspHotword;
             private boolean userUnlocked;
             private boolean isXringSoc;
+            private boolean fullscreenAodSafe;
 
             private Builder(Snapshot base) {
                 this.isTablet = base.isTablet;
@@ -378,6 +413,7 @@ public final class DeviceCapabilities {
                 this.hasAdspHotword = base.hasAdspHotword;
                 this.userUnlocked = base.userUnlocked;
                 this.isXringSoc = base.isXringSoc;
+                this.fullscreenAodSafe = base.fullscreenAodSafe;
             }
 
             public Builder isTablet(boolean v) { this.isTablet = v; return this; }
@@ -397,13 +433,14 @@ public final class DeviceCapabilities {
             public Builder hasAdspHotword(boolean v) { this.hasAdspHotword = v; return this; }
             public Builder userUnlocked(boolean v) { this.userUnlocked = v; return this; }
             public Builder isXringSoc(boolean v) { this.isXringSoc = v; return this; }
+            public Builder fullscreenAodSafe(boolean v) { this.fullscreenAodSafe = v; return this; }
 
             public Snapshot build() {
                 return new Snapshot(
                         isTablet, hasTelephony, hasMmsApp, hasNfcHce, hasNfc, hasVibrator,
                         hasAodHardware, hasAodEditorApp, hasStepCounter, hasCameraFlash,
                         hasHardwareAon, hasGps, hasWirelessCharging, hasGpp, hasAdspHotword,
-                        userUnlocked, isXringSoc
+                        userUnlocked, isXringSoc, fullscreenAodSafe
                 );
             }
         }
@@ -425,6 +462,7 @@ public final class DeviceCapabilities {
         cachedHasVibratorProp = null;
         cachedHasVibratorCtx = null;
         cachedHasAodHardware = null;
+        cachedHasNativeFullscreenAod = null;
         cachedHasStepCounter = null;
         cachedHasCameraFlash = null;
         cachedHasHardwareAon = null;
@@ -560,6 +598,43 @@ public final class DeviceCapabilities {
         boolean result = detectAodHardware();
         cachedHasAodHardware = result;
         return result;
+    }
+
+    /** True when Xiaomi itself offers full screen AOD here. Read once, before any hook answers for FeatureParser. */
+    public static boolean hasNativeFullscreenAod() {
+        if (testOverride != null) return false;
+        Boolean cached = cachedHasNativeFullscreenAod;
+        if (cached != null) return cached;
+        boolean result = getFeatureParserBoolean("support_aod_fullscreen", false)
+                || getFeatureParserBoolean("inner_screen_support_aod_fullscreen", false);
+        cachedHasNativeFullscreenAod = result;
+        return result;
+    }
+
+    /**
+     * Whether full screen AOD may be switched on here. Up to HyperOS 3 the system server passes the saved
+     * setting to SurfaceFlinger without asking whether the phone can do it. Where it cannot, the call throws
+     * and takes the system down, again on every boot and with or without this module (#9). HyperOS 4 asks.
+     */
+    public static boolean isFullscreenAodSafe() {
+        Snapshot ov = testOverride;
+        if (ov != null) return ov.fullscreenAodSafe;
+        return isFullscreenAodSafe(hasNativeFullscreenAod(),
+                getSystemProperty("ro.mi.os.version.name", ""), getSystemProperty("ro.product.device", ""));
+    }
+
+    static boolean isFullscreenAodSafe(boolean nativeSupport, String osName, String device) {
+        int major = hyperOsMajor(osName);
+        return nativeSupport || major == 0 || major >= 4
+                || (device != null && FULLSCREEN_AOD_TRIED_CODENAMES.contains(device));
+    }
+
+    /** 3 for "OS3.0", or 0 when the name is not a HyperOS version. */
+    static int hyperOsMajor(String osName) {
+        if (osName == null || !osName.startsWith("OS")) return 0;
+        int end = 2;
+        while (end < osName.length() && end < 5 && Character.isDigit(osName.charAt(end))) end++;
+        return end == 2 ? 0 : Integer.parseInt(osName.substring(2, end));
     }
 
     /** True when com.miui.aod (which also hosts :keyguardeditor on LCD tablets) is installed. */
@@ -887,11 +962,11 @@ public final class DeviceCapabilities {
 
     /**
      * Returns one of the {@code REASON_*} constants if the feature key is unsupported on this
-     * tablet, or {@code null} when supported. On phones ({@code !isTablet()}), always returns
-     * {@code null} so every XApps feature remains available with zero filtering.
+     * tablet, or {@code null} when supported. On phones ({@code !isTablet()}) every XApps feature
+     * remains available, except full screen AOD where it would put the phone into a boot loop.
      */
     public static String unsupportedReasonCode(Context context, String moduleName, String key) {
-        if (!isTablet()) return null;
+        if (!isTablet()) return fullscreenAodReason(key);
         if (key == null || key.isEmpty()) return null;
         String mod = moduleName == null ? "" : moduleName.toLowerCase(Locale.ROOT);
         if (MODULE_XSECURITY.equals(mod) || MODULE_XAOD.equals(mod)) {
@@ -908,7 +983,7 @@ public final class DeviceCapabilities {
                 return hasWirelessCharging() ? null : REASON_NO_WIRELESS_CHARGING;
             }
             if (XSECURITY_AOD_HARDWARE_KEYS.contains(key)) {
-                return hasAodHardware() ? null : REASON_NO_AOD;
+                return hasAodHardware() ? fullscreenAodReason(key) : REASON_NO_AOD;
             }
             return null;
         }
@@ -931,6 +1006,10 @@ public final class DeviceCapabilities {
             return null;
         }
         return null;
+    }
+
+    private static String fullscreenAodReason(String key) {
+        return KEY_AOD_FULLSCREEN.equals(key) && !isFullscreenAodSafe() ? REASON_FULLSCREEN_AOD_UNSAFE : null;
     }
 
     /** True if {@code device} matches a known Xiaomi / Redmi / POCO tablet codename. */

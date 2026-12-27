@@ -32,10 +32,7 @@ final class AppStoreHooks {
         Class<?> atms = loader.loadClass("com.android.server.wm.ActivityTaskManagerService");
         int hooked = 0;
         for (Method method : atms.getDeclaredMethods()) {
-            String mn = method.getName();
-            if (!"startActivity".equals(mn)
-                    && !"startActivityAsUser".equals(mn)
-                    && !"startActivityAsCaller".equals(mn)) continue;
+            if (!isAppStart(method.getName())) continue;
             int idx = -1;
             Class<?>[] params = method.getParameterTypes();
             for (int i = 0; i < params.length; i++) {
@@ -48,8 +45,14 @@ final class AppStoreHooks {
                 try {
                     Object raw = chain.getArg(intentIdx);
                     if (raw instanceof Intent intent) {
-                        Intent updated = rewrite(intent);
+                        String caller = intentIdx > 1 && chain.getArg(1) instanceof String pkg ? pkg : null;
+                        Intent updated = rewrite(intent, caller);
                         if (updated != intent) {
+                            if (Intent.ACTION_CHOOSER.equals(updated.getAction())) {
+                                // Names the missing app when HyperOS itself asked for the store.
+                                hooks.info("store chooser for " + intent.getData().getQueryParameter("id")
+                                        + ", asked by " + caller);
+                            }
                             Object[] args = chain.getArgs().toArray();
                             args[intentIdx] = updated;
                             // Clear stale resolvedType from the original intent so rewritten / chooser intents resolve cleanly.
@@ -65,6 +68,15 @@ final class AppStoreHooks {
         if (hooked == 0) throw new NoSuchMethodException("ActivityTaskManagerService.startActivity");
     }
 
+    /**
+     * The methods an app's own start goes through. startActivityAsCaller is left out on purpose: the
+     * chooser opens the picked store with it, and rewriting that start only asked again, so GetApps
+     * never opened.
+     */
+    static boolean isAppStart(String method) {
+        return "startActivity".equals(method) || "startActivityAsUser".equals(method);
+    }
+
     static boolean isRewritableMarketParts(String scheme, String host, String path, String id) {
         if (!"market".equals(scheme) && !"mimarket".equals(scheme)) return false;
         if (!"details".equals(host)) return false;
@@ -73,36 +85,68 @@ final class AppStoreHooks {
     }
 
     /**
+     * True for a mimarket link to one of Xiaomi's own parts. Only GetApps answers mimarket, and HyperOS
+     * opens it by itself when a part is missing (Security Center does so for com.miui.securitymanager).
+     * No other store has these, so a chooser would only stand in the way.
+     */
+    static boolean isXiaomiPart(String scheme, String id) {
+        if (!"mimarket".equals(scheme) || id == null) return false;
+        if ("com.android.chrome".equals(id) || "com.android.vending".equals(id)) return false;
+        return id.startsWith("com.miui.") || id.startsWith("com.xiaomi.") || id.startsWith("com.mi.")
+                || id.startsWith("com.android.");
+    }
+
+    /**
+     * GetApps uses the mimarket scheme; as market any store can answer the link. Xiaomi's own parts keep
+     * theirs: a start passes through more than one of the hooked methods, and the next one would no
+     * longer recognise the part and show the chooser after all.
+     */
+    static String storeScheme(String scheme, String id) {
+        return "mimarket".equals(scheme) && !isXiaomiPart(scheme, id) ? "market" : scheme;
+    }
+
+    private static boolean isGetApps(String pkg) {
+        return "com.xiaomi.market".equals(pkg) || "com.xiaomi.mipicks".equals(pkg);
+    }
+
+    /**
+     * True when the store has been chosen already: the link names Google Play (the app-details row does),
+     * or a store is moving between its own pages. GetApps passes the very link it was opened with on to
+     * its detail page, so asking there would bring the chooser back right after GetApps was picked.
+     */
+    static boolean isStoreChosen(String caller, String target) {
+        return "com.android.vending".equals(target) || isGetApps(caller) || (caller != null && caller.equals(target));
+    }
+
+    /**
      * Rewrites a market://details redirect; returns the intent to start (a chooser when enabled),
      * or the original intent unchanged for everything else.
      */
-    private Intent rewrite(Intent intent) {
+    private Intent rewrite(Intent intent, String caller) {
         if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return intent;
         Uri data = intent.getData();
         if (data == null || !data.isHierarchical()) return intent;
 
         String scheme = data.getScheme();
         String path = data.getPath();
-        if (!isRewritableMarketParts(scheme, data.getHost(), path, data.getQueryParameter("id"))) return intent;
+        String id = data.getQueryParameter("id");
+        if (!isRewritableMarketParts(scheme, data.getHost(), path, id)) return intent;
 
-        boolean chooser = Features.enabled(Features.STORE_FORCE_CHOOSER);
+        boolean chooser = Features.enabled(Features.STORE_FORCE_CHOOSER) && !isXiaomiPart(scheme, id);
         boolean mini = Features.enabled(Features.STORE_GETAPPS_MINI);
         if (!chooser && !mini) return intent;
 
-        // An explicit Play Store action (including the app-details row) is already a user choice.
-        // Keep its package and URI instead of applying GetApps paths or the store chooser.
-        if ("com.android.vending".equals(intent.getPackage())
-                || (intent.getComponent() != null
-                && "com.android.vending".equals(intent.getComponent().getPackageName()))) return intent;
+        String target = intent.getComponent() != null ? intent.getComponent().getPackageName() : intent.getPackage();
+        if (isStoreChosen(caller, target)) return intent;
 
         // Operate on a fresh copy so the caller's Intent is never mutated in place and
         // updated != intent always triggers resolvedType cleanup in hookStartActivity().
         Intent copy = new Intent(intent);
         Uri rewritten = data;
         String type = copy.getType();
-        // GetApps uses the mimarket scheme; normalise it so any store can handle it.
-        if ("mimarket".equals(scheme)) {
-            rewritten = rewritten.buildUpon().scheme("market").build();
+        String storeScheme = storeScheme(scheme, id);
+        if (!storeScheme.equals(scheme)) {
+            rewritten = rewritten.buildUpon().scheme(storeScheme).build();
         }
         if (chooser) {
             // Chooser mode must keep standard market://details?id=... so Google Play and other
@@ -115,12 +159,7 @@ final class AppStoreHooks {
             }
             // Drop forced GetApps package/component (both CN com.xiaomi.market and Global com.xiaomi.mipicks).
             if (copy.getPackage() != null) copy.setPackage(null);
-            if (copy.getComponent() != null) {
-                String cmpPkg = copy.getComponent().getPackageName();
-                if ("com.xiaomi.market".equals(cmpPkg) || "com.xiaomi.mipicks".equals(cmpPkg)) {
-                    copy.setComponent(null);
-                }
-            }
+            if (copy.getComponent() != null && isGetApps(copy.getComponent().getPackageName())) copy.setComponent(null);
             copy.removeFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
             Intent chooserIntent = Intent.createChooser(copy, null);
             // Intent.createChooser drops FLAG_ACTIVITY_NEW_TASK; preserve it for non-Activity callers.

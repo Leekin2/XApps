@@ -51,6 +51,16 @@ public class XAodAuditTest {
         assertFalse(AodHooks.isFullscreenAodFeatureKey(null));
     }
 
+    /** Full screen AOD outlives the switch, so the saved setting goes back, but only when it came from here (#9). */
+    @Test
+    public void fullscreenSettingGoesBackOnlyWhenItIsOurs() {
+        assertFalse("On and allowed", AodHooks.shouldResetFullscreenSetting(true, true, true));
+        assertFalse(AodHooks.shouldResetFullscreenSetting(true, false, true));
+        assertTrue("Switched off after use", AodHooks.shouldResetFullscreenSetting(false, true, false));
+        assertTrue("Left on by an older version, no longer allowed", AodHooks.shouldResetFullscreenSetting(false, false, true));
+        assertFalse("Another module's setting", AodHooks.shouldResetFullscreenSetting(false, false, false));
+    }
+
     @Test
     public void computeWattsHandlesMicroAmpsTrickleNoiseAndInvalidValues() {
         // Standard µA kernel: 3,000,000 µA (3 A) at 4200 mV -> 12.6 W

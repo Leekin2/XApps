@@ -88,7 +88,8 @@ public final class XAodModule extends XposedModule {
                 AodHooks.installFullscreenFeatureFlag(hooks, param.getClassLoader());
             }
         } else if (SYSTEM_UI.equals(name) && SYSTEM_UI.equals(process)) {
-            // Nothing to do in System UI while every XAod switch is off.
+            AodHooks.settleFullscreenSetting(hooks);
+            // Nothing else to do in System UI while every XAod switch is off.
             if (!anyOn()) { hooks.info("XAod: every switch is off"); return; }
             if (aodHw && Features.enabled(Features.AOD_FULLSCREEN)) {
                 AodHooks.installSystemUiFullscreenAod(hooks, param.getClassLoader());

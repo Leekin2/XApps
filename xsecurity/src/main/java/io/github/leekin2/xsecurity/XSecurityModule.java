@@ -71,6 +71,8 @@ public final class XSecurityModule extends XposedModule {
             runIsolated("ImsIconHooks", () -> new ImsIconHooks(hooks, loader).install());
             runIsolated("FlagshipAppHooks.installSystemUi", () -> new FlagshipAppHooks(hooks, loader).installSystemUi());
             runIsolated("RecorderScreenHider", () -> new RecorderScreenHider(hooks, loader).install());
+            if (Features.enabled(Features.BUBBLES_ALL_APPS))
+                runIsolated("BubblesHooks.installSystemUi", () -> BubblesHooks.installSystemUi(hooks, loader));
         } else if (PHONE.equals(name) && (process == null || process.equals(PHONE))) {
             runIsolated("PhoneHooks", () -> new PhoneHooks(hooks, loader).install());
         } else if ("com.miui.securityadd".equals(name) && (process == null || process.equals(name))

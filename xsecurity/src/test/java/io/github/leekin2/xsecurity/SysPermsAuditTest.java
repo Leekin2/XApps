@@ -263,6 +263,80 @@ public final class SysPermsAuditTest {
         assertFalse(AppStoreHooks.isRewritableMarketParts("market", "details", "", ""));
     }
 
+    @Test
+    public void pickedStoreIsNotAskedAgain() {
+        assertTrue(AppStoreHooks.isAppStart("startActivity"));
+        assertTrue(AppStoreHooks.isAppStart("startActivityAsUser"));
+        // The system chooser opens the store the user picked through this one.
+        assertFalse(AppStoreHooks.isAppStart("startActivityAsCaller"));
+        // GetApps hands the link it got to its own detail page, other stores may do the same.
+        assertTrue(AppStoreHooks.isStoreChosen("com.xiaomi.market", "com.xiaomi.market"));
+        assertTrue(AppStoreHooks.isStoreChosen("com.xiaomi.mipicks", null));
+        assertTrue(AppStoreHooks.isStoreChosen("com.apkpure.aegon", "com.apkpure.aegon"));
+        assertTrue(AppStoreHooks.isStoreChosen("com.android.settings", "com.android.vending"));
+        // Everyone else is still asked, also when the link names GetApps.
+        assertFalse(AppStoreHooks.isStoreChosen("com.miui.home", "com.xiaomi.market"));
+        assertFalse(AppStoreHooks.isStoreChosen("com.example.app", null));
+        assertFalse(AppStoreHooks.isStoreChosen(null, null));
+    }
+
+    @Test
+    public void xiaomiPartsStayInGetApps() {
+        // Security Center opens these itself when a part is missing.
+        assertTrue(AppStoreHooks.isXiaomiPart("mimarket", "com.miui.securitymanager"));
+        assertTrue(AppStoreHooks.isXiaomiPart("mimarket", "com.xiaomi.migameservice"));
+        assertTrue(AppStoreHooks.isXiaomiPart("mimarket", "com.android.calendar"));
+        // Other apps, and links any store can open, still get the chooser.
+        assertFalse(AppStoreHooks.isXiaomiPart("mimarket", "com.whatsapp"));
+        assertFalse(AppStoreHooks.isXiaomiPart("mimarket", "com.android.chrome"));
+        assertFalse(AppStoreHooks.isXiaomiPart("mimarket", "com.miuix.example"));
+        assertFalse(AppStoreHooks.isXiaomiPart("market", "com.miui.securitymanager"));
+        assertFalse(AppStoreHooks.isXiaomiPart("mimarket", null));
+        // One start goes through several hooked methods; a part must still be one after the first of them.
+        assertTrue(AppStoreHooks.isXiaomiPart(AppStoreHooks.storeScheme("mimarket", "com.miui.securitymanager"), "com.miui.securitymanager"));
+        assertEquals("market", AppStoreHooks.storeScheme("mimarket", "com.whatsapp"));
+        assertEquals("market", AppStoreHooks.storeScheme("market", "com.miui.securitymanager"));
+    }
+
+    // --- BubblesHooks ---
+
+    @Test
+    public void chatBubblesForAppsOffXiaomisList() throws Exception {
+        Method packageName = FakeBubble.class.getMethod("getPackageName");
+        Method userId = FakeBubble.class.getMethod("getUserId");
+        java.util.Map<?, ?> listed = (java.util.Map<?, ?>) BubblesHooks.staticField(FakeBubbleSettings.class, java.util.Map.class).get(null);
+        java.util.Collection<?> pinned = (java.util.Collection<?>) BubblesHooks.staticField(FakeBubbleSettings.class, java.util.Set.class).get(null);
+        // Pinned and off the list: bubble, but only for that user's copy of the app.
+        assertTrue(BubblesHooks.pinnedOffList(listed, pinned, packageName, userId, "org.telegram.messenger", 0));
+        assertFalse(BubblesHooks.pinnedOffList(listed, pinned, packageName, userId, "org.telegram.messenger", 999));
+        // Not pinned: the ordinary pop-up stays, or the message would show nowhere.
+        assertFalse(BubblesHooks.pinnedOffList(listed, pinned, packageName, userId, "com.whatsapp", 0));
+        // On the list and turned off there: that choice stays.
+        assertFalse(BubblesHooks.pinnedOffList(listed, pinned, packageName, userId, "com.tencent.mm", 0));
+        assertFalse(BubblesHooks.pinnedOffList(listed, pinned, packageName, userId, null, 0));
+        try {
+            BubblesHooks.staticField(FakeBubbleSettings.class, java.util.List.class);
+            org.junit.Assert.fail("no such field");
+        } catch (NoSuchFieldException expected) { }
+    }
+
+    public static final class FakeBubble {
+        private final String packageName;
+        private final int userId;
+        FakeBubble(String packageName, int userId) { this.packageName = packageName; this.userId = userId; }
+        public String getPackageName() { return packageName; }
+        public int getUserId() { return userId; }
+    }
+
+    /** The fields of System UI's MiuiBubbleSettings. */
+    private static final class FakeBubbleSettings {
+        private static int mCurrentUserId = 0;
+        private static final java.util.HashSet<Object> mActiveBubbles = new java.util.HashSet<>(
+                List.of(new FakeBubble("org.telegram.messenger", 0), new FakeBubble("com.tencent.mm", 0)));
+        private static final java.util.HashMap<String, Object> mBubbleAppMaps = new java.util.HashMap<>(
+                java.util.Map.of("com.tencent.mm", new Object()));
+    }
+
     // --- CorePatchHooks stack guards ---
 
     @Test

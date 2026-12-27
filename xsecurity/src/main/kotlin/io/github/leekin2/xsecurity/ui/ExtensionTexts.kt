@@ -55,7 +55,7 @@ internal fun extensionLines(language: AppLanguage): Map<String, Line> = when (la
         F.DAILY_DATA_LIMIT to Line("Uygulama başına günlük mobil veri kotası", "Uygulama bilgisi ekranına günlük mobil veri sınırı (MB, bildir veya gece yarısına kadar engelle) ve gelişmiş 2 saatlik veri istatistiği ekler"),
         F.SIDEBAR_GRID to Line("İki sütunlu kenar çubuğu ve 2×2 araçlar", "Kenar çubuğunu iki sütunlu ızgaraya genişletir, üst kısma 2×2 cam araç satırı (ekran görüntüsü, kayıt, pano, Circle to Search) ekler ve düzenleyicide 20 yuva açar"),
         F.NET_LIVE_SPEED to Line("Veri kullanımında canlı ağ hızı", "Güvenlik → Veri kullanımı üst kartında her saniye güncellenen anlık indirme/yükleme (↓ / ↑) hızı gösterir"),
-        F.BUBBLES_ALL_APPS to Line("Sohbet balonları tüm uygulamalar", "Bildirim balonları listesini yalnızca varsayılan birkaç uygulama yerine yüklü tüm uygulamalara açar"),
+        F.BUBBLES_ALL_APPS to Line("Sohbet balonları tüm uygulamalar", "Küçük penceresi ekran kenarına yaslanan her uygulamanın yeni mesajı balon olarak çıkar; normalde yalnızca Xiaomi’nin listesindeki birkaç uygulamada olur. Çin ROM’u ve yeniden başlatma gerekir"),
         F.SEC_HOME_CUBE to Line("Güvenlik ana ekranı 3B küp ve cam kartlar", "Güvenlik ana sayfasındaki arka plan videosunu puana göre renklenen dönen 3B küp ile değiştirir ve kartlara ince cam kenarlık ekler"),
         F.ANTI_PEEP to Line("Ön kamera ile gözetleme koruması", "Donanım AON sensörü olmayan cihazlarda Güvenlik uygulamasının gözetleme korumasını ön kamera ve yerel yüz kaydıyla çalıştırır (ekran açıkken ön kamerayı aralıklı kullanır; pil tüketimini artırır)"),
         F.SCREENSHOT_MAX_QUALITY to Line("Ekran görüntüsü maksimum kalite (%100)", "Ham ve düzenlenmiş ekran görüntülerini bulanık JPEG sıkıştırması olmadan %100 kalitede kaydeder. LSPosed'da Ekran Görüntüsü (com.miui.screenshot) kapsamını işaretleyin"),
@@ -101,7 +101,7 @@ internal fun extensionLines(language: AppLanguage): Map<String, Line> = when (la
         F.DAILY_DATA_LIMIT to Line("Per-app daily mobile data limit", "Adds a daily mobile data limit (MB, notify or restrict until midnight) to App info plus enhanced 2-hour data bucketing"),
         F.SIDEBAR_GRID to Line("Two-column sidebar & 2×2 quick tools", "Widens the sidebar into a 2-column grid with a 2×2 glass header (screenshot, screen record, clipboard, Circle to Search) and 20 editor slots"),
         F.NET_LIVE_SPEED to Line("Live network speed in Data usage", "Shows a live download/upload (↓ / ↑) speed pill updating every second inside Security → Data usage"),
-        F.BUBBLES_ALL_APPS to Line("Chat bubbles for all apps", "Expands MIUI chat bubbles selection to every installed launchable app instead of the default shortlist"),
+        F.BUBBLES_ALL_APPS to Line("Chat bubbles for all apps", "New messages pop out as a bubble for any app whose small window is pinned to the screen edge, not only the few on Xiaomi’s list. Requires a China ROM and a restart"),
         F.SEC_HOME_CUBE to Line("Security home 3D cube & glass cards", "Replaces Security Center's home video with a spinning score-colored 3D cube and subtle glass card borders"),
         F.ANTI_PEEP to Line("Front-camera anti-peep protection", "Enables Security Center's anti-peep feature on devices without hardware AON using local front-camera face detection (polls the front camera periodically while active; increases battery usage)"),
         F.SCREENSHOT_MAX_QUALITY to Line("Maximum screenshot quality (100%)", "Saves raw and edited screenshots at 100% quality without muddy JPEG compression. Tick Screenshot (com.miui.screenshot) in LSPosed"),
@@ -147,7 +147,7 @@ internal fun extensionLines(language: AppLanguage): Map<String, Line> = when (la
         F.DAILY_DATA_LIMIT to Line("Дневной лимит мобильных данных на приложение", "Добавляет дневной лимит (МБ, уведомление или блокировка до полуночи) в сведения о приложении и 2-часовой подсчёт трафика"),
         F.SIDEBAR_GRID to Line("Боковая панель в 2 столбца и инструменты 2×2", "Расширяет боковую панель до 2 столбцов с шапкой 2×2 (скриншот, запись экрана, буфер, Circle to Search) и 20 слотами"),
         F.NET_LIVE_SPEED to Line("Живая скорость сети в Трафике", "Показывает текущую скорость загрузки/отдачи (↓ / ↑) каждую секунду на экране Безопасность → Трафик"),
-        F.BUBBLES_ALL_APPS to Line("Пузыри чатов для всех приложений", "Открывает выбор уведомлений-пузырей для всех установленных приложений вместо короткого списка"),
+        F.BUBBLES_ALL_APPS to Line("Пузыри чатов для всех приложений", "Новые сообщения появляются пузырём у любого приложения, чьё малое окно закреплено у края экрана, а не только у нескольких из списка Xiaomi. Нужны китайская прошивка и перезагрузка"),
         F.SEC_HOME_CUBE to Line("3D-куб и стеклянные карточки в Безопасности", "Заменяет видео на главном экране Безопасности вращающимся 3D-кубом цвета оценки и добавляет стеклянные рамки карточкам"),
         F.ANTI_PEEP to Line("Защита от подглядывания через фронтальную камеру", "Включает защиту от подглядывания на устройствах без датчика AON с локальным распознаванием лица (периодически использует фронтальную камеру; увеличивает расход батареи)"),
         F.SCREENSHOT_MAX_QUALITY to Line("Максимальное качество скриншотов (100%)", "Сохраняет обычные и отредактированные скриншоты в качестве 100% без размытия JPEG. Отметьте Скриншот (com.miui.screenshot) в LSPosed"),
@@ -193,7 +193,7 @@ internal fun extensionLines(language: AppLanguage): Map<String, Line> = when (la
         F.DAILY_DATA_LIMIT to Line("Límite diario de datos móviles por app", "Añade límite diario (MB, notificar o bloquear hasta medianoche) en Info de la app y cálculo mejorado por bloques de 2 h"),
         F.SIDEBAR_GRID to Line("Barra lateral de 2 columnas y herramientas 2×2", "Amplía la barra lateral a 2 columnas con cabecera de cristal 2×2 (captura, grabación, portapapeles, Circle to Search) y 20 huecos"),
         F.NET_LIVE_SPEED to Line("Velocidad de red en vivo en Uso de datos", "Muestra una píldora de velocidad de bajada/subida (↓ / ↑) cada segundo en Seguridad → Uso de datos"),
-        F.BUBBLES_ALL_APPS to Line("Burbujas de chat para todas las apps", "Amplía la lista de burbujas de notificación a todas las apps instaladas"),
+        F.BUBBLES_ALL_APPS to Line("Burbujas de chat para todas las apps", "Los mensajes nuevos salen como burbuja en cualquier app con su ventana pequeña fijada al borde de la pantalla, no solo en las pocas de la lista de Xiaomi. Requiere ROM china y reinicio"),
         F.SEC_HOME_CUBE to Line("Cubo 3D y tarjetas de cristal en Seguridad", "Sustituye el vídeo principal de Seguridad por un cubo 3D giratorio según la puntuación y bordes de cristal"),
         F.ANTI_PEEP to Line("Protección anti-espía con cámara frontal", "Activa la protección anti-espía en dispositivos sin sensor AON usando detección facial local con la cámara frontal (usa periódicamente la cámara frontal; aumenta el consumo de batería)"),
         F.SCREENSHOT_MAX_QUALITY to Line("Calidad máxima de capturas (100%)", "Guarda capturas originales y editadas al 100% sin compresión JPEG borrosa. Marca Captura de pantalla (com.miui.screenshot) en LSPosed"),
@@ -239,7 +239,7 @@ internal fun extensionLines(language: AppLanguage): Map<String, Line> = when (la
         F.DAILY_DATA_LIMIT to Line("应用每日移动流量限额", "在应用信息中添加每日移动流量上限（MB，提醒或限制至午夜）及 2 小时分段统计"),
         F.SIDEBAR_GRID to Line("双列侧边栏与 2×2 快捷工具", "将侧边栏扩展为双列网格，顶部加入 2×2 玻璃工具栏（截屏、录屏、剪贴板、画圈搜索）并开放 20 个编辑槽位"),
         F.NET_LIVE_SPEED to Line("流量页面实时网速", "在手机管家→流量使用顶部卡片中每秒刷新当前下载/上传（↓ / ↑）速率"),
-        F.BUBBLES_ALL_APPS to Line("所有应用支持气泡通知", "将气泡通知可选范围扩展至所有已安装的可启动应用"),
+        F.BUBBLES_ALL_APPS to Line("所有应用支持气泡通知", "任何应用的小窗贴边后，新消息都会以气泡弹出，不再仅限小米名单中的少数应用。需国行系统并重启"),
         F.SEC_HOME_CUBE to Line("手机管家首页 3D 立方体与玻璃卡片", "用随安全评分变色旋转的 3D 立方体替代首页背景视频，并为卡片添加玻璃边框"),
         F.ANTI_PEEP to Line("前置摄像头防窥保护", "在无硬件 AON 传感器的设备上通过前置摄像头与本地人脸比对启用手机管家防窥保护（启用时间歇调用前置摄像头，会增加耗电）"),
         F.SCREENSHOT_MAX_QUALITY to Line("截屏最高画质（100%）", "以 100% 画质保存原始与编辑后的截屏，避免模糊 JPEG 压缩。请在 LSPosed 中勾选截屏（com.miui.screenshot）"),
@@ -393,6 +393,13 @@ fun unsupportedReasonText(reasonCode: String?, language: AppLanguage): String = 
         AppLanguage.RU -> "На этом устройстве нет необходимого оборудования датчиков/ADSP"
         AppLanguage.ES -> "El hardware de sensores/ADSP necesario no está disponible en este dispositivo"
         AppLanguage.ZH -> "此设备缺少所需的传感器/ADSP 硬件"
+    }
+    DeviceCapabilities.REASON_FULLSCREEN_AOD_UNSAFE -> when (language) {
+        AppLanguage.TR -> "HyperOS 4'ten önce bu telefonu açılış döngüsüne sokabildiği için kapalı tutulur"
+        AppLanguage.EN -> "Kept off because before HyperOS 4 it can put this phone into a boot loop"
+        AppLanguage.RU -> "Отключено: до HyperOS 4 это может вызвать бесконечную перезагрузку телефона"
+        AppLanguage.ES -> "Se mantiene desactivado porque antes de HyperOS 4 puede dejar este teléfono en un bucle de arranque"
+        AppLanguage.ZH -> "在 HyperOS 4 之前的系统上可能导致此手机无限重启，因此保持关闭"
     }
     else -> when (language) {
         AppLanguage.TR -> "Bu cihazda desteklenmiyor"

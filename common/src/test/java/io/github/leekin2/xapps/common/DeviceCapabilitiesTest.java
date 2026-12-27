@@ -74,6 +74,46 @@ public class DeviceCapabilitiesTest {
         DeviceCapabilities.setTestOverride(null);
     }
 
+    /** #9: up to HyperOS 3 the system server goes down on every boot where SurfaceFlinger lacks the mode. */
+    @Test
+    public void fullscreenAodIsRefusedWhereItWouldBootLoop() {
+        assertFalse(DeviceCapabilities.isFullscreenAodSafe(false, "OS3.0", "tanzanite"));
+        assertFalse(DeviceCapabilities.isFullscreenAodSafe(false, "OS3.0", "malachite"));
+        assertFalse(DeviceCapabilities.isFullscreenAodSafe(false, "OS2.0", "tanzanite"));
+        assertFalse(DeviceCapabilities.isFullscreenAodSafe(false, "OS3.0", null));
+        assertFalse(DeviceCapabilities.isFullscreenAodSafe(false, "OS3.0", ""));
+
+        assertTrue("Xiaomi offers it itself", DeviceCapabilities.isFullscreenAodSafe(true, "OS3.0", "tanzanite"));
+        assertTrue("Tried on HyperOS 3", DeviceCapabilities.isFullscreenAodSafe(false, "OS3.0", "houji"));
+        assertTrue("Fixed in HyperOS 4", DeviceCapabilities.isFullscreenAodSafe(false, "OS4.0", "tanzanite"));
+        assertTrue(DeviceCapabilities.isFullscreenAodSafe(false, "OS10.0", "tanzanite"));
+        assertTrue("Unknown version stays as before", DeviceCapabilities.isFullscreenAodSafe(false, "", "tanzanite"));
+
+        assertEquals(3, DeviceCapabilities.hyperOsMajor("OS3.0"));
+        assertEquals(4, DeviceCapabilities.hyperOsMajor("OS4"));
+        assertEquals(10, DeviceCapabilities.hyperOsMajor("OS10.1"));
+        assertEquals(0, DeviceCapabilities.hyperOsMajor("V816"));
+        assertEquals(0, DeviceCapabilities.hyperOsMajor("OS"));
+        assertEquals(0, DeviceCapabilities.hyperOsMajor(null));
+        assertEquals(999, DeviceCapabilities.hyperOsMajor("OS99999999999"));
+    }
+
+    @Test
+    public void unsafeFullscreenAodHidesOnlyThatSwitch() {
+        DeviceCapabilities.setTestOverride(DeviceCapabilities.Snapshot.builder().fullscreenAodSafe(false).build());
+        assertEquals(DeviceCapabilities.REASON_FULLSCREEN_AOD_UNSAFE,
+                DeviceCapabilities.unsupportedReasonCode(null, DeviceCapabilities.MODULE_XAOD, "aod_fullscreen"));
+        for (String key : AOD_HARDWARE_KEYS) {
+            if ("aod_fullscreen".equals(key)) continue;
+            assertNull(key, DeviceCapabilities.unsupportedReasonCode(null, DeviceCapabilities.MODULE_XAOD, key));
+        }
+        // A tablet without AOD hardware keeps its own, more fitting reason.
+        DeviceCapabilities.setTestOverride(DeviceCapabilities.Snapshot.pad8ProPreset().toBuilder()
+                .fullscreenAodSafe(false).build());
+        assertEquals(DeviceCapabilities.REASON_NO_AOD,
+                DeviceCapabilities.unsupportedReasonCode(null, DeviceCapabilities.MODULE_XAOD, "aod_fullscreen"));
+    }
+
     @Test
     public void phoneDefaultSupportsEveryFeatureWithZeroRegressions() {
         DeviceCapabilities.setTestOverride(DeviceCapabilities.Snapshot.phoneDefault());

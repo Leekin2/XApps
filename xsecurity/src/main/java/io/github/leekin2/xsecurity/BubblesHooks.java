@@ -8,15 +8,79 @@ import android.util.ArrayMap;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
- * Expands MIUI Chat Bubbles ({@code BubblesSettings.getDefaultBubbles()}) so every installed
- * launchable app can be selected for bubble notifications, not just Xiaomi's hardcoded China list.
+ * Message bubbles for every app; HyperOS shows them for a short list of chat apps only. Android 14
+ * moved them from the Security app ({@link #install}) to System UI ({@link #installSystemUi}).
  */
 final class BubblesHooks {
+    private static final String SHELL = "com.android.wm.shell.multitasking.miuifreeform.miuibubbles.";
+
     private BubblesHooks() { }
 
+    /**
+     * Android 14 and later. A small window pinned to the screen edge shows new messages as a bubble
+     * when its app is on Xiaomi's list ({@code default_bubble_apps}); other apps get the ordinary
+     * pop-up. With the switch on every pinned app counts, and the apps on the list keep the choice
+     * made there. The shell's own tables are only read: it reads them from other threads as well,
+     * without a lock, so adding to them is not safe.
+     */
+    static void installSystemUi(Hooks hooks, ClassLoader loader) throws ReflectiveOperationException {
+        Class<?> settings;
+        try {
+            // Initialized before hooking: ART may drop a hook on a static method of a class it has yet to set up.
+            settings = Class.forName(SHELL + "settings.MiuiBubbleSettings", true, loader);
+        } catch (ClassNotFoundException absent) {
+            hooks.info("chat bubbles: this System UI has none");
+            return;
+        }
+        Method shows = settings.getDeclaredMethod("isAppEnableBubbleNotification", String.class, int.class);
+        Class<?> bubble = Class.forName(SHELL + "MiuiBubble", false, loader);
+        Method packageName = bubble.getMethod("getPackageName");
+        Method userId = bubble.getMethod("getUserId");
+        Field listed = staticField(settings, Map.class);
+        Field pinned = staticField(settings, Set.class);
+        hooks.install(shows, chain -> {
+            // Runs first because it also drops the windows that are no longer pinned.
+            Object stock = chain.proceed();
+            if (Boolean.TRUE.equals(stock)) return stock;
+            synchronized (settings) {
+                return pinnedOffList((Map<?, ?>) listed.get(null), (Collection<?>) pinned.get(null),
+                        packageName, userId, (String) chain.getArg(0), (Integer) chain.getArg(1));
+            }
+        });
+        hooks.info("chat bubbles: on for every app pinned to the edge");
+    }
+
+    /** True when {@code name} has a pinned window and is not on Xiaomi's list. */
+    static boolean pinnedOffList(Map<?, ?> listed, Collection<?> pinned, Method packageName, Method userId,
+            String name, int user) throws ReflectiveOperationException {
+        if (name == null || listed.containsKey(name)) return false;
+        for (Object bubble : pinned) {
+            if (name.equals(packageName.invoke(bubble)) && Integer.valueOf(user).equals(userId.invoke(bubble))) return true;
+        }
+        return false;
+    }
+
+    /** The only static field of that kind; the names are not part of any API. */
+    static Field staticField(Class<?> owner, Class<?> type) throws NoSuchFieldException {
+        Field found = null;
+        for (Field field : owner.getDeclaredFields()) {
+            if (!Modifier.isStatic(field.getModifiers()) || !type.isAssignableFrom(field.getType())) continue;
+            if (found != null) throw new NoSuchFieldException(owner.getName() + ": more than one static " + type.getSimpleName());
+            found = field;
+        }
+        if (found == null) throw new NoSuchFieldException(owner.getName() + ": no static " + type.getSimpleName());
+        found.setAccessible(true);
+        return found;
+    }
+
+    /** Until Android 13: the Security app offers every launchable app in its list, not only Xiaomi's few. */
     static void install(Hooks hooks, ClassLoader loader) throws Throwable {
         Class<?> settings = Class.forName("com.miui.bubbles.settings.BubblesSettings", false, loader);
         Class<?> bubbleAppCls = Class.forName("com.miui.bubbles.settings.BubbleApp", false, loader);

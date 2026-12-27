@@ -2,6 +2,7 @@ package io.github.leekin2.xsecurity;
 
 import android.app.AlarmManager;
 import android.content.BroadcastReceiver;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -16,6 +17,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Log;
 import io.github.leekin2.xapps.common.DeviceCapabilities;
 import java.lang.ref.WeakReference;
@@ -36,6 +38,8 @@ final class AodHooks {
     private static final float MAX_PROXIMITY_CM = 5.0f;
     /** TemplateHide bits cleared to unlock region/language/lite/model templates while keeping pad/MAX_VALUE intact. */
     private static final int TEMPLATE_UNLOCK_MASK = 1 | 2 | 16 | 32 | 256; // 307
+    /** Saved while full screen AOD is on thanks to this module, on a phone that ships without it. */
+    private static final String FULLSCREEN_MARKER = "xapps_fullscreen_aod";
     private static final java.util.concurrent.atomic.AtomicBoolean FULLSCREEN_FP_HOOKED =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private static final WeakHashMap<ClassLoader, Runnable> STEP_BRIDGE_LISTENERS = new WeakHashMap<>();
@@ -352,6 +356,49 @@ final class AodHooks {
             }
         } catch (Throwable ignored) { }
         hooks.info("SystemUI full screen AOD ready (hooks=" + hooked + ")");
+    }
+
+    /**
+     * The system keeps acting on the saved full screen AOD setting after the switch is off, and even after
+     * the module is gone. On a phone that ships without the feature, remember that the setting came from
+     * here and put it back when System UI next starts without it.
+     */
+    static void settleFullscreenSetting(Hooks hooks) {
+        if (!Features.ready() || !Features.allowAodHardware()) return;
+        // Asked now, before the hooks below start answering for FeatureParser.
+        boolean offered = DeviceCapabilities.hasNativeFullscreenAod();
+        boolean active = Features.enabled(Features.AOD_FULLSCREEN);
+        // Posted, not hooked: Application.onCreate is inlined into System UI as Xiaomi compiles it, so a
+        // hook there may never run. The main thread gets to this once the application has been created.
+        new Handler(Looper.getMainLooper()).post(() -> {
+            Context app = Features.currentApplication();
+            hooks.info("Full screen AOD: offered=" + offered + ", on=" + active + (app == null ? ", no application" : ""));
+            if (offered || app == null) return;
+            settleFullscreenSetting(hooks, app.getContentResolver(), active, Features.storedOn(Features.AOD_FULLSCREEN));
+        });
+    }
+
+    private static void settleFullscreenSetting(Hooks hooks, ContentResolver resolver, boolean active, boolean storedOn) {
+        try {
+            boolean ours = Settings.Secure.getInt(resolver, FULLSCREEN_MARKER, 0) == 1;
+            if (active && !ours) Settings.Secure.putInt(resolver, FULLSCREEN_MARKER, 1);
+            if (!shouldResetFullscreenSetting(active, ours, storedOn)) return;
+            if (Settings.Secure.getInt(resolver, "full_screen_aod_on", 0) != 0) {
+                Settings.Secure.putInt(resolver, "full_screen_aod_on", 0);
+                hooks.info("Full screen AOD setting put back");
+            }
+            if (Settings.Secure.getFloat(resolver, "home_wallpaper_scale_base", 1f) != 1f) {
+                Settings.Secure.putFloat(resolver, "home_wallpaper_scale_base", 1f);
+            }
+            if (ours) Settings.Secure.putInt(resolver, FULLSCREEN_MARKER, 0);
+        } catch (Throwable failure) {
+            hooks.error("Full screen AOD setting not followed", failure);
+        }
+    }
+
+    /** Only what this module turned on: marked as ours, or a switch that is still on but no longer allowed here. */
+    static boolean shouldResetFullscreenSetting(boolean active, boolean ours, boolean storedOn) {
+        return !active && (ours || storedOn);
     }
 
     private void fullscreenAod() throws Throwable {

@@ -1,6 +1,7 @@
 package io.github.leekin2.xsecurity;
 
 import android.content.Context;
+import android.os.Build;
 import android.os.IBinder;
 import android.os.SystemClock;
 import io.github.leekin2.xapps.common.DeviceCapabilities;
@@ -71,8 +72,8 @@ final class SecurityHooks {
         if (in(here, REMOTE) && Features.enabled(Features.VIDEO_SLEEP_LOCK)) run("video sleep timer", () -> VideoTools.keepTimer(hooks));
         if (in(here, MAIN) && Features.enabled(Features.CRASH_LOGS)) run("crash logs", () -> new CrashLogs(hooks, loader).install());
         if (in(here, MAIN) && Features.enabled(Features.NET_LIVE_SPEED)) run("live network speed", () -> NetSpeedHooks.install(hooks, loader));
-        // The app list page and the bubble service both run in :ui.
-        if (in(here, MAIN | REMOTE | UI) && Features.enabled(Features.BUBBLES_ALL_APPS)) run("bubbles all apps", () -> BubblesHooks.install(hooks, loader));
+        // The app list page and the bubble service both run in :ui. Android 14 moved the bubbles to System UI.
+        if (Build.VERSION.SDK_INT < 34 && in(here, MAIN | REMOTE | UI) && Features.enabled(Features.BUBBLES_ALL_APPS)) run("bubbles all apps", () -> BubblesHooks.install(hooks, loader));
         if (in(here, MAIN) && Features.enabled(Features.SEC_HOME_CUBE)) run("home 3D cube", () -> HomeCubeHooks.install(hooks, loader));
         if (in(here, MAIN) && Features.enabled(Features.APPLOCK_SCRAMBLE)) run("app lock scramble", () -> new SecurityExtraHooks(hooks, loader).appLockScramble());
         if (in(here, MAIN | REMOTE | POWER_PROC) && Features.enabled(Features.LOW_BATTERY_QUIET)) run("quiet low battery", () -> new SecurityExtraHooks(hooks, loader).quietLowBattery());

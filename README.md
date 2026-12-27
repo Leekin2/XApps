@@ -19,6 +19,7 @@ Each part can be turned on or off on the XApps home screen, alongside a built-in
 
 ## What's new in 1.0.10
 
+- **Build 155:** Full screen AOD stays off on phones it could put into a boot loop before HyperOS 4 (#9). The store chooser opens the store you pick and leaves Xiaomi's own parts alone. Chat bubbles for all apps work again on Android 14 and later, for apps whose small window is pinned to the screen edge.
 - **Build 154, new:** Screen recorder: 120 FPS, pause/resume, drawing, hidden status bar and notifications. Lock screen and AOD kits can be resized and moved, with a separate layout per clock style. Google Live Caption. A window that explains FreePPS before turning it on.
 - **Build 154, fixed:** Battery use and heat, the mounts behind Chrome/Edge crashes with some mount modules, the audio file mount that Duck Detector reported as a mount leak on Android 17, the daily mobile data limit, Circle to Search vibration, notification buttons, Google Photos crashes, and several compatibility issues from HyperOS 2 to 4.1.
 - **XApps & Module:** Added built-in **FreePPS** fast-charging unlock with a live on/off toggle next to the XApps title; added automatic Xiaomi / Redmi / POCO tablet detection and 2-column tablet layouts while keeping phones completely unfiltered; expanded HyperOS 4.1 (Android 17), EEA Global, Xiaomi 18 Pro Max, and Xiaomi Pad 9 Pro Max compatibility (with XRING and MediaTek hardware protection); added GitHub/Telegram links and bundled license notices in the ZIP.
@@ -92,6 +93,7 @@ Her bölüm XApps ana ekranından açılıp kapanır; başlığın hemen sağın
 
 ### 1.0.10'da yeni
 
+- **Derleme 155:** Tam ekran AOD, HyperOS 4'ten önce açılış döngüsüne sokabildiği telefonlarda kapalı kalıyor (#9). Mağaza seçicide seçtiğin mağaza açılıyor, Xiaomi'nin kendi parçalarına karışmıyor. Tüm uygulamalar için sohbet balonları Android 14 ve sonrasında yeniden çalışıyor (küçük penceresi ekran kenarına yaslı uygulamalarda).
 - **Derleme 154, yeni:** Ekran kaydedicide 120 FPS, duraklat/devam, çizim, durum çubuğunu ve bildirimleri gizleme. Kilit ekranı ve AOD kitleri büyütülüp taşınabiliyor, her saat stiline ayrı düzen. Google Canlı Altyazı. FreePPS açılmadan önce ne işe yaradığını anlatan pencere.
 - **Derleme 154, düzeltilen:** Pil tüketimi ve ısınma, bazı mount modüllerinde Chrome/Edge çökmesine yol açan bağlamalar, Android 17'de Duck Detector'ın gösterdiği ses dosyası bağlaması (mount leak), günlük mobil veri sınırı, Daire Çizerek Arama titreşimi, bildirim düğmeleri, Google Fotoğraflar çökmeleri ve HyperOS 2–4.1 arasındaki çeşitli uyumluluk hataları.
 - **XApps ve Modül:** Başlığın hemen yanında canlı aç/kapa düğmesiyle yerleşik **FreePPS** hızlı şarj eklendi; Xiaomi / Redmi / POCO tabletler için otomatik uyumluluk ve 2 sütunlu düzen eklendi (telefonlarda sıfır filtreleme); HyperOS 4.1 (Android 17), EEA Global, Xiaomi 18 Pro Max ve Xiaomi Pad 9 Pro Max uyumu (XRING/MediaTek korumalarıyla) genişletildi; ana ekrana GitHub/Telegram bağlantıları ve ZIP içine lisans dosyaları eklendi.
