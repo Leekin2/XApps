@@ -54,6 +54,10 @@ raw='<stream_config><name>HOTWORD_VOICE_UI</name><param get_module_version="fals
 patched=$(echo "$raw" | sed 's/false/true/')
 echo "$raw" > "$stock"
 echo "$raw" > "${stock%/*}/resourcemanager_sun_qrd.xml"
+# A second SKU with the same board suffix must not enter the active SKU set.
+other="$XAPPS_ROM_ROOT/vendor/etc/audio/sku_other/resourcemanager_sun_mtp.xml"
+mkdir -p "${other%/*}"
+echo "$raw" > "$other"
 echo "$raw" > "$XAPPS_ROM_ROOT/$odm"
 touch "$XAPPS_ADB_DIR/xapps_dsp_off"
 prepare() { sh "$MODDIR/prepare-audio.sh" "$@"; }
@@ -172,7 +176,13 @@ expect "$state" unsupported
 export SOC=Qualcomm
 # Generate Android Auto's allow-list and never replace it with a partial file.
 aa="$MODDIR/system/product/etc/permissions/privapp-permissions-xgoogle-androidauto.xml"
-sh "$MODDIR/systemize-aa.sh" "$MODDIR" | grep -q '^ok '
+stub="$XAPPS_ROM_ROOT/product/priv-app/AndroidAutoStubPrebuilt"
+mkdir -p "$stub"
+touch "$stub/base.apk"
+[ "$(sh "$MODDIR/systemize-aa.sh" "$MODDIR")" = skipped ] || fail 'ignored stock Android Auto'
+[ ! -e "$aa" ] || fail 'overlaid stock Android Auto'
+rm "$stub/base.apk"
+sh "$MODDIR/systemize-aa.sh" "$MODDIR" | grep -q '^ok ' || fail 'Android Auto allow-list generation'
 grep -Fq 'com.example.REQUESTED' "$aa" || fail 'missing Android Auto permission'
 sed -i 's/exit 0/exit 1/' "$base/bin/chcon"
 sed -i 's/REQUESTED/EXTRA/' "$base/bin/dumpsys"

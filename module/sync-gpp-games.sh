@@ -3,7 +3,7 @@
 # into Qualcomm's GPP whitelist (/product/etc/displayconfig/gpp_app_list and /system_ext/etc/gpp_app_list)
 # Publish files to the module tree. Only the mount backend controls their visibility.
 # Optional flags: --no-kill (never restart gppservice live), --boot (boot-time sync),
-# --cleanup (remove generated GPP overlays/legacy bind-mounts without touching props).
+# --cleanup (remove generated GPP files without touching properties).
 # Remaining arguments: additional package names to persist and include immediately.
 
 MODDIR=${XAPPS_MODDIR:-${0%/*}}

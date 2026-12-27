@@ -139,13 +139,10 @@ has_qualcomm_gpp_service() {
 }
 
 has_stock_android_auto() {
-    for aa_apk in /product/priv-app/AndroidAutoStubPrebuilt/*.apk \
-                  /system/product/priv-app/AndroidAutoStubPrebuilt/*.apk \
-                  /system_ext/priv-app/AndroidAutoStubPrebuilt/*.apk \
-                  /system/system_ext/priv-app/AndroidAutoStubPrebuilt/*.apk \
-                  /mi_ext/product/priv-app/AndroidAutoStubPrebuilt/*.apk \
-                  /system/priv-app/AndroidAutoStubPrebuilt/*.apk; do
-        [ -f "$aa_apk" ] && return 0
+    for partition in product system/product system_ext system/system_ext mi_ext/product system; do
+        for aa_apk in "${XAPPS_ROM_ROOT:-}/$partition"/priv-app/AndroidAutoStubPrebuilt/*.apk; do
+            [ -f "$aa_apk" ] && return 0
+        done
     done
     dumpsys -t 5 package com.google.android.projection.gearhead 2>/dev/null | grep -Fq AndroidAutoStubPrebuilt
 }
