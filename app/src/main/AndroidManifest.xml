@@ -36,6 +36,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity-alias>
+        <activity android:name=".DonationsActivity" android:exported="false" android:launchMode="singleTop"
+            android:label="@string/donations_title" />
         <!-- LSPosed hands the module its service here: settings and scope requests. -->
         <provider android:name="io.github.libxposed.service.XposedProvider"
             android:authorities="${applicationId}.XposedService"

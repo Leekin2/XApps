@@ -807,6 +807,109 @@ public class GppModuleOptInTest {
         }
     }
 
+    /** KernelSU's meta-overlayfs keeps what an update dropped: audio files from build 153 would bring #6 back. */
+    @Test
+    public void installSetsOldPartitionsOfTheMountModulesCopyAside() throws Exception {
+        String shBin = resolvePosixSh();
+        assertNotNull(shBin);
+        String customize = Files.readString(resolveModuleFile("customize.sh"), StandardCharsets.UTF_8);
+        String boot = Files.readString(resolveModuleFile("boot-completed.sh"), StandardCharsets.UTF_8);
+        String path = "/data/adb/metamodule/mnt/xapps";
+        int start = customize.indexOf("old_copy=" + path + "\n");
+        int delete = boot.indexOf("rm -rf " + path + "/");
+        assertTrue(start > 0 && delete > 0);
+        Path sandbox = Files.createTempDirectory("xapps-old-copy-");
+        try {
+            Path copy = sandbox.resolve("mnt/xapps");
+            Path install = writeFile(sandbox.resolve("install.sh"), "set -e\n"
+                    + customize.substring(start, customize.indexOf("\n#", start) + 1).replace(path, toPosixPath(shBin, copy)));
+            Path booted = writeFile(sandbox.resolve("booted.sh"), "set -e\n"
+                    + boot.substring(delete, boot.indexOf('\n', delete) + 1).replace(path, toPosixPath(shBin, copy)));
+            List<String> dropped = List.of("odm/etc/audio/sku_canoe/resourcemanager_canoe_mtp.xml",
+                    "system_ext/etc/gpp_app_list", "vendor/etc/audio/sku_canoe/resourcemanager_canoe_mtp.xml");
+            List<String> kept = List.of("product/etc/permissions/xgoogle-hyperos.xml",
+                    "system/priv-app/GoogleQuickSearchBox/base.apk");
+            for (String file : dropped) writeFile(copy.resolve(file), "x\n");
+            for (String file : kept) writeFile(copy.resolve(file), "x\n");
+            writeFile(copy.resolve("product/etc/displayconfig/gpp_app_list"), "x\n");
+            Path other = writeFile(sandbox.resolve("mnt/other/vendor/etc/a.xml"), "x\n");
+
+            // The second install without a reboot in between has nothing left to rename.
+            for (int i = 0; i < 2; i++) {
+                ShellResult result = runShell(shBin, List.of(toPosixPath(shBin, install)), Map.of());
+                assertEquals(result.output, 0, result.exitCode);
+                for (String partition : List.of("vendor", "odm", "system_ext")) {
+                    assertFalse("even an empty folder covers the partition", Files.exists(copy.resolve(partition)));
+                }
+                List<String> files = new ArrayList<>(kept);
+                for (String file : dropped) files.add("old-" + file.replaceFirst("/", ".PID/"));
+                files.sort(null);
+                assertEquals("still mounted until the reboot, so nothing may be deleted yet", files, relativeFiles(copy));
+            }
+
+            assertEquals(0, runShell(shBin, List.of(toPosixPath(shBin, booted)), Map.of()).exitCode);
+            assertEquals(kept, relativeFiles(copy));
+            assertTrue("other modules are not ours", Files.exists(other));
+
+            deleteRecursively(sandbox.resolve("mnt"));
+            for (Path script : List.of(install, booted)) {
+                assertEquals("no such mount module", 0, runShell(shBin, List.of(toPosixPath(shBin, script)), Map.of()).exitCode);
+            }
+        } finally {
+            deleteRecursively(sandbox);
+        }
+    }
+
+    private static List<String> relativeFiles(Path dir) throws IOException {
+        try (var files = Files.walk(dir)) {
+            return files.filter(Files::isRegularFile)
+                    .map(f -> dir.relativize(f).toString().replace('\\', '/').replaceFirst("^(old-[a-z_]+)\\.\\d+/", "$1.PID/"))
+                    .sorted().toList();
+        }
+    }
+
+    /** The Global ROM gives Android Auto its projection role itself, and removing XApps must not take that away. */
+    @Test
+    public void androidAutoRoleIsTakenBackOnlyWhereItWasGivenHere() throws Exception {
+        assertEquals("", autoRoleSteps(true, true));
+        assertEquals("add remove", autoRoleSteps(false, true));
+        assertEquals("a refused role is not ours", "add", autoRoleSteps(false, false));
+    }
+
+    private String autoRoleSteps(boolean held, boolean accepted) throws Exception {
+        String shBin = resolvePosixSh();
+        assertNotNull(shBin);
+        String boot = Files.readString(resolveModuleFile("boot-completed.sh"), StandardCharsets.UTF_8);
+        String uninstall = Files.readString(resolveModuleFile("uninstall.sh"), StandardCharsets.UTF_8);
+        int give = boot.indexOf("    if ! cmd role get-role-holders --user 0 \"$role\"");
+        int read = uninstall.indexOf("auto_role_ours=0\n");
+        int take = uninstall.indexOf("    if [ \"$auto_role_ours\" = \"1\" ]; then\n");
+        assertTrue(give > 0 && read > 0 && take > read);
+        Path sandbox = Files.createTempDirectory("xapps-auto-role-");
+        try {
+            Files.createDirectories(sandbox.resolve("data/adb"));
+            Path log = writeFile(sandbox.resolve("log"), "");
+            String script = "cmd() {\n    case \"$2 $5 $6\" in\n"
+                    + "        'get-role-holders android.app.role.SYSTEM_AUTOMOTIVE_PROJECTION ')"
+                    + (held ? " echo com.google.android.projection.gearhead" : "") + " ;;\n"
+                    + "        *'-role-holder android.app.role.SYSTEM_AUTOMOTIVE_PROJECTION com.google.android.projection.gearhead')\n"
+                    + "            echo \"${2%-role-holder}\" >> " + shellQuote(toPosixPath(shBin, log)) + "\n"
+                    + "            return " + (accepted ? 0 : 255) + " ;;\n    esac\n}\n"
+                    + "role=android.app.role.SYSTEM_AUTOMOTIVE_PROJECTION\n"
+                    + boot.substring(give, boot.indexOf("\nfi\n", give) + 1)
+                    // The records are read and deleted before the background part that takes the role back.
+                    + uninstall.substring(read, uninstall.indexOf("\n# HyperOS: restore", read) + 1)
+                    + uninstall.substring(take, uninstall.indexOf("\n    fi\n", take) + 8);
+            Path file = writeFile(sandbox.resolve("run.sh"), script.replace("/data/", toPosixPath(shBin, sandbox) + "/data/"));
+            ShellResult result = runShell(shBin, List.of(toPosixPath(shBin, file)), Map.of());
+            assertEquals(result.output, 0, result.exitCode);
+            assertFalse("the record must not outlive the module", Files.exists(sandbox.resolve("data/adb/xapps_android_auto_role")));
+            return Files.readString(log, StandardCharsets.UTF_8).trim().replaceAll("\\s+", " ");
+        } finally {
+            deleteRecursively(sandbox);
+        }
+    }
+
     /**
      * Every start of the audio service must find the patched config, also hours after boot (the stock one costs
      * Hey Google with the screen off), while Android 17's second zygote must not show apps our mounts.

@@ -407,6 +407,16 @@ if [ "$stock_hotword_lib" != "1" ] && [ -f "$MODPATH/hotword-util/com.android.ho
     fi
 fi
 /system/bin/sh "$MODPATH/prepare-audio.sh"
+# KernelSU's own overlay mount module (meta-overlayfs) merges an update into its copy of the module and keeps what
+# the update no longer has. The audio files from builds up to 153 would go on covering all of /vendor and /odm (#6),
+# and the GPP list from builds up to 150 would stay active. It copies what is still needed right after this script.
+# The folders are mounted until the reboot, and deleting them now would make /vendor and /odm list as empty, also for
+# prepare-audio.sh if the zip is installed again. So they only get another name, and boot-completed.sh deletes them.
+old_copy=/data/adb/metamodule/mnt/xapps
+for old_part in vendor odm system_ext; do
+    [ ! -d "$old_copy/$old_part" ] || mv "$old_copy/$old_part" "$old_copy/old-$old_part.$$"
+done
+rm -f "$old_copy/product/etc/displayconfig/gpp_app_list"
 # Qualcomm GPP whitelist overlay is strictly opt-in via /data/adb/xapps_gpp_on.
 # On upgrades from earlier builds, preserve opt-in ONLY when readable XApps preferences explicitly
 # have GT_SUPER_RES / KASHI_GAME_ALL enabled with XSecurity active on Qualcomm GPP hardware.

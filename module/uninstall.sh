@@ -69,12 +69,15 @@ for target in /product/etc/displayconfig/gpp_app_list /system_ext/etc/gpp_app_li
         umount "$target" 2>/dev/null || umount -l "$target" 2>/dev/null
     fi
 done
+auto_role_ours=0
+[ -f /data/adb/xapps_android_auto_role ] && [ ! -L /data/adb/xapps_android_auto_role ] && auto_role_ours=1
 caption_role_ours=0
 [ -f /data/adb/xapps_live_caption_role ] && [ ! -L /data/adb/xapps_live_caption_role ] && caption_role_ours=1
 rm -rf /data/adb/xapps_gpp_sync.lock /data/adb/xapps_gpp_sync.lock.stale.* /data/adb/.xapps_gpp_sync.lock /data/adb/xapps_gpp_gb.*.tmp /data/adb/.xapps-setup.* /data/xapps_fw /data/adb/xapps_freepps.lock.ctl /data/adb/xapps_freepps.lock.ctl.stale.*
 rm -f /data/adb/xapps_google_mount_off \
     /data/adb/xapps_live_caption /data/adb/xapps_live_caption.* \
     /data/adb/xapps_live_caption_role /data/adb/xapps_live_caption_role.* \
+    /data/adb/xapps_android_auto_role \
     /data/adb/xapps_dsp_off \
     /data/adb/xapps_freepps /data/adb/xapps_freepps.* \
     /data/adb/xapps_adsp_ops.cache /data/adb/xapps_adsp_ops.cache.tmp.* \
@@ -156,8 +159,10 @@ wallet_backup=/data/adb/xgoogle_double_click_power_key
             settings delete global xsecurity_saved_heads_up
             ;;
     esac
-    # Remove Android Auto projection role added by boot-completed.sh.
-    cmd role remove-role-holder --user 0 android.app.role.SYSTEM_AUTOMOTIVE_PROJECTION com.google.android.projection.gearhead 0 2>/dev/null || true
+    # Remove Android Auto projection role only if boot-completed.sh granted it.
+    if [ "$auto_role_ours" = "1" ]; then
+        cmd role remove-role-holder --user 0 android.app.role.SYSTEM_AUTOMOTIVE_PROJECTION com.google.android.projection.gearhead 0 2>/dev/null || true
+    fi
     # Remove Live Caption audio intelligence role only if XApps granted it.
     if [ "$caption_role_ours" = "1" ]; then
         cmd role remove-role-holder --user 0 android.app.role.SYSTEM_AUDIO_INTELLIGENCE com.google.android.as 0 2>/dev/null || true

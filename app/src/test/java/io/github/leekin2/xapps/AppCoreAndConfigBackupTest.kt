@@ -978,6 +978,7 @@ class AppCoreAndConfigBackupTest {
 
         val criticalUiFiles = listOf(
             "app/src/main/kotlin/io/github/leekin2/xapps/MainActivity.kt",
+            "app/src/main/kotlin/io/github/leekin2/xapps/DonationsActivity.kt",
             "xgoogle/src/main/kotlin/io/github/leekin2/xgoogle/ui/MiuixScreen.kt",
             "xgoogle/src/main/kotlin/io/github/leekin2/xgoogle/ui/MaterialScreen.kt",
             "xsecurity/src/main/kotlin/io/github/leekin2/xsecurity/ui/MiuixScreen.kt",

@@ -51,6 +51,7 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.HighlightOff
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Restore
@@ -342,7 +343,7 @@ class MainActivity : ComponentActivity() {
         if (autoUpdateCheck) maybeCheckUpdateOnStart()
         // ServiceHub delivers the currently bound service immediately if already connected.
         ServiceHub.register(listener)
-        setContent { Theme { Screen() } }
+        setContent { HubTheme { Screen() } }
     }
 
     override fun onResume() {
@@ -555,14 +556,6 @@ class MainActivity : ComponentActivity() {
             .onFailure {
                 Log.w(TAG, "Could not launch document picker", it)
                 Toast.makeText(this, getString(R.string.backup_invalid), Toast.LENGTH_LONG).show()
-            }
-    }
-
-    private fun openUrl(url: String) {
-        runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
-            .onFailure {
-                Log.w(TAG, "Could not open url: $url", it)
-                Toast.makeText(this, getString(R.string.link_open_failed, url), Toast.LENGTH_LONG).show()
             }
     }
 
@@ -825,12 +818,19 @@ class MainActivity : ComponentActivity() {
                             startAction = { Tile(Icons.Rounded.Update, null) })
                     }
                 }
+                // One quiet row; the ways to donate are on their own page so they do not crowd this one.
+                item(key = "donations") {
+                    Card(contentModifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                        ArrowPreference(
+                            title = stringResource(R.string.donations_title),
+                            summary = stringResource(R.string.donations_summary),
+                            startAction = { Tile(Icons.Rounded.Favorite, Color(0xFFBF3989)) },
+                            onClick = { startActivity(Intent(this@MainActivity, DonationsActivity::class.java)) },
+                        )
+                    }
+                }
                 item(key = "links") {
-                    CommunityPanel(
-                        contentModifier,
-                        onOpenUrl = ::openUrl,
-                        onCopyAddress = ::copyDonateAddress,
-                    )
+                    CommunityPanel(contentModifier, onOpenUrl = { openUrl(it) })
                 }
                 item {
                     Text(stringResource(R.string.xapps_restart_hint) + "\n" + stringResource(R.string.xapps_version, BuildConfig.VERSION_NAME),
@@ -921,21 +921,6 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
-        }
-    }
-
-    private fun copyDonateAddress() {
-        val clipboard = getSystemService(android.content.ClipboardManager::class.java)
-        if (clipboard == null) {
-            Log.w(TAG, "Clipboard service unavailable")
-            return
-        }
-        runCatching {
-            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("USDT (ERC20)", CommunityLinks.DONATE_USDT_ERC20))
-        }.onSuccess {
-            Toast.makeText(this, getString(R.string.link_coffee_copied), Toast.LENGTH_SHORT).show()
-        }.onFailure {
-            Log.w(TAG, "Could not copy donate address", it)
         }
     }
 
@@ -1155,21 +1140,22 @@ class MainActivity : ComponentActivity() {
                 .padding(horizontal = 10.dp, vertical = 4.dp)
         )
     }
+}
 
-    @Composable
-    private fun Theme(content: @Composable () -> Unit) {
-        val dark = isSystemInDarkTheme()
-        val context = LocalContext.current
-        LaunchedEffect(dark) {
-            val activity = context as? Activity ?: return@LaunchedEffect
-            WindowInsetsControllerCompat(activity.window, activity.window.decorView).apply {
-                isAppearanceLightStatusBars = !dark
-                isAppearanceLightNavigationBars = !dark
-            }
+/** The hub look, shared by the home screen and the pages it opens. */
+@Composable
+internal fun HubTheme(content: @Composable () -> Unit) {
+    val dark = isSystemInDarkTheme()
+    val context = LocalContext.current
+    LaunchedEffect(dark) {
+        val activity = context as? Activity ?: return@LaunchedEffect
+        WindowInsetsControllerCompat(activity.window, activity.window.decorView).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
         }
-        val controller = remember(dark) { ThemeController(if (dark) ColorSchemeMode.MonetDark else ColorSchemeMode.MonetLight) }
-        MiuixTheme(controller = controller, content = content)
     }
+    val controller = remember(dark) { ThemeController(if (dark) ColorSchemeMode.MonetDark else ColorSchemeMode.MonetLight) }
+    MiuixTheme(controller = controller, content = content)
 }
 
 /** Coloured squircle tile with a white icon, or a plain icon when [color] is null. */

@@ -24,6 +24,9 @@ wait_google_background() {
 # (does not depend on pm/settings; exits immediately when disabled).
 [ -r "$MODDIR/freepps-ctl.sh" ] && /system/bin/sh "$MODDIR/freepps-ctl.sh" boot > /dev/null 2>&1 || true
 
+# What customize.sh renamed in the mount module's copy is not mounted any more after the reboot.
+rm -rf /data/adb/metamodule/mnt/xapps/old-*
+
 # The audio service reads its config while it starts, and HyperOS restarts that service now and then, often
 # with the screen off. Every start needs the files post-fs-data.sh mounted: with the stock ones the microphone
 # Hey Google listens to stays silent while the screen is off. But Android 17 starts some apps from a second
@@ -345,10 +348,13 @@ if command -v is_tablet > /dev/null 2>&1 && is_tablet && ! has_real_android_auto
     fi
 elif pm path com.google.android.projection.gearhead > /dev/null 2>&1; then
     /system/bin/sh "$MODDIR/systemize-aa.sh" "$MODDIR" > /dev/null 2>&1
-    # The CN ROM never assigns the car projection role by itself.
+    # The CN ROM never assigns the car projection role by itself. The Global one does, so uninstall.sh takes
+    # the role back only where this file says that it was given here.
     role=android.app.role.SYSTEM_AUTOMOTIVE_PROJECTION
-    cmd role get-role-holders --user 0 "$role" 2>/dev/null | grep -Fq com.google.android.projection.gearhead ||
-        cmd role add-role-holder --user 0 "$role" com.google.android.projection.gearhead 0 > /dev/null 2>&1
+    if ! cmd role get-role-holders --user 0 "$role" 2>/dev/null | grep -Fq com.google.android.projection.gearhead &&
+       cmd role add-role-holder --user 0 "$role" com.google.android.projection.gearhead 0 > /dev/null 2>&1; then
+        : > /data/adb/xapps_android_auto_role
+    fi
 fi
 # Live Caption: assign SYSTEM_AUDIO_INTELLIGENCE role when opted in and both ASI and PCS are
 # privileged/updated system apps, without touching any stock ROM assignment.
