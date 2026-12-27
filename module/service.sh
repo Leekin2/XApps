@@ -16,6 +16,8 @@ if [ -n "$apk_file" ]; then
             sleep 2
             pm_wait=$((pm_wait + 1))
         done
+        . "$MODDIR/lib/runtime.sh"
+        . "$MODDIR/lib/device.sh"
         . "$MODDIR/common.sh"
         # Wait for user 0 CE storage unlock before running xapps_setup so old app shared_prefs
         # are readable and never lost when retiring old modules after a recovery flash.

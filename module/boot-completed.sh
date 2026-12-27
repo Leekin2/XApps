@@ -1,6 +1,8 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=.
+. "$MODDIR/lib/runtime.sh"
+. "$MODDIR/lib/device.sh"
 [ -f "$MODDIR/common.sh" ] && . "$MODDIR/common.sh"
 google_in_foreground() {
     focus=$(dumpsys -t 3 window displays 2>/dev/null | grep -E 'mCurrentFocus=|mFocusedApp=')

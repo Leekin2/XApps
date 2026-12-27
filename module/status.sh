@@ -1,6 +1,7 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=.
+[ -r "$MODDIR/lib/device.sh" ] && . "$MODDIR/lib/device.sh"
 [ -f "$MODDIR/common.sh" ] && . "$MODDIR/common.sh"
 google='WARN: Google is not a system app'
 [ -e "$MODDIR/google-app-damaged" ] && google='WARN: Google copy is damaged, install XApps again'

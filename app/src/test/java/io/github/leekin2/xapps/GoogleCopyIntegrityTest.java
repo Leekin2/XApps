@@ -180,6 +180,7 @@ public final class GoogleCopyIntegrityTest {
             Path binDir = sandbox.resolve("bin");
             Files.createDirectories(modDir);
             Files.createDirectories(binDir);
+            GppModuleOptInTest.copyLibraries(modDir);
             Files.copy(resolveModuleFile("status.sh"), modDir.resolve("status.sh"));
             Files.copy(resolveModuleFile("hotword-status.awk"), modDir.resolve("hotword-status.awk"));
             writeFile(modDir.resolve("module.prop"), "id=xapps\nname=XApps\ndescription=init\n");
@@ -226,6 +227,7 @@ public final class GoogleCopyIntegrityTest {
             Files.createDirectories(binDir);
             Files.createDirectories(liveDir);
 
+            GppModuleOptInTest.copyLibraries(modDir);
             Files.copy(resolveModuleFile("post-fs-data.sh"), modDir.resolve("post-fs-data.sh"));
             Files.copy(resolveModuleFile("mount-google.sh"), modDir.resolve("mount-google.sh"));
             createExecutable(binDir.resolve("getprop"), "#!/bin/sh\nexit 0\n");

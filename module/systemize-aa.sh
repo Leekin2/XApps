@@ -6,6 +6,9 @@
 # Prints "missing" when Android Auto is not installed yet (the shipped list is kept then).
 M=${1:-${0%/*}}
 [ "$M" = "$0" ] && M=.
+. "$M/lib/runtime.sh"
+. "$M/lib/device.sh"
+. "$M/lib/overlay.sh"
 [ -f "$M/common.sh" ] && . "$M/common.sh"
 AA=com.google.android.projection.gearhead
 XML=$M/system/product/etc/permissions/privapp-permissions-xgoogle-androidauto.xml

@@ -931,6 +931,7 @@ public class GppModuleOptInTest {
 
     private void setupPostFsSandbox(Path modDir, Path binDir, Path propLog, Map<String, String> props) throws Exception {
         Files.createDirectories(modDir);
+        GppModuleOptInTest.copyLibraries(modDir);
         Files.copy(resolveModuleFile("post-fs-data.sh"), modDir.resolve("post-fs-data.sh"));
         writeFile(modDir.resolve("mount-google.sh"),
                 "apply_google_mount_choice() { return 1; }\nprepare_google_mount() { return 0; }\n");
@@ -1003,6 +1004,16 @@ public class GppModuleOptInTest {
         return out;
     }
 
+    static void copyLibraries(Path modDir) throws IOException {
+        Path lib = resolveModuleFile("post-fs-data.sh").resolveSibling("lib");
+        Files.createDirectories(modDir.resolve("lib"));
+        try (var files = Files.list(lib)) {
+            for (Path script : files.toList()) {
+                Files.copy(script, modDir.resolve("lib").resolve(script.getFileName()));
+            }
+        }
+    }
+
     static Path resolveModuleFile(String name) {
         Path rel = Path.of("module", name);
         if (Files.isRegularFile(rel)) return rel.toAbsolutePath().normalize();
@@ -1068,7 +1079,7 @@ public class GppModuleOptInTest {
     static ShellResult runShell(String shBin, List<String> args, Map<String, String> extraEnv) throws Exception {
         List<String> cmd = new ArrayList<>();
         cmd.add(shBin);
-        String explicitPath = extraEnv.get("PATH");
+        String explicitPath = extraEnv.getOrDefault("PATH", "/usr/bin:/bin");
         String shDir = toPosixPath(shBin, Path.of(shBin).getParent());
         if (explicitPath != null && !explicitPath.isEmpty()) {
             StringBuilder script = new StringBuilder();

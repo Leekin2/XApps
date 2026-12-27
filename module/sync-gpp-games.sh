@@ -1,8 +1,7 @@
 #!/system/bin/sh
 # Syncs installed games (Android CATEGORY_GAME + HyperOS Game Turbo + dynamically detected games)
 # into Qualcomm's GPP whitelist (/product/etc/displayconfig/gpp_app_list and /system_ext/etc/gpp_app_list)
-# via the module's native system/ overlay tree (mounted cleanly by KernelSU/Magisk/metamodule with
-# full SUS_MOUNT / umount hiding — zero runtime bind-mounts in /proc/self/mountinfo).
+# Publish files to the module tree. Only the mount backend controls their visibility.
 # Optional flags: --no-kill (never restart gppservice live), --boot (boot-time sync),
 # --cleanup (remove generated GPP overlays/legacy bind-mounts without touching props).
 # Remaining arguments: additional package names to persist and include immediately.
@@ -31,8 +30,9 @@ esac
 PROD_LIST=${XAPPS_GPP_PROD_LIST:-/product/etc/displayconfig/gpp_app_list}
 SYSEXT_LIST=${XAPPS_GPP_SYSEXT_LIST:-/system_ext/etc/gpp_app_list}
 GB_DB=${XAPPS_GPP_GB_DB:-/data/data/com.miui.securitycenter/databases/gamebooster.db}
-GPP_BIN_SYSEXT=${XAPPS_GPP_BIN_SYSEXT:-/system_ext/bin/gppservice}
-GPP_BIN_VENDOR=${XAPPS_GPP_BIN_VENDOR:-/vendor/bin/gppservice}
+. "${0%/*}/lib/runtime.sh"
+. "${0%/*}/lib/device.sh"
+. "${0%/*}/lib/overlay.sh"
 
 LEGACY_LIVE_LIST="$ADB_DIR/xapps_gpp_app_list"
 STOCK_BACKUP="$ADB_DIR/xapps_gpp_stock_list"
@@ -110,20 +110,8 @@ acquire_lock() {
 }
 
 cleanup_gpp_state() {
-    for legacy_tgt in "$PROD_LIST" "$SYSEXT_LIST"; do
-        if grep -Fq " $legacy_tgt " /proc/self/mountinfo 2>/dev/null &&
-           grep -F " $legacy_tgt " /proc/self/mountinfo 2>/dev/null | grep -Fq "xapps_gpp_app_list"; then
-            umount -l "$legacy_tgt" 2>/dev/null || true
-        fi
-    done
     rm -f "$LEGACY_LIVE_LIST" 2>/dev/null || true
-    rm -f "$MODDIR/system/product/etc/displayconfig/gpp_app_list" \
-          "$MODDIR/system/product/etc/displayconfig/gpp_app_list."*.tmp \
-          "$MODDIR/system/system_ext/etc/gpp_app_list" \
-          "$MODDIR/system/system_ext/etc/gpp_app_list."*.tmp 2>/dev/null || true
-    rmdir "$MODDIR/system/product/etc/displayconfig" 2>/dev/null || true
-    rmdir "$MODDIR/system/system_ext/etc" 2>/dev/null || true
-    rmdir "$MODDIR/system/system_ext" 2>/dev/null || true
+    cleanup_gpp_overlays "$MODDIR"
 }
 
 # Explicit opt-in gate (/data/adb/xapps_gpp_on): when disabled or when --cleanup is requested,
@@ -135,76 +123,10 @@ if [ "$CLEANUP_ONLY" = "1" ] || [ ! -f "$OPT_IN_FLAG" ] || [ -L "$OPT_IN_FLAG" ]
     exit 0
 fi
 
-# Quarantine Xiaomi XRING SoCs (O1/O3 set ro.vendor.gpp.frc.support=true for FISR without Qualcomm GPP)
-# and MediaTek platforms before touching any Qualcomm GPP props or overlay files.
-IS_XRING=0
-for prop in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.product.board; do
-    pval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    case "$pval" in
-        *xring*|*o1_asic*|*o3_asic*) IS_XRING=1; break ;;
-    esac
-done
-if [ "$IS_XRING" != "1" ]; then
-    soc_mfg=$(getprop ro.soc.manufacturer 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    soc_model=$(getprop ro.soc.model 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    case "$soc_mfg:$soc_model" in
-        xiaomi:o1|xiaomi:o1*|xiaomi:o3|xiaomi:o3*) IS_XRING=1 ;;
-    esac
-fi
-if [ "$IS_XRING" != "1" ]; then
-    for prop in ro.product.device ro.product.vendor.device ro.product.odm.device ro.product.system.device; do
-        dval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-        case "$dval" in
-            dijun|jinghu|violin|yingtian|lhasa) IS_XRING=1; break ;;
-        esac
-    done
-fi
-IS_MTK=0
-for prop in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.mediatek.platform; do
-    pval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    case "$pval" in
-        mt[0-9]*|mtk|mtk_*|mtk-*|*mediatek*|*dimensity*) IS_MTK=1; break ;;
-    esac
-done
-if [ "$IS_XRING" = "1" ] || [ "$IS_MTK" = "1" ]; then
+if ! has_qualcomm_gpp_service; then
     acquire_lock && cleanup_gpp_state || true
     exit 0
 fi
-
-# Require real Qualcomm gppservice binary or ro.vendor.display.gppservice.support=true;
-# never rely on standalone ro.vendor.gpp.frc.support=true.
-if [ ! -x "$GPP_BIN_SYSEXT" ] && [ ! -x "$GPP_BIN_VENDOR" ] &&
-   [ "$(getprop ro.vendor.display.gppservice.support 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')" != "true" ]; then
-    acquire_lock && cleanup_gpp_state || true
-    exit 0
-fi
-
-find_busybox() {
-    for bb in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
-        [ -x "$bb" ] && { printf '%s\n' "$bb"; return 0; }
-    done
-    command -v busybox 2>/dev/null || true
-}
-BB=$(find_busybox)
-
-apply_chcon() {
-    ctx="$1"
-    path="$2"
-    chcon "$ctx" "$path" 2>/dev/null && return 0
-    [ -n "$BB" ] && "$BB" chcon "$ctx" "$path" 2>/dev/null && return 0
-    return 1
-}
-
-same_file() {
-    if command -v cmp >/dev/null 2>&1; then
-        cmp -s "$1" "$2" 2>/dev/null
-        return $?
-    elif [ -n "$BB" ]; then
-        "$BB" cmp -s "$1" "$2" 2>/dev/null
-        return $?
-    fi
-    return 1
-}
 
 # Reject incompatible games plus all browsers, WebViews, git/dev tools, and system/companion apps
 # so non-game packages can never leak into gpp_app_list from any source.
@@ -256,43 +178,12 @@ is_verified_game_pkg() {
     return 1
 }
 
-set_prop() {
-    if [ -n "${XAPPS_RESETPROP:-}" ] && [ -x "$XAPPS_RESETPROP" ]; then
-        "$XAPPS_RESETPROP" "$1" "$2" > /dev/null 2>&1
-        return $?
-    fi
-    for rp in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop /data/adb/magisk/resetprop /sbin/resetprop /debug_ramdisk/resetprop; do
-        if [ -x "$rp" ]; then
-            "$rp" "$1" "$2" > /dev/null 2>&1
-            return $?
-        fi
-    done
-    if command -v resetprop > /dev/null 2>&1; then
-        resetprop "$1" "$2" > /dev/null 2>&1
-        return $?
-    fi
-    for mg in /data/adb/magisk/magisk /sbin/magisk /system/bin/magisk; do
-        if [ -x "$mg" ]; then
-            "$mg" resetprop "$1" "$2" > /dev/null 2>&1
-            return $?
-        fi
-    done
-    return 1
-}
-
 is_xapps_list() {
     [ -f "$1" ] && grep -Fq "Auto-synced by XApps" "$1" 2>/dev/null
 }
 
 acquire_lock || exit 75
 
-# Clean up any legacy manual bind-mounts left by earlier builds so /proc/self/mountinfo stays clean.
-for legacy_tgt in "$PROD_LIST" "$SYSEXT_LIST"; do
-    if grep -Fq " $legacy_tgt " /proc/self/mountinfo 2>/dev/null &&
-       grep -F " $legacy_tgt " /proc/self/mountinfo 2>/dev/null | grep -Fq "xapps_gpp_app_list"; then
-        umount -l "$legacy_tgt" 2>/dev/null || true
-    fi
-done
 rm -f "$LEGACY_LIVE_LIST" 2>/dev/null || true
 
 # Enable Qualcomm GPP FRC Surface extension props ONLY when the user opted in AND the stock ROM
@@ -493,95 +384,15 @@ if ! {
 fi
 rm -f "$TMP_PKGS"
 
-# Update the module's system/ overlay copies atomically via tmp+mv so ENOSPC never truncates
-# existing files. Walk every parent directory under $MODDIR/system to enforce root:root 0755 and
-# system_file SELinux labels (preventing KernelSU OverlayFS bootloops under restrictive umasks).
-# Never umount XApps's own $MODDIR/system/... overlay mount!
 CHANGED=0
-ensure_overlay_parents() {
-    rel_dir="$1"
-    [ -d "$MODDIR/system" ] || mkdir -p "$MODDIR/system" 2>/dev/null || return 1
-    chown 0:0 "$MODDIR/system" 2>/dev/null || true
-    chmod 0755 "$MODDIR/system" 2>/dev/null || return 1
-    apply_chcon "u:object_r:system_file:s0" "$MODDIR/system" || return 1
-
-    walk=""
-    created_dirs=""
-    had_ifs=${IFS+1}
-    old_ifs=$IFS
-    case $- in *f*) had_noglob=1 ;; *) had_noglob=0; set -f ;; esac
-    IFS=/
-    parent_ok=1
-    for part in $rel_dir; do
-        [ -n "$part" ] || continue
-        walk="${walk:+$walk/}$part"
-        cur_dir="$MODDIR/system/$walk"
-        if [ ! -d "$cur_dir" ]; then
-            if ! mkdir "$cur_dir" 2>/dev/null; then
-                parent_ok=0
-                break
-            fi
-            created_dirs="$cur_dir${created_dirs:+
-$created_dirs}"
-        fi
-        chown 0:0 "$cur_dir" 2>/dev/null || true
-        if ! chmod 0755 "$cur_dir" 2>/dev/null; then
-            parent_ok=0
-            break
-        fi
-        d_ctx=$(/system/bin/ls -dZ "/$walk" 2>/dev/null || ls -dZ "/$walk" 2>/dev/null)
-        d_ctx=${d_ctx%% *}
-        case "$d_ctx" in
-            u:object_r:*:s0*) ;;
-            *) d_ctx="u:object_r:system_file:s0" ;;
-        esac
-        if ! apply_chcon "$d_ctx" "$cur_dir"; then
-            parent_ok=0
-            break
-        fi
-    done
-    if [ -n "$had_ifs" ]; then IFS=$old_ifs; else unset IFS; fi
-    [ "$had_noglob" = 0 ] && set +f
-    if [ "$parent_ok" != "1" ]; then
-        if [ -n "$created_dirs" ]; then
-            printf '%s\n' "$created_dirs" | while IFS= read -r bad_dir; do
-                [ -n "$bad_dir" ] && rmdir "$bad_dir" 2>/dev/null || true
-            done
-        fi
-        return 1
-    fi
-    return 0
-}
-
 sync_overlay_copy() {
-    target="$1"
-    rel="$2"
-    [ -f "$target" ] || return 0
-    ov="$MODDIR/system/$rel"
-    rel_dir=${rel%/*}
-    ensure_overlay_parents "$rel_dir" || return 0
-    ctx=$(/system/bin/ls -dZ "$target" 2>/dev/null || ls -dZ "$target" 2>/dev/null)
-    ctx=${ctx%% *}
-    case "$ctx" in
-        u:object_r:*:s0*) ;;
-        *) ctx="u:object_r:system_file:s0" ;;
-    esac
-    if [ ! -f "$ov" ] || ! same_file "$TMP_LIST" "$ov"; then
-        ov_tmp="$ov.$$.tmp"
-        if cp -f "$TMP_LIST" "$ov_tmp" 2>/dev/null &&
-           { chown 0:0 "$ov_tmp" 2>/dev/null || true; } &&
-           chmod 0644 "$ov_tmp" 2>/dev/null &&
-           apply_chcon "$ctx" "$ov_tmp" &&
-           mv -f "$ov_tmp" "$ov" 2>/dev/null; then
-            CHANGED=1
-        else
-            rm -f "$ov_tmp" 2>/dev/null || true
-            return 0
-        fi
+    [ -f "$1" ] || return 0
+    if publish_overlay "$MODDIR" "$2" "$TMP_LIST" "$1" && [ "$OVERLAY_CHANGED" = 1 ]; then
+        CHANGED=1
     fi
 }
-sync_overlay_copy "$PROD_LIST" "product/etc/displayconfig/gpp_app_list"
-sync_overlay_copy "$SYSEXT_LIST" "system_ext/etc/gpp_app_list"
+sync_overlay_copy "$PROD_LIST" product/etc/displayconfig/gpp_app_list
+sync_overlay_copy "$SYSEXT_LIST" system_ext/etc/gpp_app_list
 rm -f "$TMP_LIST"
 
 is_game_active() {

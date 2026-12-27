@@ -334,6 +334,7 @@ public final class LiveCaptionModuleTest {
             Files.createDirectories(modDir);
             Files.createDirectories(adbDir);
             Files.createDirectories(binDir);
+            GppModuleOptInTest.copyLibraries(modDir);
             Files.copy(resolveModuleFile("status.sh"), modDir.resolve("status.sh"));
             Files.copy(resolveModuleFile("hotword-status.awk"), modDir.resolve("hotword-status.awk"));
             writeFile(modDir.resolve("module.prop"), "id=xapps\nname=XApps\ndescription=init\n");
@@ -378,6 +379,7 @@ public final class LiveCaptionModuleTest {
         Files.createDirectories(adbDir);
         Files.createDirectories(romRoot);
         Files.createDirectories(binDir);
+        GppModuleOptInTest.copyLibraries(modDir);
         Files.copy(resolveModuleFile("systemize-caption.sh"), modDir.resolve("systemize-caption.sh"));
         Files.copy(resolveModuleFile("mount-google.sh"), modDir.resolve("mount-google.sh"));
         createExecutable(binDir.resolve("chcon"), "#!/bin/sh\nexit 0\n");
@@ -466,6 +468,7 @@ public final class LiveCaptionModuleTest {
             Files.createDirectories(modDir);
             Files.createDirectories(adbDir);
             Files.createDirectories(binDir);
+            GppModuleOptInTest.copyLibraries(modDir);
             Files.copy(resolveModuleFile("post-fs-data.sh"), modDir.resolve("post-fs-data.sh"));
             Files.copy(resolveModuleFile("mount-google.sh"), modDir.resolve("mount-google.sh"));
             createExecutable(binDir.resolve("getprop"), "#!/bin/sh\nexit 0\n");

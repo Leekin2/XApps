@@ -3,49 +3,9 @@ MODDIR=${XAPPS_MODDIR:-${0%/*}}
 [ "$MODDIR" = "$0" ] && MODDIR=.
 ADB_DIR=${XAPPS_ADB_DIR:-/data/adb}
 GPP_OPT_IN=${XAPPS_GPP_OPT_IN:-$ADB_DIR/xapps_gpp_on}
-GPP_BIN_SYSEXT=${XAPPS_GPP_BIN_SYSEXT:-/system_ext/bin/gppservice}
-GPP_BIN_VENDOR=${XAPPS_GPP_BIN_VENDOR:-/vendor/bin/gppservice}
-find_busybox() {
-    for bb in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
-        [ -x "$bb" ] && { printf '%s\n' "$bb"; return 0; }
-    done
-    command -v busybox 2>/dev/null || true
-}
-# set_prop [-n] NAME VALUE; -n bypasses property_service, so a persist.* value is not written to disk.
-set_prop() {
-    if [ -n "${XAPPS_RESETPROP:-}" ] && [ -x "$XAPPS_RESETPROP" ]; then
-        "$XAPPS_RESETPROP" "$@"
-        return $?
-    fi
-    for rp in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop /data/adb/magisk/resetprop /sbin/resetprop /debug_ramdisk/resetprop; do
-        if [ -x "$rp" ]; then
-            "$rp" "$@"
-            return $?
-        fi
-    done
-    if command -v resetprop > /dev/null 2>&1; then
-        resetprop "$@"
-        return $?
-    fi
-    for mg in /data/adb/magisk/magisk /sbin/magisk /system/bin/magisk; do
-        if [ -x "$mg" ]; then
-            "$mg" resetprop "$@"
-            return $?
-        fi
-    done
-    return 1
-}
-BB=$(find_busybox)
-# grep_bin_q TEXT FILE...; true when any of the files has the text, missing files are skipped.
-grep_bin_q() {
-    needle=$1
-    shift
-    if [ -n "$BB" ]; then
-        "$BB" grep -Fqa "$needle" "$@" 2>/dev/null
-    else
-        grep -Fqa "$needle" "$@" 2>/dev/null
-    fi
-}
+. "$MODDIR/lib/runtime.sh"
+. "$MODDIR/lib/device.sh"
+. "$MODDIR/lib/overlay.sh"
 # EEA ROMs declare powered-off finding (Google's Find Hub) with this property. Set it only where the
 # vendor really ships the Bluetooth finder HAL; elsewhere it would promise what the phone cannot do.
 VINTF_ROOT=${XAPPS_VINTF_ROOT:-}
@@ -125,77 +85,16 @@ if [ "$stock_hotword_lib" != "1" ] &&
         rm -f "$jar_tmp"
     fi
 fi
-# Detect Xiaomi XRING SoCs (O1/O3 set ro.vendor.gpp.frc.support=true for FISR without Qualcomm GPP)
-# and MediaTek platforms (which never ship Qualcomm GPP or Qualcomm ADSP hotword firmware).
-IS_XRING=0
-for prop in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.product.board; do
-    pval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    case "$pval" in
-        *xring*|*o1_asic*|*o3_asic*) IS_XRING=1; break ;;
-    esac
-done
-if [ "$IS_XRING" != "1" ]; then
-    soc_mfg=$(getprop ro.soc.manufacturer 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    soc_model=$(getprop ro.soc.model 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    case "$soc_mfg:$soc_model" in
-        xiaomi:o1|xiaomi:o1*|xiaomi:o3|xiaomi:o3*) IS_XRING=1 ;;
-    esac
-fi
-if [ "$IS_XRING" != "1" ]; then
-    for prop in ro.product.device ro.product.vendor.device ro.product.odm.device ro.product.system.device; do
-        dval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-        case "$dval" in
-            dijun|jinghu|violin|yingtian|lhasa) IS_XRING=1; break ;;
-        esac
-    done
-fi
-IS_MTK=0
-for prop in ro.mi.os.soc.vendor ro.soc.manufacturer ro.board.platform ro.hardware ro.hardware.chipname ro.soc.model ro.mediatek.platform; do
-    pval=$(getprop "$prop" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-    case "$pval" in
-        mt[0-9]*|mtk|mtk_*|mtk-*|*mediatek*|*dimensity*) IS_MTK=1; break ;;
-    esac
-done
-cleanup_gpp_overlays() {
-    rm -f "$MODDIR/system/product/etc/displayconfig/gpp_app_list" \
-          "$MODDIR/system/product/etc/displayconfig/gpp_app_list."*.tmp \
-          "$MODDIR/system/system_ext/etc/gpp_app_list" \
-          "$MODDIR/system/system_ext/etc/gpp_app_list."*.tmp 2>/dev/null || true
-    rmdir "$MODDIR/system/product/etc/displayconfig" 2>/dev/null || true
-    rmdir "$MODDIR/system/system_ext/etc" 2>/dev/null || true
-    rmdir "$MODDIR/system/system_ext" 2>/dev/null || true
-}
-# Require explicit user opt-in (/data/adb/xapps_gpp_on) before touching Qualcomm GPP props or keeping
-# generated gpp_app_list overlays. Without opt-in, remove any stale overlays from earlier versions
-# before KernelSU/Magisk mounts $MODDIR/system and leave all vendor.gpp.* properties untouched.
-GPP_HAS_OPT_IN=0
-if [ -f "$GPP_OPT_IN" ] && [ ! -L "$GPP_OPT_IN" ]; then
-    GPP_HAS_OPT_IN=1
-fi
-GPP_HAS_SERVICE=0
-if [ "$IS_XRING" != "1" ] && [ "$IS_MTK" != "1" ] && {
-       [ -x "$GPP_BIN_SYSEXT" ] || [ -x "$GPP_BIN_VENDOR" ] ||
-       [ "$(getprop ro.vendor.display.gppservice.support 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')" = "true" ];
-   }; then
-    GPP_HAS_SERVICE=1
-fi
-GPP_STOCK_FRC=0
-if [ "$(getprop ro.vendor.gpp.frc.support 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')" = "true" ] ||
-   [ "$(getprop ro.vendor.gpp.gfrc.support 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')" = "true" ]; then
-    GPP_STOCK_FRC=1
-fi
-if [ "$GPP_HAS_OPT_IN" = "1" ] && [ "$GPP_HAS_SERVICE" = "1" ]; then
-    # Enable Qualcomm GPP FRC Surface extension props ONLY when the stock ROM already declares
-    # Qualcomm FRC/G-FRC support (e.g. SM8750/SM8850 xuanyuan/piano/canoe). Never force
-    # create_frc_extension=1 on non-FRC SoCs (e.g. SM8635 / Redmi Turbo 3) where libgui.so
-    # breaks Chromium/WebView surfaces. Standalone ro.vendor.gpp.frc.support=true is still
-    # excluded on XRING/MTK via IS_XRING/IS_MTK and GPP_HAS_SERVICE above.
-    if [ "$GPP_STOCK_FRC" = "1" ]; then
+# The two GPP properties are safe only on ROMs that advertise FRC support.
+detect_soc
+if [ -f "$GPP_OPT_IN" ] && [ ! -L "$GPP_OPT_IN" ] && has_qualcomm_gpp_service; then
+    if [ "$(getprop ro.vendor.gpp.frc.support 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')" = true ] ||
+       [ "$(getprop ro.vendor.gpp.gfrc.support 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')" = true ]; then
         set_prop vendor.gpp.create_frc_extension 1
         set_prop vendor.gpp.dynamic.settings.enable 1
     fi
 else
-    cleanup_gpp_overlays
+    cleanup_gpp_overlays "$MODDIR"
 fi
 # Clear any stale dynamic render FPS cap left behind across an unclean reboot/crash.
 if [ -s /data/system/mcd/df ] && [ ! -L /data/system/mcd/df ]; then
@@ -209,7 +108,7 @@ if [ -n "$CUR_FP" ] && [ -f "$MODDIR/audio-fp" ]; then
     if [ "$AUDIO_FP" != "$CUR_FP" ]; then
         rm -rf "$MODDIR/audio-originals" "$MODDIR/audio-patched" \
                "$ADB_DIR/xapps_gpp_stock_fp" "$ADB_DIR/xapps_gpp_stock_list" 2>/dev/null
-        cleanup_gpp_overlays
+        cleanup_gpp_overlays "$MODDIR"
         [ -f "$MODDIR/prepare-audio.sh" ] && /system/bin/sh "$MODDIR/prepare-audio.sh" > /dev/null 2>&1
     fi
 fi
@@ -274,7 +173,7 @@ done
 if [ -n "$CUR_FP" ] && [ -f "$ADB_DIR/xapps_gpp_stock_fp" ]; then
     GPP_FP=$(cat "$ADB_DIR/xapps_gpp_stock_fp" 2>/dev/null | tr -d '\r')
     if [ "$GPP_FP" != "$CUR_FP" ]; then
-        cleanup_gpp_overlays
+        cleanup_gpp_overlays "$MODDIR"
         rm -rf "$ADB_DIR/xapps_gpp_stock_fp" "$ADB_DIR/xapps_gpp_stock_list" 2>/dev/null
     fi
 fi

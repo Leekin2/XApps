@@ -12,6 +12,9 @@ if [ -n "$SDK" ] && [ "$SDK" -lt 35 ]; then
     abort "! Android 15 or newer is required (this device: API $SDK)"
 fi
 
+. "$MODPATH/lib/runtime.sh"
+. "$MODPATH/lib/device.sh"
+. "$MODPATH/lib/overlay.sh"
 . "$MODPATH/common.sh"
 
 ui_print "*******************************************"
