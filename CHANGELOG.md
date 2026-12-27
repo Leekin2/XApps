@@ -3,6 +3,7 @@
 ## 1.0.10
 
 ### XApps & Module
+- **Build 156:** Fixed "Hey Google" going silent with the screen off on Android 17 phones such as the Xiaomi 17 Pro Max. Builds 154 and 155 took away an audio file that the phone needs again whenever its audio service restarts.
 - **Build 155:** Full screen AOD stays off on phones it could put into a boot loop before HyperOS 4 (#9). The store chooser opens the store you pick and leaves Xiaomi's own parts alone. Chat bubbles for all apps work again on Android 14 and later, for apps whose small window is pinned to the screen edge.
 - **Build 154, new:** Screen recorder: 120 FPS, pause/resume, drawing, hidden status bar and notifications. Lock screen and AOD kits can be resized and moved, with a separate layout per clock style. Google Live Caption. A window that explains FreePPS before turning it on.
 - **Build 154, fixed:** Battery use and heat, the mounts behind Chrome/Edge crashes with some mount modules, the audio file mount that Duck Detector reported as a mount leak on Android 17, the daily mobile data limit, Circle to Search vibration, notification buttons, Google Photos crashes, and several compatibility issues from HyperOS 2 to 4.1.

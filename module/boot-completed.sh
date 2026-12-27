@@ -24,26 +24,85 @@ wait_google_background() {
 # (does not depend on pm/settings; exits immediately when disabled).
 [ -r "$MODDIR/freepps-ctl.sh" ] && /system/bin/sh "$MODDIR/freepps-ctl.sh" boot > /dev/null 2>&1 || true
 
-# The audio service read its config while it started, so the files post-fs-data.sh mounted over the
-# stock ones have done their job. Android 17 starts some apps from a second zygote whose mounts
-# KernelSU does not clean up: take ours away again there. A crash of the audio service brings the stock
-# config back until the next boot, which only costs Hey Google with the screen off.
-release_audio_mounts() {
-    pidof zygote_next > /dev/null 2>&1 || return 0
-    [ "$(getprop init.svc.audioserver 2>/dev/null | tr -d '\r')" = running ] || return 0
+# The audio service reads its config while it starts, and HyperOS restarts that service now and then, often
+# with the screen off. Every start needs the files post-fs-data.sh mounted: with the stock ones the microphone
+# Hey Google listens to stays silent while the screen is off. But Android 17 starts some apps from a second
+# zygote whose mounts KernelSU does not clean up, and ours would show there. So NoMount serves the files
+# without a mount where it is active; elsewhere they are mounted again only while the service starts.
+# Where neither works, or other modules' mounts show there anyway, they simply stay.
+audio_mounts() {
+    for audio_pair in $audio_list; do
+        if [ "$1" = on ]; then
+            mount -o bind "${audio_pair%%:*}" "${audio_pair#*:}" &
+        else
+            umount "${audio_pair#*:}" || umount -l "${audio_pair#*:}"
+        fi
+    done
+    wait
+}
+keep_audio_config() {
+    pidof zygote_next || return 0
+    audio_list=""
     for part in odm vendor; do
         for audio_src in "$MODDIR/audio-patched/$part/etc"/resourcemanager*.xml \
                          "$MODDIR/audio-patched/$part/etc/audio"/resourcemanager*.xml \
                          "$MODDIR/audio-patched/$part/etc/audio"/*/resourcemanager*.xml; do
             [ -f "$audio_src" ] || continue
-            audio_dst=$(readlink -f "/${audio_src#"$MODDIR/audio-patched/"}" 2>/dev/null)
-            [ -n "$audio_dst" ] || continue
-            grep -Fq " $audio_dst " /proc/mounts 2>/dev/null || continue
-            umount "$audio_dst" 2>/dev/null || umount -l "$audio_dst" 2>/dev/null
+            audio_dst=$(readlink -f "/${audio_src#"$MODDIR/audio-patched/"}")
+            # post-fs-data.sh mounted only what it had verified, so what is not mounted now stays that way.
+            [ -n "$audio_dst" ] && grep -Fq " $audio_dst " /proc/mounts || continue
+            audio_list="$audio_list $audio_src:$audio_dst"
         done
     done
+    [ -n "$audio_list" ] || return 0
+
+    . "$MODDIR/mount-google.sh"
+    if is_nomount_active && [ -x "$_nm_dir/bin/nm" ]; then
+        audio_mounts off
+        audio_served=1
+        for audio_pair in $audio_list; do
+            "$_nm_dir/bin/nm" rule add "${audio_pair#*:}" "${audio_pair%%:*}" &&
+                cmp -s "${audio_pair%%:*}" "${audio_pair#*:}" || audio_served=0
+        done
+        [ "$audio_served" = 1 ] && return 0
+        for audio_pair in $audio_list; do
+            "$_nm_dir/bin/nm" rule del "${audio_pair#*:}"
+        done
+        audio_mounts on
+    fi
+    grep -Fv /audio-patched/ /proc/1/mountinfo |
+        grep -Eq ' /adb/modules/|=/data/adb/| - [a-z0-9]+ (KSU|APatch|magisk|worker) ' && return 0
+
+    audio_rp=""
+    for rp in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop /data/adb/magisk/resetprop \
+              /sbin/resetprop /debug_ramdisk/resetprop "$(command -v resetprop)"; do
+        [ -x "$rp" ] && { audio_rp="$rp"; break; }
+    done
+    [ -n "$audio_rp" ] || return 0
+    # The service is the one that has Qualcomm's audio library loaded; its name differs between phones.
+    audio_prop=""
+    for prop in $(getprop | sed -n 's/^\[\(init\.svc_debug_pid\.[^]]*audio[^]]*\)\]: \[[1-9][0-9]*\].*/\1/p'); do
+        grep -Fq libar-pal "/proc/$(getprop "$prop")/maps" && { audio_prop="$prop"; break; }
+    done
+    [ -n "$audio_prop" ] || return 0
+    while :; do
+        audio_pid=$(getprop "$audio_prop")
+        [ -n "$audio_pid" ] || return 0
+        # A start may have to wait for the sound card first.
+        sleep 30
+        [ "$(getprop "$audio_prop")" = "$audio_pid" ] || continue
+        audio_mounts off
+        # Sleeps, without polling, until init has started the service again.
+        "$audio_rp" -w "$audio_prop" "$audio_pid"
+        audio_rc=$?
+        audio_mounts on
+        audio_new=$(getprop "$audio_prop")
+        [ "$audio_rc" = 0 ] && [ "$audio_new" != "$audio_pid" ] || return 0
+        # It opens the sound card right before it reads the config: already open means we may have been too late.
+        ls -l "/proc/$audio_new/fd" | grep -Fq /dev/snd/control && return 0
+    done
 }
-release_audio_mounts
+keep_audio_config > /dev/null 2>&1 &
 
 # Wait briefly for PackageManager and SettingsProvider to become responsive right after boot_completed.
 svc_wait=0

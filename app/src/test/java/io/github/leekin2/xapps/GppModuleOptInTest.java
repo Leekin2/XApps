@@ -808,44 +808,85 @@ public class GppModuleOptInTest {
     }
 
     /**
-     * Android 17's second zygote keeps showing apps the mounts KernelSU hides from others, so boot-completed.sh
-     * takes the audio mounts away there, but not before the audio service runs (it has read the file by then).
+     * Every start of the audio service must find the patched config, also hours after boot (the stock one costs
+     * Hey Google with the screen off), while Android 17's second zygote must not show apps our mounts.
+     * M: mounted, U: unmounted, N/D: NoMount rule added/deleted, S: hold, W: wait for the service to restart.
      */
     @Test
-    public void audioMountsAreTakenAwayAfterBootOnlyWhereTheSecondZygoteRuns() throws Exception {
-        assertEquals("/odm/etc/audio/sku_canoe/resourcemanager_canoe_mtp.xml", audioFilesUnmountedAfterBoot(true, "running"));
-        assertEquals("", audioFilesUnmountedAfterBoot(false, "running"));
-        assertEquals("", audioFilesUnmountedAfterBoot(true, "restarting"));
+    public void audioConfigIsBackForEveryRestartOfTheAudioService() throws Exception {
+        assertEquals("KernelSU hides the mounts where no second zygote runs", "", audioSteps(false, "", "", 9, false));
+        assertEquals("NoMount serves the file without a mount", "UN", audioSteps(true, "works", "", 9, false));
+        assertEquals("a NoMount rule without effect is taken back", "UNDMSUWMSUWM", audioSteps(true, "broken", "", 1, false));
+        assertEquals("mounted again at every restart", "SUWMSUWMSUWM", audioSteps(true, "", "", 2, false));
+        assertEquals("a resetprop that cannot wait leaves the mount", "SUWM", audioSteps(true, "", "", 0, false));
+        assertEquals("a service faster than us keeps the mount", "SUWM", audioSteps(true, "", "", 9, true));
+        for (String shown : List.of(
+                "367 136 0:142 / /product/priv-app rw shared:76 - overlay KSU ro,lowerdir=/mnt/a/xapps/system/product/priv-app",
+                "367 136 0:142 / /product/priv-app rw shared:76 - overlay overlay ro,lowerdir=/data/adb/modules/a/system",
+                "367 136 254:62 /adb/modules/a/system/etc/hosts /system/etc/hosts rw shared:76 - f2fs /dev/block/dm-62 rw")) {
+            assertEquals("other modules' mounts show anyway: " + shown, "", audioSteps(true, "", shown, 9, false));
+        }
     }
 
-    private String audioFilesUnmountedAfterBoot(boolean secondZygote, String audioServer) throws Exception {
+    private String audioSteps(boolean secondZygote, String noMount, String otherMount, int restarts, boolean late)
+            throws Exception {
         String shBin = resolvePosixSh();
         assertNotNull(shBin);
         String boot = Files.readString(resolveModuleFile("boot-completed.sh"), StandardCharsets.UTF_8);
-        int start = boot.indexOf("release_audio_mounts() {");
-        String function = boot.substring(start, boot.indexOf("\n}\n", start) + 3);
-        assertTrue("the function must be called", boot.contains("\n}\nrelease_audio_mounts\n"));
-        assertTrue("umount must be tried plainly first", function.contains("umount \"$audio_dst\" 2>/dev/null || umount -l"));
-        Path sandbox = Files.createTempDirectory("xapps-audio-release-");
+        int start = boot.indexOf("audio_mounts() {");
+        int end = boot.indexOf("\nkeep_audio_config > /dev/null 2>&1 &\n", start);
+        assertTrue("it must run in the background", start > 0 && end > start);
+        Path sandbox = Files.createTempDirectory("xapps-audio-config-");
         try {
-            Path patched = sandbox.resolve("mod/audio-patched");
-            writeFile(patched.resolve("odm/etc/audio/sku_canoe/resourcemanager_canoe_mtp.xml"), "<a/>\n");
-            writeFile(patched.resolve("odm/etc/audio/sku_canoe/resourcemanager_canoe_mtp.xml.sha256"), "0\n");
+            String file = "etc/audio/sku_canoe/resourcemanager_canoe_mtp.xml";
+            Path mod = sandbox.resolve("mod");
+            writeFile(mod.resolve("audio-patched/odm/" + file), "<a/>\n");
+            writeFile(mod.resolve("audio-patched/odm/" + file + ".sha256"), "0\n");
             // Patched, but not mounted at this boot (e.g. the stock file changed): must be left alone.
-            writeFile(patched.resolve("vendor/etc/audio/sku_canoe/resourcemanager_canoe_qrd.xml"), "<a/>\n");
-            Path mounts = writeFile(sandbox.resolve("mounts"),
-                    "/dev/block/dm-62 /data f2fs rw 0 0\n"
-                            + "/dev/block/dm-62 /odm/etc/audio/sku_canoe/resourcemanager_canoe_mtp.xml f2fs ro 0 0\n"
-                            + "/dev/block/dm-62 /odm/etc/audio/sku_canoe/resourcemanager_canoe_mtp.xml.other f2fs ro 0 0\n");
+            writeFile(mod.resolve("audio-patched/vendor/etc/audio/sku_canoe/resourcemanager_canoe_qrd.xml"), "<a/>\n");
+            writeFile(mod.resolve("mount-google.sh"),
+                    "is_nomount_active() { _nm_dir=\"$MODDIR/nomount\"; return " + (noMount.isEmpty() ? 1 : 0) + "; }\n");
+            createExecutable(mod.resolve("nomount/bin/nm"), "#!/bin/sh\n[ \"$1 $3\" = \"rule /odm/" + file + "\" ] || exit 9\n"
+                    + "[ \"$2\" = add ] && printf N\n[ \"$2\" = del ] && printf D\nexit 0\n");
+
+            Path proc = sandbox.resolve("proc");
+            writeFile(proc.resolve("mounts"), "/dev/block/dm-62 /data f2fs rw 0 0\n"
+                    + "/dev/block/dm-62 /odm/" + file + " f2fs ro 0 0\n"
+                    + "/dev/block/dm-62 /odm/" + file + ".other f2fs ro 0 0\n");
+            writeFile(proc.resolve("1/mountinfo"), "39 1 254:3 / / ro shared:1 - erofs /dev/block/dm-3 ro\n"
+                    + "360 136 254:62 /adb/modules/xapps/audio-patched/odm/" + file + " /odm/" + file
+                    + " ro shared:75 - f2fs /dev/block/dm-62 rw\n" + otherMount + "\n");
+            writeFile(proc.resolve("50/maps"), "7f00 r-xp /vendor/lib64/libcodec2_audio.so\n");
+            writeFile(proc.resolve("100/maps"), "7f00 r-xp /vendor/lib64/libar-pal.so\n");
+            Path pid = writeFile(sandbox.resolve("pid"), "100\n");
+            Path left = writeFile(sandbox.resolve("left"), restarts + "\n");
+            String pidFile = shellQuote(toPosixPath(shBin, pid));
+            String leftFile = shellQuote(toPosixPath(shBin, left));
+            Path bin = sandbox.resolve("bin");
+            createExecutable(bin.resolve("resetprop"), "#!/bin/sh\n"
+                    + "[ \"$1 $2\" = '-w init.svc_debug_pid.vendor.audio-hal-aidl' ] || exit 9\nprintf W\n"
+                    + "read pid < " + pidFile + "; read left < " + leftFile + "\n"
+                    + "[ \"$3\" = \"$pid\" ] && [ \"$left\" -gt 0 ] || exit 1\n"
+                    + "echo $((left - 1)) > " + leftFile + "; echo $((pid + 1)) > " + pidFile + "\n");
+
+            String audio = "\"${1#/odm/}\" = " + shellQuote(file);
             Path script = writeFile(sandbox.resolve("run.sh"),
-                    "MODDIR=" + shellQuote(toPosixPath(shBin, sandbox.resolve("mod"))) + "\n"
+                    "MODDIR=" + shellQuote(toPosixPath(shBin, mod)) + "\n"
                             + "pidof() { return " + (secondZygote ? 0 : 1) + "; }\n"
-                            + "getprop() { echo " + audioServer + "; }\n"
                             + "readlink() { echo \"$2\"; }\n"
-                            + "umount() { echo \"$1\"; }\n"
-                            + function.replace("/proc/mounts", shellQuote(toPosixPath(shBin, mounts)))
-                            + "release_audio_mounts\n");
-            ShellResult result = runShell(shBin, List.of(toPosixPath(shBin, script)), Map.of());
+                            + "getprop() {\n    read pid < " + pidFile + "\n    case \"$1\" in\n"
+                            + "        '') echo '[init.svc_debug_pid.vendor-qti-media-c2audio-hal-1-0]: [50]'\n"
+                            + "            echo \"[init.svc_debug_pid.vendor.audio-hal-aidl]: [$pid]\" ;;\n"
+                            + "        *c2audio*) echo 50 ;;\n        *audio-hal-aidl) echo \"$pid\" ;;\n    esac\n}\n"
+                            + "mount() { shift 3; [ " + audio + " ] && printf M || printf '?'; }\n"
+                            + "umount() { [ " + audio + " ] && printf U || printf '?'; }\n"
+                            + "cmp() { return " + ("works".equals(noMount) ? 0 : 1) + "; }\n"
+                            + "sleep() { printf S; }\n"
+                            + "ls() { " + (late ? "echo 'lrwx 99 -> /dev/snd/controlC0'" : ":") + "; }\n"
+                            + boot.substring(start, end + 1).replace("/proc/", toPosixPath(shBin, proc) + "/")
+                            + "keep_audio_config\n");
+            ShellResult result = runShell(shBin, List.of(toPosixPath(shBin, script)),
+                    Map.of("PATH", toPosixPath(shBin, bin)));
             assertEquals(result.output, 0, result.exitCode);
             return result.output.trim();
         } finally {

@@ -19,6 +19,7 @@ Each part can be turned on or off on the XApps home screen, alongside a built-in
 
 ## What's new in 1.0.10
 
+- **Build 156:** Fixed "Hey Google" going silent with the screen off on Android 17 phones such as the Xiaomi 17 Pro Max. Builds 154 and 155 took away an audio file that the phone needs again whenever its audio service restarts.
 - **Build 155:** Full screen AOD stays off on phones it could put into a boot loop before HyperOS 4 (#9). The store chooser opens the store you pick and leaves Xiaomi's own parts alone. Chat bubbles for all apps work again on Android 14 and later, for apps whose small window is pinned to the screen edge.
 - **Build 154, new:** Screen recorder: 120 FPS, pause/resume, drawing, hidden status bar and notifications. Lock screen and AOD kits can be resized and moved, with a separate layout per clock style. Google Live Caption. A window that explains FreePPS before turning it on.
 - **Build 154, fixed:** Battery use and heat, the mounts behind Chrome/Edge crashes with some mount modules, the audio file mount that Duck Detector reported as a mount leak on Android 17, the daily mobile data limit, Circle to Search vibration, notification buttons, Google Photos crashes, and several compatibility issues from HyperOS 2 to 4.1.
@@ -93,6 +94,7 @@ Her bölüm XApps ana ekranından açılıp kapanır; başlığın hemen sağın
 
 ### 1.0.10'da yeni
 
+- **Derleme 156:** Xiaomi 17 Pro Max gibi Android 17 telefonlarda ekran kapalıyken "Hey Google"ın susması düzeltildi. 154 ve 155, ses servisi her yeniden başladığında gereken bir ses dosyasını kaldırıyordu.
 - **Derleme 155:** Tam ekran AOD, HyperOS 4'ten önce açılış döngüsüne sokabildiği telefonlarda kapalı kalıyor (#9). Mağaza seçicide seçtiğin mağaza açılıyor, Xiaomi'nin kendi parçalarına karışmıyor. Tüm uygulamalar için sohbet balonları Android 14 ve sonrasında yeniden çalışıyor (küçük penceresi ekran kenarına yaslı uygulamalarda).
 - **Derleme 154, yeni:** Ekran kaydedicide 120 FPS, duraklat/devam, çizim, durum çubuğunu ve bildirimleri gizleme. Kilit ekranı ve AOD kitleri büyütülüp taşınabiliyor, her saat stiline ayrı düzen. Google Canlı Altyazı. FreePPS açılmadan önce ne işe yaradığını anlatan pencere.
 - **Derleme 154, düzeltilen:** Pil tüketimi ve ısınma, bazı mount modüllerinde Chrome/Edge çökmesine yol açan bağlamalar, Android 17'de Duck Detector'ın gösterdiği ses dosyası bağlaması (mount leak), günlük mobil veri sınırı, Daire Çizerek Arama titreşimi, bildirim düğmeleri, Google Fotoğraflar çökmeleri ve HyperOS 2–4.1 arasındaki çeşitli uyumluluk hataları.
