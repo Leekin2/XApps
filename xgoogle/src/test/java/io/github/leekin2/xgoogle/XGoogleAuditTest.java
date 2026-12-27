@@ -796,8 +796,11 @@ public final class XGoogleAuditTest {
         assertNoCrOrEmoji("module/boot-completed.sh", bootRaw);
         String bootText = new String(bootRaw, StandardCharsets.UTF_8);
         assertTrue(probes.contains("has_stock_hotword_v37()"));
-        assertTrue(bootText.contains("! has_stock_hotword_v37 \"$package\""));
-        assertTrue(bootText.contains("! has_stock_hotword_v37 \"$p\""));
+        assertTrue(bootText.contains("&& has_stock_hotword_v37 \"$package\""));
+        String apps = Files.readString(moduleDir.resolve("lib/privapps.sh"), StandardCharsets.UTF_8);
+        assertTrue(apps.contains("! has_stock_hotword_v37 \"$1\""));
+        assertTrue(bootText.contains("install_enrollment_update \"$package\""));
+        assertTrue(bootText.contains("install_enrollment_update \"$p\""));
     }
 
     private static void assertNoCrOrEmoji(String label, byte[] raw) {
